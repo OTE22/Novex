@@ -3,6 +3,7 @@ import asyncio
 import json
 
 from fastapi.responses import StreamingResponse
+from voice_agent.application.ports.event_bus import session_channel
 
 
 def live_stream(harness, owner, sid, after, request):
@@ -16,7 +17,7 @@ def live_stream(harness, owner, sid, after, request):
             if broker:
                 try:
                     sub = broker.pubsub()
-                    await sub.subscribe("voice-agent:events:" + sid)
+                    await sub.subscribe(session_channel(sid))
                 except Exception:
                     if sub:
                         await sub.aclose()

@@ -8,6 +8,10 @@ from urllib.parse import urlencode
 from websockets.asyncio.client import connect
 
 from voice_agent.domain import Conflict
+from voice_agent.domain.value_objects.audio_frame import pcm_frame
+from voice_agent.application.voice.audio_pipeline import stream_pair
+from voice_agent.application.voice.interruption_manager import InterruptionManager
+from voice_agent.infrastructure.audio.vad import speech_started
 
 
 class RealtimeVoiceProvider:
@@ -35,9 +39,7 @@ class RealtimeVoiceProvider:
 
             async def upload():
                 while True:
-                    audio = await browser.receive_bytes()
-                    if not audio or len(audio)>32000 or len(audio)%2:
-                        raise ValueError("Invalid PCM frame.")
+                    audio = pcm_frame(await browser.receive_bytes())
                     await send({"type":"input_audio_buffer.append","audio":base64.b64encode(audio).decode()})
 
             async def delegate(call):
@@ -54,7 +56,7 @@ class RealtimeVoiceProvider:
                             current = await asyncio.to_thread(harness.get,actor,sid)
                             if sum(m["role"]=="user" for m in current["history"]) != turn:
                                 return
-                            if current["status"] in {"done","failed","cancelled","uncertain","awaiting_approval"}:
+                            if current["status"] in {"done","failed","cancelled","uncertain","ended","awaiting_approval"}:
                                 break
                             await asyncio.sleep(0.15)
                     answer = current["message"]
@@ -69,8 +71,7 @@ class RealtimeVoiceProvider:
 
             async def receive():
                 pending = None
-                active = None
-                interrupted = set()
+                playback = InterruptionManager()
                 try:
                     async for raw in upstream:
                         event=json.loads(raw)
@@ -78,21 +79,18 @@ class RealtimeVoiceProvider:
                         if kind=="session.updated":
                             await browser.send_json({"kind":"ready"})
                         elif kind=="response.created":
-                            active=event["response"]["id"]
-                        elif kind=="input_audio_buffer.speech_started":
-                            if active:
-                                interrupted.add(active)
+                            playback.active=event["response"]["id"]
+                        elif speech_started(event):
+                            playback.onset()
                             if pending:
                                 pending.cancel()
                                 await asyncio.gather(pending, return_exceptions=True)
                             await browser.send_json({"kind":"onset"})
-                        elif kind=="response.output_audio.delta" and event["response_id"] not in interrupted:
+                        elif kind=="response.output_audio.delta" and event["response_id"] not in playback.interrupted:
                             await browser.send_json({"kind":"audio","data":event["delta"]})
                         elif kind=="response.done":
                             response=event["response"]
-                            active=None
-                            if response["id"] in interrupted or response["status"]!="completed":
-                                interrupted.discard(response["id"])
+                            if playback.finish(response["id"]) or response["status"]!="completed":
                                 continue
                             calls=[i for i in response.get("output",[]) if i.get("type")=="function_call"]
                             if len(calls)==1 and calls[0]["name"]=="ask_harness":
@@ -106,12 +104,4 @@ class RealtimeVoiceProvider:
                         pending.cancel()
                         await asyncio.gather(pending, return_exceptions=True)
 
-            tasks=[asyncio.create_task(upload()),asyncio.create_task(receive())]
-            try:
-                done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks,return_exceptions=True)
+            await stream_pair(upload, receive)

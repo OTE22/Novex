@@ -57,6 +57,10 @@ class SessionStore:
                 with connection(self.path, write=write) as db:
                     yield db
 
+    def ping(self):
+        with self._connection() as db:
+            db.execute("SELECT 1").fetchone()
+
     def close(self):
         with self._writer:
             if self._sqlite:

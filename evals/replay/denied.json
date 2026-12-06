@@ -1,0 +1,4 @@
+[
+  {"id":"replay-denied-call","prompt":"/tool absent {}","status":"failed","tools":[],
+   "events":["started","turn_submitted","failed"]}
+]

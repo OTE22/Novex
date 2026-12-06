@@ -1,7 +1,7 @@
 """Authenticated HTTP interface and local dispatch-worker lifecycle."""
 import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import hmac
 import json
 from pathlib import Path
@@ -17,6 +17,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from voice_agent.domain import Conflict, Missing
+from voice_agent.infrastructure.workers.dispatch import dispatch_jobs
+from voice_agent.infrastructure.workers.lease import dispatcher_lease
 
 
 class StartRequest(BaseModel):
@@ -51,8 +53,6 @@ class DecisionRequest(RevisionRequest):
     action: Literal["approve", "cancel"]
 
 
-from voice_agent.infrastructure.workers.dispatch import dispatch_jobs
-
 
 def create_app(harness, credentials, *, worker=True):
     """Build an API for a fixed mapping of authenticated actor names to bearer tokens."""
@@ -63,29 +63,48 @@ def create_app(harness, credentials, *, worker=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        if worker:
-            harness.store.recover()
-        if harness.exporter:
-            harness.exporter.thread.start()
-        stop = asyncio.Event()
-        delivery = asyncio.create_task(harness.channels.deliver(stop)) if harness.channels and worker else None
-        background = asyncio.create_task(dispatch_jobs(harness, stop)) if worker else None
-        try:
-            yield
-        finally:
-            stop.set()
-            if delivery:
-                await delivery
-            if background:
-                await background
-            if harness.redis:
-                await harness.redis.aclose()
+        with dispatcher_lease(harness.store.path) if worker else nullcontext():
+            if worker:
+                harness.store.recover()
             if harness.exporter:
-                harness.exporter.stop.set()
-                await asyncio.to_thread(harness.exporter.thread.join, 4)
-            harness.store.close()
+                harness.exporter.thread.start()
+            stop = asyncio.Event()
+            delivery = asyncio.create_task(harness.channels.deliver(stop)) if harness.channels and worker else None
+            background = asyncio.create_task(dispatch_jobs(harness, stop)) if worker else None
+            app.state.dispatch = background
+            try:
+                yield
+            finally:
+                stop.set()
+                if peers:
+                    await peers.close()
+                if delivery:
+                    await delivery
+                if background:
+                    await background
+                if harness.redis:
+                    await harness.redis.aclose()
+                if harness.exporter:
+                    harness.exporter.stop.set()
+                    await asyncio.to_thread(harness.exporter.thread.join, 4)
+                harness.store.close()
 
     app = FastAPI(title="Voice Agent Harness", lifespan=lifespan)
+
+    @app.get("/health/live", include_in_schema=False)
+    def live_health():
+        return {"status": "alive"}
+
+    @app.get("/health/ready", include_in_schema=False)
+    def ready_health():
+        dispatch = app.state.dispatch
+        if dispatch is not None and dispatch.done():
+            raise HTTPException(503, "Dispatcher unavailable.")
+        try:
+            harness.store.ping()
+        except Exception as exc:
+            raise HTTPException(503, "Storage unavailable.") from exc
+        return {"status": "ready"}
 
     if harness.channels:
         harness.channels.install(app)
@@ -126,7 +145,8 @@ def create_app(harness, credentials, *, worker=True):
         assets = Path(__file__).resolve().parents[4] / "frontend"
     @app.get("/assets/app.js", include_in_schema=False)
     def dashboard_script():
-        return FileResponse(assets / "dashboard/app.js")
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("/assets/dashboard/app.js")
 
     app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
@@ -144,7 +164,9 @@ def create_app(harness, credentials, *, worker=True):
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
     from voice_agent.presentation.websocket.speech import install_speech
-    install_speech(app, harness, authenticate, actor_dep)
+    peers = install_speech(app, harness, authenticate, actor_dep)
+    from voice_agent.infrastructure.telephony.twilio_voice import install_telephony
+    install_telephony(app, harness)
 
     @app.get("/metrics")
     def metrics(actor: str = actor_dep):

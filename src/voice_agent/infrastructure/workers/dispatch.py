@@ -2,6 +2,8 @@
 import asyncio
 import logging
 
+from voice_agent.application.ports.event_bus import notify
+
 
 async def dispatch_jobs(harness, stop):
     active = {}
@@ -11,7 +13,7 @@ async def dispatch_jobs(harness, stop):
         await asyncio.to_thread(harness.dispatch_one, job)
         if harness.redis:
             try:
-                await harness.redis.publish("voice-agent:events:" + job[1]["id"], "updated")
+                await notify(harness.redis, job[1]["id"])
             except Exception:
                 logging.getLogger(__name__).warning("Redis notification unavailable; journal remains readable.")
 
