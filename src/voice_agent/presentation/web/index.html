@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent workspace</title><link rel="stylesheet" href="/assets/app.css"></head><body>
+<header><strong>Agent workspace</strong><span id="connection">Disconnected</span></header>
+<form id="login"><label>Service token <input id="token" type="password" required autocomplete="off"></label><button>Connect</button></form>
+<main hidden id="workspace">
+<nav><h2>Sessions</h2><button id="newSession">New session</button><div id="sessions"></div></nav>
+<section><div class="toolbar"><h1>Conversation</h1><output id="state">Choose a session</output><button id="cancelTask" hidden>Cancel task</button></div>
+<div id="conversation" aria-live="polite"></div>
+<div id="approval" hidden><strong>Tool approval</strong><pre id="proposal"></pre><button id="approve">Approve action</button><button id="cancel">Cancel</button></div>
+<form id="compose"><label for="input">Message</label><textarea id="input" rows="3" placeholder="Ask the agent…" required></textarea>
+<div class="controls"><button>Send</button><button type="button" id="mic">Start voice</button>
+<select id="language" aria-label="Speech language"><option value="en-US">English</option><option value="ar-LB">العربية اللبنانية</option><option value="ar-SA">العربية الفصحى</option></select>
+<label id="nativeOption" hidden><input id="native" type="checkbox"> Native voice</label><label><input id="speak" type="checkbox"> Speak replies</label></div><canvas id="wave" height="32" hidden></canvas><output id="partial"></output></form>
+</section><aside><h2>Activity</h2><ol id="activity"></ol><h2>Session metrics</h2><output id="metrics">Choose a session</output><h2>Connected tools</h2><div id="tools"></div><details><summary>Runtime configuration</summary><pre id="profile"></pre></details><details><summary>Evaluation reports</summary><div id="reports"></div></details></aside></main>
+<footer id="notice" role="status"></footer><script src="/assets/app.js"></script></body></html>

@@ -1,0 +1,32 @@
+@startuml
+class VoiceSessionOrchestrator
+class AudioPipeline
+class InterruptionManager
+class SpeechOutputManager
+class AgentHarness
+class SteeringQueue
+class ContextManager
+class ContextCompactor
+class ToolExecutor
+class PermissionGate
+class SubagentManager
+class RemoteDispatcher
+interface Sandbox
+class DockerSandbox
+class ModalSandbox
+VoiceSessionOrchestrator *-- AudioPipeline
+VoiceSessionOrchestrator *-- InterruptionManager
+InterruptionManager --> SpeechOutputManager
+VoiceSessionOrchestrator --> AgentHarness
+AgentHarness --> SteeringQueue
+AgentHarness --> ContextManager
+ContextManager --> ContextCompactor
+AgentHarness --> ToolExecutor
+ToolExecutor --> PermissionGate
+AgentHarness --> SubagentManager
+SubagentManager --> RemoteDispatcher
+ToolExecutor --> RemoteDispatcher
+RemoteDispatcher --> Sandbox
+Sandbox <|.. DockerSandbox
+Sandbox <|.. ModalSandbox
+@enduml

@@ -1,0 +1,13 @@
+{
+  "servers": {
+    "worker": {
+      "url": "http://127.0.0.1:8766/mcp",
+      "tools": {
+        "run_python": "confirm",
+        "start_python": "confirm",
+        "job_status": "read",
+        "cancel_job": "confirm"
+      }
+    }
+  }
+}

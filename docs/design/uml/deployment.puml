@@ -1,0 +1,28 @@
+@startuml
+node "User device" as device
+cloud "Hosted providers (opt-in)" as providers
+node "Self-hosted services" {
+  node "TLS ingress" as edge
+  node "API and session service" as api
+  node "LiveKit" as media
+  node "Worker pool" as workers
+  database "PostgreSQL" as db
+  node "Redis" as redis
+  node "Telemetry and Opik" as telemetry
+}
+node "Isolated execution host" as local
+cloud "Remote sandbox provider" as remote
+device --> edge
+device <--> media : WebRTC
+edge --> api
+api <--> media
+api --> db
+api --> redis
+workers --> db
+workers --> redis
+api --> providers
+workers --> local
+workers --> remote
+workers ..> telemetry
+api ..> telemetry
+@enduml

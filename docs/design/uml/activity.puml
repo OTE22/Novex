@@ -1,0 +1,27 @@
+@startuml
+start
+:Receive typed tool proposal;
+:Validate arguments and actor permissions;
+if (Allowed?) then (yes)
+  if (Confirmation required?) then (yes)
+    :Request decision on exact proposal;
+    if (Approved and current?) then (yes)
+    else (no)
+      :Record rejection or supersession;
+      stop
+    endif
+  endif
+  :Claim operation under current task revision;
+  if (Code or filesystem job?) then (yes)
+    :Allocate bounded sandbox;
+    :Run job and collect scoped artifacts;
+    :Release sandbox;
+  else (scoped API)
+    :Call external tool and reconcile outcome;
+  endif
+  :Persist outcome and publish event;
+else (no)
+  :Record denial;
+endif
+stop
+@enduml

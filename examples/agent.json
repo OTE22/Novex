@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "work": {
+      "url": "https://calendar-connector.example/mcp",
+      "token_env": "WORK_MCP_TOKEN",
+      "tools": { "list_events": "read" }
+    }
+  },
+  "model": {
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "REPLACE_WITH_TOOL_CAPABLE_MODEL_ID",
+    "token_env": "MODEL_API_KEY"
+  }
+}

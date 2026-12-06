@@ -1,0 +1,31 @@
+@startuml
+state Session {
+  state "Audio input" as Input {
+    [*] --> Silent
+    Silent --> Listening : speech onset
+    Listening --> Ended : endpoint and final text
+    Ended --> Silent : turn committed
+  }
+  --
+  state "Audio output" as Output {
+    [*] --> Idle
+    Idle --> Speaking : first frame
+    Speaking --> Interrupted : barge-in
+    Interrupted --> Idle : fence and flush
+    Speaking --> Idle : last frame
+  }
+  --
+  state "Agent task" as Task {
+    [*] --> Queued
+    Queued --> Running : claim
+    Running --> AwaitingApproval : propose effect
+    AwaitingApproval --> Running : approve or steer
+    Running --> Reconciling : uncertain effect
+    Reconciling --> Done : confirmed
+    Running --> Done : completed
+    Running --> Failed : terminal error
+    Running --> Cancelled : explicit cancel before commit
+    AwaitingApproval --> Cancelled : explicit cancel
+  }
+}
+@enduml

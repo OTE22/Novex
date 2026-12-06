@@ -1,0 +1,26 @@
+name: Agent harness regressions
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: harness-ci
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    env:
+      HARNESS_TEST_PG: postgresql://postgres:harness-ci@127.0.0.1:5432/postgres
+      HARNESS_TEST_REDIS: redis://127.0.0.1:6379/0
+      HARNESS_TEST_CHROME: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --frozen --python 3.13 pytest -q
+      - run: uv run --frozen python -m voice_agent.evaluation evals/offline.json

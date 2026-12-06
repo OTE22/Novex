@@ -1,0 +1,18 @@
+@startuml
+object "session : VoiceSession" as s
+object "turn : ConversationTurn" as t
+object "booking : AgentTask" as a {
+  revision = 2
+  start = 11am
+}
+object "approval : PermissionRequest" as p {
+  proposalRevision = 2
+}
+object "createEvent : ToolCall" as c
+object "confirmed : ToolResult" as r
+s -- t
+t -- a
+a -- p
+a -- c
+c -- r
+@enduml

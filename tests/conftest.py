@@ -1,0 +1,56 @@
+"""Network fixtures isolate external providers from the agent under test."""
+from contextlib import contextmanager
+import socket
+from threading import Thread
+from time import monotonic, sleep
+
+import pytest
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+
+
+@contextmanager
+def serve(app):
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + 10
+            while not server.started and monotonic() < deadline:
+                sleep(0.01)
+            assert server.started
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=15)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def provider():
+    calls = []
+    mcp = FastMCP("external-test-provider", stateless_http=True, json_response=True)
+
+    @mcp.tool()
+    def list_events(day: str) -> dict:
+        """Return events from the external calendar fixture for the requested day."""
+        calls.append(("read", day))
+        return {"events": [{"title": "Design review", "day": day}]}
+
+    @mcp.tool()
+    def add_note(text: str) -> str:
+        """Record a note in the external test service."""
+        calls.append(("write", text))
+        return "Saved"
+
+    with serve(mcp.streamable_http_app()) as base:
+        yield base + "/mcp", calls
+
+
+@pytest.fixture(autouse=True)
+def isolated_runtime_environment(monkeypatch):
+    for name in ("VOICE_AGENT_DATABASE_URL", "VOICE_AGENT_REDIS_URL", "VOICE_AGENT_VIEWER_TOKEN", "DEEPGRAM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)

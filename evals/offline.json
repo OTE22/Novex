@@ -1,0 +1,4 @@
+[
+  {"id":"unregistered-tool","prompt":"/tool unknown__action {}","status":"failed","tools":[],"contains":["unavailable or unauthorized"]},
+  {"id":"no-provider","prompt":"Check my external calendar.","status":"failed","tools":[],"contains":["Configure a language model"]}
+]

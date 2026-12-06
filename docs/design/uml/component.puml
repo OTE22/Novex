@@ -1,0 +1,20 @@
+@startuml
+[CLI and TUI] --> [Session gateway]
+[Web GUI] --> [Session gateway]
+[Telegram and WhatsApp] --> [Session gateway]
+[Web GUI] <--> [Media orchestrator]
+[Media orchestrator] --> [Session gateway]
+[Session gateway] --> [Command bus]
+[Command bus] --> [Headless harness]
+[Headless harness] --> [Media orchestrator] : speech
+[Headless harness] --> [Authorized tools and workers]
+[Authorized tools and workers] --> [Sandbox adapter]
+[Headless harness] --> [State and outbox]
+[State and outbox] --> [Event bus]
+[Event bus] --> [Session gateway]
+[Headless harness] ..> [Opik exporter]
+[Authorized tools and workers] ..> [Opik exporter]
+[Evaluation runner] --> [Opik experiments]
+[Opik exporter] --> [Opik experiments]
+[Evaluation runner] --> [Regression gates]
+@enduml

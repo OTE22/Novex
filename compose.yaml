@@ -1,0 +1,16 @@
+services:
+  harness:
+    build: .
+    environment:
+      VOICE_AGENT_TOKEN: ${VOICE_AGENT_TOKEN:?Set a random service token}
+      VOICE_AGENT_CONFIG: /config/agent.json
+      WORK_MCP_TOKEN: ${WORK_MCP_TOKEN:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - harness-data:/data
+      - ${VOICE_AGENT_CONFIG_DIR:-./config}:/config:ro
+    restart: unless-stopped
+volumes:
+  harness-data:

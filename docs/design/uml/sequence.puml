@@ -1,0 +1,28 @@
+@startuml
+actor User
+participant "Linked client" as C
+participant "Voice output" as V
+participant "Harness and steering queue" as H
+database PostgreSQL as DB
+participant Calendar
+User -> C : Request meeting at ten
+C -> H : Submit final turn
+H -> Calendar : Read availability
+H -> V : Stream proposal for ten
+User -> C : Interrupt and say eleven
+C -> V : Stop and fence stale audio
+C -> H : Steer task to eleven
+H -> DB : Supersede old proposal and save revision 2
+H -> H : Compact context with current revision
+H -> C : Request approval for eleven
+User -> C : Approve exact proposal
+C -> H : Decide revision 2
+H -> DB : Claim operation and persist external ID
+H -> Calendar : Create event with external ID
+... worker disconnects after provider commit ...
+H -> Calendar : Reconcile by external ID
+Calendar --> H : Existing booking
+H -> DB : Commit result and outbox event
+C -> H : Resume with session cursor
+H --> C : Confirmed booking at eleven
+@enduml

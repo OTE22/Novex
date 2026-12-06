@@ -1,0 +1,36 @@
+"""Accept bounded inline artifacts returned by trusted external tools."""
+import base64
+import binascii
+import json
+import re
+
+
+def extract_artifacts(result, call_id):
+    payload = result
+    if isinstance(result,list) and len(result)==1 and isinstance(result[0],str):
+        try:
+            payload=json.loads(result[0])
+        except ValueError:
+            return result, []
+    if not isinstance(payload,dict) or not isinstance(payload.get("artifacts"),list):
+        return result, []
+    if len(payload["artifacts"]) > 4:
+        raise ValueError("Too many tool artifacts.")
+    records, metadata = [], []
+    for index, artifact in enumerate(payload["artifacts"]):
+        if not isinstance(artifact, dict):
+            raise ValueError("Invalid artifact.")
+        name = artifact.get("name","")
+        encoded = artifact.get("base64","")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}",name) or not isinstance(encoded,str) or len(encoded)>90000:
+            raise ValueError("Invalid artifact name or size.")
+        try:
+            data=base64.b64decode(encoded,validate=True)
+        except (ValueError,binascii.Error) as exc:
+            raise ValueError("Invalid artifact encoding.") from exc
+        if len(data)>65536:
+            raise ValueError("Artifact exceeds 64 KiB.")
+        key=f"{call_id}-{index}"
+        records.append((key,name,encoded))
+        metadata.append({"id":key,"name":name,"bytes":len(data)})
+    return {**payload,"artifacts":metadata}, records

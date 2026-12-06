@@ -1,0 +1,30 @@
+# Requirements and acceptance criteria
+
+Actors are the end user, session collaborator, administrator, evaluator and worker identity. The hybrid deployment explicitly enables each hosted provider. Targets below are proposed release criteria.
+
+| ID | Capability | Acceptance |
+|---|---|---|
+| FR-01 | Bidirectional voice | Browser sends and receives overlapping audio |
+| FR-02 | Streaming transcription | Partial and final text arrive in order during speech |
+| FR-03 | Streaming synthesis | Playback begins before text generation ends |
+| FR-04 | Voice activity detection | Detect speech in quiet and noisy audio |
+| FR-05 | Automatic turn detection | Commit each completed utterance once |
+| FR-06 | Barge-in | Fence old playback while preserving valid work |
+| FR-07 | Provider independence | Swap providers through configuration and handle failure |
+| FR-08 | Autonomous tools | Select a registered tool and validate its arguments |
+| FR-09 | Short and persistent memory | Resume authorized context and honor expiry |
+| FR-10 | Dynamic skills | Load scoped instructions at runtime |
+| FR-11 | Local and remote sandboxes | Run, cancel and clean up isolated jobs |
+| FR-12 | Multi-agent orchestration | Delegate concurrently within aggregate budget |
+| FR-13 | MCP integration | Discover and call authorized tools through MCP |
+| FR-14 | Human approval | Authorize exact external effects before dispatch |
+| FR-15 | Live dashboard | Display live execution, usage and approvals |
+| FR-16 | Multilingual conversation | Handle English, Levantine and MSA plus mixed turns |
+| FR-17 | Headless operation | Use CLI, TUI, API and channels without audio |
+| FR-18 | Replay and evaluation | Reconstruct traces and evaluate versioned fixtures |
+| NFR-01 | First audible response | Simple turn p95 ≤ 1 s from actual speech end |
+| NFR-02 | Playback stop latency | p95 ≤ 200 ms from speech onset to silence |
+| NFR-03 | Availability | Proposed 99.9% monthly successful session SLO |
+| NFR-04 | Concurrency and scaling | Sustain 100 simultaneous active sessions |
+| NFR-05 | Privacy and isolation | TLS, RBAC, scoped credentials, retention and tenant boundaries |
+| NFR-06 | Fault tolerance | Recover provider and worker failures consistently |
