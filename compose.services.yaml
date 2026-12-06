@@ -1,0 +1,32 @@
+services:
+  harness:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      VOICE_AGENT_DATABASE_URL: postgresql://harness:${HARNESS_DATABASE_PASSWORD:?Use a URL-safe password}@postgres:5432/harness
+      VOICE_AGENT_REDIS_URL: redis://redis:6379/0
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: ${HARNESS_DATABASE_PASSWORD:?Use a URL-safe password}
+      POSTGRES_DB: harness
+    volumes:
+      - harness-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  harness-postgres:

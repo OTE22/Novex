@@ -8,6 +8,10 @@ $pg = "voice-harness-pg-$run"
 $redis = "voice-harness-redis-$run"
 $pw = [guid]::NewGuid().ToString("N")
 $root = Split-Path $PSScriptRoot -Parent
+$originalEnv = @{}
+foreach ($key in "HARNESS_TEST_PG","HARNESS_TEST_REDIS","HARNESS_TEST_CHROME","HARNESS_TEST_DOCKER_IMAGE") {
+    $originalEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+}
 Push-Location $root
 try {
     docker run --rm -d --name $pg -p "127.0.0.1::5432" -e "POSTGRES_PASSWORD=$pw" postgres:16-alpine | Out-Null
@@ -29,6 +33,9 @@ try {
     $result = $LASTEXITCODE
 } finally {
     docker rm -f $pg $redis | Out-Null
+    foreach ($key in $originalEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($key,$originalEnv[$key])
+    }
     Pop-Location
 }
 exit $result

@@ -1,0 +1,202 @@
+"""Local transactional session store, command receipts and event journal."""
+from contextlib import contextmanager, nullcontext
+from threading import Lock
+import json
+import time
+import sqlite3
+import weakref
+
+from voice_agent.domain import Conflict, Missing
+from voice_agent.domain.events import session_event
+from voice_agent.infrastructure.persistence.storage import connection
+
+
+class SessionStore:
+    """Serializes commands per database and atomically records their resulting snapshots."""
+
+    def __init__(self, path):
+        self.path = path
+        self._writer = Lock()
+        self._sqlite = None
+        if not str(path).startswith(("postgres://", "postgresql://")):
+            self._sqlite = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+            self._sqlite.row_factory = sqlite3.Row
+            self._sqlite.execute("PRAGMA journal_mode=WAL")
+            weakref.finalize(self, self._sqlite.close)
+        with self._connection(write=True) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, status TEXT NOT NULL, state TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS dispatch_queue ON sessions(status);
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    session TEXT, id TEXT, name TEXT, content TEXT, PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS activity (session TEXT PRIMARY KEY, touched REAL);
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    platform TEXT, sender TEXT, session TEXT, seq INTEGER, PRIMARY KEY(platform,sender,session));
+                CREATE TABLE IF NOT EXISTS memory (
+                    owner TEXT, label TEXT, value TEXT, PRIMARY KEY(owner,label));
+                CREATE TABLE IF NOT EXISTS events (
+                    session TEXT, seq INTEGER, kind TEXT, state TEXT, PRIMARY KEY(session,seq));
+                CREATE TABLE IF NOT EXISTS receipts (
+                    owner TEXT, key TEXT, request TEXT, response TEXT, PRIMARY KEY(owner,key));
+            """)
+
+    @contextmanager
+    def _connection(self, *, write=False):
+        # Queue local writers once, rather than repeatedly contending on a file lock.
+        with self._writer if write else nullcontext():
+            if write and self._sqlite is not None:
+                self._sqlite.execute("BEGIN IMMEDIATE")
+                try:
+                    yield self._sqlite
+                    self._sqlite.commit()
+                except BaseException:
+                    self._sqlite.rollback()
+                    raise
+            else:
+                with connection(self.path, write=write) as db:
+                    yield db
+
+    def close(self):
+        with self._writer:
+            if self._sqlite:
+                self._sqlite.close()
+                self._sqlite = None
+
+    @staticmethod
+    def _load(db, owner, sid):
+        row = db.execute("SELECT state FROM sessions WHERE id=? AND owner=?", (sid, owner)).fetchone()
+        if not row:
+            raise Missing("Session not found.")
+        return json.loads(row["state"])
+
+    @staticmethod
+    def _save(db, owner, state, kind):
+        db.execute("INSERT INTO activity VALUES (?,?) ON CONFLICT(session) DO UPDATE SET touched=excluded.touched",
+                   (state["id"], time.time()))
+        state["sequence"] += 1
+        value = json.dumps(state)
+        db.execute("""INSERT INTO sessions VALUES (?,?,?,?) ON CONFLICT(id)
+            DO UPDATE SET status=excluded.status, state=excluded.state""",
+            (state["id"], owner, state["status"], value))
+        db.execute("INSERT INTO events VALUES (?,?,?,?)", (state["id"], state["sequence"], kind, value))
+
+    def command(self, owner, session_id, key, request, transition):
+        if not isinstance(key, str) or not key.strip() or len(key) > 128:
+            raise ValueError("Supply a command ID of 1 to 128 characters.")
+        signature = json.dumps(request)
+        with self._connection(write=True) as db:
+            row = db.execute("SELECT request,response FROM receipts WHERE owner=? AND key=?", (owner, key)).fetchone()
+            if row:
+                if row["request"] != signature:
+                    raise Conflict("Command ID reused for a different request.")
+                return json.loads(row["response"])
+            before = self._load(db, owner, session_id) if session_id else None
+            state, kind = transition(before)
+            self._save(db, owner, state, kind)
+            db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, json.dumps(state)))
+            return state
+
+    def get(self, owner, sid):
+        with self._connection() as db:
+            return self._load(db, owner, sid)
+
+    def sessions(self, owner):
+        with self._connection() as db:
+            return [json.loads(r["state"]) for r in db.execute(
+                "SELECT state FROM sessions LEFT JOIN activity ON id=session WHERE owner=? ORDER BY touched DESC", (owner,))]
+
+    def events(self, owner, sid, after):
+        with self._connection() as db:
+            self._load(db, owner, sid)
+            rows = db.execute("SELECT * FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 200", (sid, after))
+            return [session_event(row) for row in rows]
+
+    def next_job(self, excluded=()):
+        sql = "SELECT owner,state FROM sessions WHERE status IN ('queued','approved') ORDER BY id"
+        with self._connection() as db:
+            for row in db.execute(sql):
+                state = json.loads(row["state"])
+                if (state["id"], state["revision"]) not in excluded:
+                    return row["owner"], state
+        return None
+
+    def advance(self, owner, state, expected_sequence, kind, artifacts=()):
+        with self._connection(write=True) as db:
+            current = self._load(db, owner, state["id"])
+            if current["sequence"] != expected_sequence:
+                return False
+            for key, name, encoded in artifacts:
+                db.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (state["id"], key, name, encoded))
+            self._save(db, owner, state, kind)
+            return True
+
+    def recover(self):
+        # Called once by the single service that owns this data directory.
+        with self._connection(write=True) as db:
+            rows = db.execute("SELECT owner,state FROM sessions WHERE status='executing'").fetchall()
+            for row in rows:
+                state = json.loads(row["state"])
+                if state["pending"]["policy"] == "read":
+                    state.update(status="approved", message="Retrying interrupted read.")
+                else:
+                    state.update(status="uncertain", message="Check the external outcome before retrying.")
+                self._save(db, row["owner"], state, state["status"])
+
+    def notes(self, owner):
+        with self._connection() as db:
+            return {r["label"]: r["value"] for r in db.execute("SELECT label,value FROM memory WHERE owner=? ORDER BY label", (owner,))}
+
+    def note(self, owner, label, value):
+        if not label.strip() or len(label) > 80 or (value is not None and len(value) > 512):
+            raise ValueError("Use a label of 1 to 80 characters and a value up to 512 characters.")
+        with self._connection(write=True) as db:
+            if value is None:
+                db.execute("DELETE FROM memory WHERE owner=? AND label=?", (owner, label))
+            else:
+                if db.execute("SELECT count(*) AS total FROM memory WHERE owner=? AND label<>?", (owner, label)).fetchone()["total"] >= 16:
+                    raise ValueError("Memory limit of 16 preferences reached.")
+                db.execute("INSERT INTO memory VALUES(?,?,?) ON CONFLICT(owner,label) DO UPDATE SET value=excluded.value",
+                           (owner, label, value))
+
+    def received(self, owner, key):
+        with self._connection() as db:
+            return db.execute("SELECT 1 FROM receipts WHERE owner=? AND key=?", (owner, key)).fetchone() is not None
+
+    def link_cursor(self, platform, sender, session, seq, advance=False):
+        with self._connection(write=True) as db:
+            key = (platform, sender, session)
+            db.execute("INSERT INTO deliveries VALUES(?,?,?,?) ON CONFLICT DO NOTHING", (*key, seq))
+            if advance:
+                db.execute("UPDATE deliveries SET seq=? WHERE seq<? AND platform=? AND sender=? AND session=?", (seq, seq, *key))
+            return db.execute("SELECT seq FROM deliveries WHERE platform=? AND sender=? AND session=?", key).fetchone()["seq"]
+
+    def expire(self, days):
+        cutoff = time.time() - days * 86400
+        with self._connection(write=True) as db:
+            rows = db.execute("""SELECT id FROM sessions JOIN activity ON session=id WHERE touched<?
+                              AND id NOT IN (SELECT session FROM deliveries) AND status IN ('ready','done','cancelled','failed','ended','awaiting_approval')""", (cutoff,)).fetchall()
+            expired = {r["id"] for r in rows}
+            if not expired:
+                return
+            receipts = db.execute("SELECT owner,key,response FROM receipts").fetchall()
+            for receipt in receipts:
+                if json.loads(receipt["response"])["id"] in expired:
+                    db.execute("DELETE FROM receipts WHERE owner=? AND key=?", (receipt["owner"], receipt["key"]))
+            for sid in expired:
+                for table in ("deliveries", "events", "activity", "artifacts"):
+                    db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
+                db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+
+    def artifact(self, owner, sid, key):
+        with self._connection() as db:
+            self._load(db, owner, sid)
+            row = db.execute("SELECT name,content FROM artifacts WHERE session=? AND id=?", (sid,key)).fetchone()
+            if row is None:
+                raise Missing("Artifact not found.")
+            return row["name"], row["content"]
+
+    def counts(self, owner):
+        with self._connection() as db:
+            return {r["status"]:r["total"] for r in db.execute(
+                "SELECT status,count(*) AS total FROM sessions WHERE owner=? GROUP BY status", (owner,))}

@@ -1,6 +1,6 @@
 # Requirements traceability
 
-Architecture boundaries are defined in [the design](architecture.md). Each row identifies its design owner, implementation slice and acceptance test. Rows describe target coverage. The evidence below identifies the subset implemented and tested in the local headless profile.
+Architecture boundaries are defined in [the design](architecture/overview.md). Each row identifies its design owner, implementation slice and acceptance test. Rows describe target coverage. The evidence below identifies the subset implemented and tested in the local headless profile.
 
 | Requirement | Design owner | Slice | Planned test |
 |---|---|---|---|
@@ -33,12 +33,12 @@ Architecture boundaries are defined in [the design](architecture.md). Each row i
 
 | Capability | Implementation and contract evidence |
 |---|---|
-| FR-01 to FR-06, FR-16 | [Browser voice transport](../src/voice_agent/infrastructure/speech.py), [voice UI](../src/voice_agent/presentation/web/app.js), [generation and streaming checks](../tests/test_streaming.py). Acoustic and dialect quality baselines need consented fixtures. |
-| FR-07, FR-08, FR-13 | [Model adapter](../src/voice_agent/infrastructure/model.py), [external MCP registry](../src/voice_agent/infrastructure/connectors.py), [model-to-external-service regression](../tests/test_api.py). |
-| FR-09, FR-10 | [Context compaction](../src/voice_agent/application/compaction.py), [skill loading](../src/voice_agent/application/skills.py), [memory, context and skills tests](../tests/test_features.py). |
-| FR-11, FR-12 | [Isolated local and remote MCP worker](../src/voice_agent/infrastructure/sandbox_server.py), [bounded delegation](../src/voice_agent/application/delegation.py), [child-grant tests](../tests/test_policy.py). Modal requires a provisioned account. |
-| FR-14, NFR-05, NFR-06 | [Harness decisions and steering](../src/voice_agent/application/harness.py), [external write recovery tests](../tests/test_harness.py), [role tests](../tests/test_policy.py). |
-| FR-15, FR-17 | [Web control center](../src/voice_agent/presentation/web/index.html), [CLI over HTTP](../tests/test_cli.py), [browser approval test](../tests/test_browser.py), [verified channel adapters](../src/voice_agent/presentation/channels.py). |
-| FR-18 | [Replayable journal](../src/voice_agent/infrastructure/sessions.py), [regression runner](../src/voice_agent/evaluation.py), [Opik export](../src/voice_agent/infrastructure/telemetry.py). |
-| Storage and synchronization | [PostgreSQL and Redis contract](../tests/test_deployment.py). |
+| FR-01 to FR-06, FR-16 | [Browser voice transport](../src/voice_agent/presentation/websocket/speech.py), [voice UI](../frontend/dashboard/app.js), [generation and streaming checks](../tests/interruption/test_streaming.py). Acoustic and dialect quality baselines need consented fixtures. |
+| FR-07, FR-08, FR-13 | [Model adapter](../src/voice_agent/infrastructure/llm/chat.py), [external MCP registry](../src/voice_agent/infrastructure/mcp/registry.py), [model-to-external-service regression](../tests/integration/test_api.py). |
+| FR-09, FR-10 | [Context compaction](../src/voice_agent/application/harness/compaction.py), [skill loading](../src/voice_agent/application/harness/skill_manager.py), [memory, context and skills tests](../tests/unit/test_features.py). |
+| FR-11, FR-12 | [Isolated local and remote MCP worker](../src/voice_agent/infrastructure/sandbox/server.py), [bounded delegation](../src/voice_agent/application/harness/subagent_manager.py), [child-grant tests](../tests/security/test_policy.py). Modal requires a provisioned account. |
+| FR-14, NFR-05, NFR-06 | [Harness decisions and steering](../src/voice_agent/application/harness/agent_loop.py), [external write recovery tests](../tests/interruption/test_harness.py), [role tests](../tests/security/test_policy.py). |
+| FR-15, FR-17 | [Web control center](../frontend/dashboard/index.html), [CLI over HTTP](../tests/integration/test_cli.py), [browser approval test](../tests/e2e/test_browser.py), [verified channel adapters](../src/voice_agent/presentation/webhooks/channels.py). |
+| FR-18 | [Replayable journal](../src/voice_agent/infrastructure/persistence/sessions.py), [regression runner](../src/voice_agent/evaluation.py), [Opik export](../src/voice_agent/infrastructure/observability/opik.py). |
+| Storage and synchronization | [PostgreSQL and Redis contract](../tests/contract/test_deployment.py). |
 | Production targets | One-second first audio, 200 ms interruption, 100 live voice sessions and monthly 99.9% availability require deployment measurements. |

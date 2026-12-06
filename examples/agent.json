@@ -1,9 +1,9 @@
 {
   "servers": {
     "work": {
-      "url": "https://calendar-connector.example/mcp",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1self",
       "token_env": "WORK_MCP_TOKEN",
-      "tools": { "list_events": "read" }
+      "tools": { "list_calendars": "read", "list_events": "read", "suggest_time": "read" }
     }
   },
   "model": {

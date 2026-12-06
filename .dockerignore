@@ -1,7 +1,8 @@
-.git
-.venv
-.pytest_cache
-.voice-agent
-config
+**
+!requirements.txt
+!src/
+!src/**
+!frontend/
+!frontend/**
 **/__pycache__
-.env*
+**/*.pyc

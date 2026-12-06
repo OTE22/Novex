@@ -1,0 +1,1 @@
+"""Voice harness acceptance suite."""

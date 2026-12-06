@@ -1,6 +1,9 @@
 services:
   harness:
     build: .
+    env_file:
+      - path: .env
+        required: false
     environment:
       VOICE_AGENT_TOKEN: ${VOICE_AGENT_TOKEN:?Set a random service token}
       VOICE_AGENT_CONFIG: /config/agent.json

@@ -9,9 +9,10 @@ from time import monotonic
 from uuid import uuid4
 
 from voice_agent.application.harness import AgentHarness
-from voice_agent.infrastructure.connectors import AgentConfig, MCPRegistry
-from voice_agent.infrastructure.model import ChatModel
-from voice_agent.infrastructure.sessions import SessionStore
+from voice_agent.config import AgentConfig
+from voice_agent.infrastructure.mcp.registry import MCPRegistry
+from voice_agent.infrastructure.llm.chat import ChatModel
+from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
 def edit_distance(reference, actual):
@@ -70,7 +71,7 @@ def main():
         report["regressions"] = [entry["case"] for entry in scores if not entry["passed"] and entry["case"] in passed_before]
     result = json.dumps(report, indent=2, ensure_ascii=False)
     if config.opik_endpoint:
-        from voice_agent.infrastructure.telemetry import OpikExporter
+        from voice_agent.infrastructure.observability.opik import OpikExporter
         exporter = OpikExporter(config.opik_endpoint)
         exporter.evaluation(report)
         exporter.stop.set()

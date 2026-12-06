@@ -2,14 +2,15 @@
 from pathlib import Path
 import os
 
-from voice_agent.application.delegation import DelegatingRegistry
-from voice_agent.application.skills import SkillManager
-from voice_agent.infrastructure.telemetry import OpikExporter
-from voice_agent.presentation.channels import Channels
+from voice_agent.application.harness.subagent_manager import DelegatingRegistry
+from voice_agent.application.harness.skill_manager import SkillManager
+from voice_agent.infrastructure.observability.opik import OpikExporter
+from voice_agent.presentation.webhooks.channels import Channels
 from voice_agent.application.harness import AgentHarness
-from voice_agent.infrastructure.connectors import AgentConfig, MCPRegistry
-from voice_agent.infrastructure.model import ChatModel, FallbackModel
-from voice_agent.infrastructure.sessions import SessionStore
+from voice_agent.config import AgentConfig
+from voice_agent.infrastructure.mcp.registry import MCPRegistry
+from voice_agent.infrastructure.llm.chat import ChatModel, FallbackModel
+from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
 def build_harness(directory, config_path=None):
