@@ -50,5 +50,14 @@ def test_model_selects_real_external_tool_and_answers(tmp_path, provider):
                 "tool_requested", "tool_started", "tool_completed", "answered"]
             client.headers["Authorization"] = "Bearer " + "b" * 32
             assert client.get(path).status_code == client.get(path + "/events").status_code == 404
-    assert calls == [("read", "tomorrow")]
+        from pathlib import Path
+        from voice_agent.evaluation import run_cases
+        evaluation = build_harness(tmp_path / "evaluations", config)
+        try:
+            for suite in ("tool_accuracy", "conversation_quality"):
+                cases = json.loads((Path("evals") / suite / "lookup.json").read_bytes())
+                assert all(row["passed"] for row in run_cases(cases, evaluation))
+        finally:
+            evaluation.store.close()
+    assert calls == [("read", "tomorrow")] * 3
 

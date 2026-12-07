@@ -2,9 +2,55 @@
 
 This document describes the target architecture. See [the operational profile](../runbooks/operations.md) for implemented transports and recovery semantics. The scheduling walkthrough illustrates interaction with an external connector. Its calendar data and provider-specific logic live outside the harness.
 
+## Runtime connections
+
+```mermaid
+flowchart LR
+    subgraph Clients
+      CLI["CLI / TUI"]
+      UI["Browser dashboard + microphone"]
+      Chat["Telegram / WhatsApp"]
+      Phone["Linked Twilio call"]
+    end
+    CLI --> API["Authenticated session API"]
+    UI --> API
+    Chat --> Hook["Verified webhook adapters"]
+    Phone --> Hook
+    Hook --> Commands
+    UI <-->|"PCM + speech events"| Media["Voice orchestration · WebSocket / WebRTC"]
+    Media <--> Speech["STT / TTS or native speech provider"]
+    Media -->|"native handoff"| Commands
+    API --> Commands["Start, turn, steer, approve, cancel, end"]
+    Commands --> Store[("SQLite / PostgreSQL · commands, receipts, journal")]
+    Store -->|"queued or approved step"| Agent["Agent loop"]
+    Agent --> Context["Context compaction + memory + skills"]
+    Context --> Model["Configured LLM"]
+    Model --> Gate["Tool schema + permission gate"]
+    Gate -->|"requires approval"| Store
+    Gate -->|"permitted dispatch"| Registry["Tool registry"]
+    Registry --> Calendar["External MCP tools · calendar and others"]
+    Registry --> Children["Parallel read-only subagents"]
+    Registry --> Worker["Sandbox MCP worker"]
+    Worker --> Docker["Docker / Podman"]
+    Worker --> Modal["Modal remote sandbox"]
+    Agent -->|"commit result or speech segment"| Store
+    Agent -.-> Opik["Opik trace export"]
+    Store --> Events["Sequenced replay and SSE"]
+    Redis["Redis wakeups"] -.-> Events
+    Events --> UI
+    Store --> Hook
+    Cases["Versioned eval cases"] --> Agent
+    Store --> Scores["Score outcome, calls, arguments and events"]
+    Scores -.-> Opik
+    classDef durable fill:#e4f4f0,stroke:#16705b,color:#13372f
+    classDef external fill:#eef2fb,stroke:#425fa8,color:#1b2943
+    class Store,Events,Commands durable
+    class Speech,Calendar,Modal,Opik,Model external
+```
+
 ## Session boundary
 
-CLI and TUI clients, the web control center, signed webhooks, and linked WhatsApp and Telegram accounts reach the same authenticated session service. New chats start independent conversations. An explicit, authorized resume links a channel to an existing session. Derive tenant and actor from verified identity. Enforce session membership on every command, subscription, replay and artifact fetch. Channel replies honor the destination's visibility, especially for shared chats. Voice notes use transcription and ordinary turns. Browser duplex audio uses WebRTC.
+CLI and TUI clients, the web control center, signed webhooks, and linked WhatsApp and Telegram accounts reach the same authenticated session service. New chats start independent conversations. An explicit, authorized resume links a channel to an existing session. Derive tenant and actor from verified identity. Enforce session membership on every command, subscription, replay and artifact fetch. Channel replies honor the destination's visibility, especially for shared chats. Voice notes use transcription and ordinary turns. Browser PCM can use WebSocket or the opt-in WebRTC data channel.
 
 ## Scheduling walkthrough
 

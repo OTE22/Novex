@@ -13,10 +13,17 @@ from voice_agent.application.use_cases.process_turn import process_turn
 from voice_agent.application.use_cases.approve_action import decide_action
 from voice_agent.application.use_cases.end_session import end_session
 from voice_agent.domain.entities.agent_task import consume_step
-from voice_agent.domain.value_objects.tool_call import proposal
+from voice_agent.domain.value_objects.tool_call import ToolCall
 from voice_agent.domain.value_objects.tool_result import record_result
 from voice_agent.application.ports import LanguageModel, ToolRegistry
 from voice_agent.domain import Conflict
+
+
+def failure_types(exc):
+    """Report nested transport failure classes without logging credentials or content."""
+    if isinstance(exc, BaseExceptionGroup):
+        return ", ".join(sorted({failure_types(item) for item in exc.exceptions}))
+    return type(exc).__name__
 
 
 class AgentHarness:
@@ -100,7 +107,7 @@ class AgentHarness:
             raise ValueError(f"Tool is unavailable or unauthorized: {name}")
         validate_call(tool, arguments)
         consume_step(state)
-        state["pending"] = proposal(tool, arguments)
+        state["pending"] = ToolCall.propose(tool, arguments)
         state["status"] = "approved" if tool.policy == "read" else "awaiting_approval"
         state["message"] = "Reading from external tool." if tool.policy == "read" else "Review tool and arguments."
         return "tool_requested"
@@ -149,8 +156,8 @@ class AgentHarness:
                 kind = "tool_completed"
         except Exception as exc:
             # Connector failures may contain credentials or personal data in their URL/body.
-            logging.getLogger(__name__).warning("Agent step failed (%s)", type(exc).__name__)
-            uncertain = attempted and state["pending"]["policy"] == "confirm"
+            logging.getLogger(__name__).warning("Agent step failed (%s)", failure_types(exc))
+            uncertain = attempted and call["policy"] == "confirm"
             message = "External outcome is uncertain. Check the provider before repeating this action." if uncertain else (
                 str(exc) if isinstance(exc, ValueError) and not attempted else "External provider failed. Check its connection and configuration.")
             state.update(status="uncertain" if uncertain else "failed", message=message)

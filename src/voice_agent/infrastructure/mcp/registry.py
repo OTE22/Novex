@@ -29,8 +29,9 @@ class MCPRegistry:
                 self.routes[alias] = (config, name)
 
     @asynccontextmanager
-    async def _connect(self, config):
-        async with httpx.AsyncClient(headers=bearer_headers(config.token_env), timeout=20) as http:
+    async def _connect(self, config, timeout=30):
+        limits = httpx.Timeout(timeout, connect=min(timeout, 10))
+        async with httpx.AsyncClient(headers=bearer_headers(config.token_env), timeout=limits) as http:
             async with streamable_http_client(config.url, http_client=http) as (reader, writer, _):
                 async with ClientSession(reader, writer) as client:
                     await client.initialize()
@@ -76,8 +77,8 @@ class MCPRegistry:
 
     async def _invoke(self, tool, arguments):
         config, remote_name = self.routes[tool.name]
-        async with asyncio.timeout(45):
-            async with self._connect(config) as client:
+        async with asyncio.timeout(config.tool_timeout_seconds):
+            async with self._connect(config, config.tool_timeout_seconds) as client:
                 result = await client.call_tool(remote_name, arguments)
                 if result.isError:
                     raise RuntimeError("External tool reported an error.")

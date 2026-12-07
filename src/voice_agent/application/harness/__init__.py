@@ -1,5 +1,6 @@
 """Public interface to the headless agent."""
 from .compaction import context_messages
+from .tool_executor import validate_call
 
 
 def __getattr__(name):
@@ -9,4 +10,4 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-__all__ = ["AgentHarness", "context_messages"]
+__all__ = ["AgentHarness", "context_messages", "validate_call"]

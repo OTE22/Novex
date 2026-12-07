@@ -33,6 +33,11 @@ def test_native_voice_handoff_uses_harness(tmp_path, monkeypatch):
             yield json.dumps({"type":"response.done","response":{"id":"r","status":"completed","output":[{
                 "type":"function_call","name":"ask_harness","call_id":"c","arguments":json.dumps({"message":"hello"})}]}})
             await asyncio.wait_for(done.wait(),5)
+            metadata = sent[-1]["response"]["metadata"]
+            yield json.dumps({"type":"response.created","response":{"id":"speech","metadata":metadata}})
+            yield json.dumps({"type":"response.output_audio.delta","response_id":"speech","delta":"AAA="})
+            yield json.dumps({"type":"input_audio_buffer.speech_started"})
+            yield json.dumps({"type":"response.output_audio.delta","response_id":"speech","delta":"stale"})
 
     @asynccontextmanager
     async def fake_connect(*args,**kwargs):
@@ -52,7 +57,7 @@ def test_native_voice_handoff_uses_harness(tmp_path, monkeypatch):
 
     monkeypatch.setattr(realtime,"connect",fake_connect)
     asyncio.run(exercise())
-    assert browser_events == [{"kind":"ready"}]
+    assert browser_events == [{"kind":"ready"}, {"kind":"audio","revision":1,"data":"AAA="}, {"kind":"onset"}]
     assert sent[0]["session"]["tools"][0]["name"] == "ask_harness"
     assert "Configure a language model" in sent[-2]["item"]["output"]
     assert harness.get("user",sid)["history"][0]["content"] == "hello"

@@ -43,6 +43,9 @@ class PeerService:
     async def answer(self, offer, converse):
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
+        media = [line for line in offer.splitlines() if line.startswith("m=")]
+        if len(media) != 1 or not media[0].startswith("m=application "):
+            raise ValueError("Offer must contain a single data connection.")
         if len(self.peers) >= 32:
             raise HTTPException(503, "Voice peer capacity reached.")
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))

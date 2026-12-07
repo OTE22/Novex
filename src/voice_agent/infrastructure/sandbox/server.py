@@ -1,6 +1,7 @@
 """Serve bounded local and remote sandbox jobs over MCP."""
 import argparse
 import asyncio
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
@@ -8,13 +9,16 @@ from voice_agent.application.ports.sandbox import SandboxRunner
 from voice_agent.domain.entities.sandbox_session import execute_job, job_id
 from .docker_sandbox import docker_run, podman_run
 from .guest import filenames
+from .journal import JobJournal
+from voice_agent.infrastructure.workers.lease import dispatcher_lease
 from .remote_sandbox import modal_run
 
 
 class SandboxJobs:
     """Owns worker-local job handles, bounded concurrency, cancellation and recent results."""
 
-    def __init__(self, run: SandboxRunner):
+    def __init__(self, run: SandboxRunner, journal=None):
+        self.journal = journal
         self.run = run
         self.tasks = {}
 
@@ -30,30 +34,57 @@ class SandboxJobs:
             if self.tasks[key].done():
                 del self.tasks[key]
         key = job_id()
-        self.tasks[key] = asyncio.create_task(execute_job(self.run, source, outputs))
+        if self.journal:
+            self.journal.save(key, {"status": "running"})
+
+        async def execute():
+            result = await execute_job(self.run, source, outputs)
+            if self.journal:
+                self.journal.save(key, result)
+            return result
+
+        self.tasks[key] = asyncio.create_task(execute())
         return key
 
     def status(self, key):
+        if key not in self.tasks:
+            if self.journal:
+                return self.journal.get(key)
+            raise ValueError("Unknown or expired sandbox job.")
         task = self.tasks[key]
         if task.cancelled():
             return {"status":"cancelled"}
         return task.result() if task.done() else {"status":"running"}
 
     async def cancel(self, key):
+        if key not in self.tasks:
+            return self.status(key)
         task = self.tasks[key]
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return self.status(key)
+        result = self.status(key)
+        if self.journal and task.cancelled():
+            self.journal.save(key, result)
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=["docker", "podman", "modal"], required=True)
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--data", type=Path, default=Path(".voice-agent/sandbox"), help="worker-local job journal directory")
     args = parser.parse_args()
-    service = FastMCP("isolated-worker", host="127.0.0.1", port=args.port, stateless_http=True, json_response=True)
-    jobs = SandboxJobs({"docker": docker_run, "podman": podman_run, "modal": modal_run}[args.backend])
+    args.data.mkdir(parents=True, exist_ok=True)
+    journal = args.data / "jobs.sqlite3"
+    with dispatcher_lease(journal):
+        backend = {"docker": docker_run, "podman": podman_run, "modal": modal_run}[args.backend]
+        jobs = SandboxJobs(backend, JobJournal(journal))
+        create_worker(jobs, args.port).run(transport="streamable-http")
+
+
+def create_worker(jobs, port=8766):
+    service = FastMCP("isolated-worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True)
 
     @service.tool()
     async def run_python(source: str, outputs: list[str] | None = None) -> dict:
@@ -76,7 +107,7 @@ def main():
         """Terminate a specific sandbox job and wait for cleanup."""
         return await jobs.cancel(job_id)
 
-    service.run(transport="streamable-http")
+    return service
 
 
 if __name__ == "__main__":

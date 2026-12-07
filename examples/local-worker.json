@@ -7,7 +7,8 @@
         "start_python": "confirm",
         "job_status": "read",
         "cancel_job": "confirm"
-      }
+      },
+      "tool_timeout_seconds": 90
     }
   }
 }

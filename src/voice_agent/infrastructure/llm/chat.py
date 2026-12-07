@@ -2,7 +2,7 @@
 import json
 import httpx
 
-from voice_agent.infrastructure.mcp.registry import bearer_headers
+from voice_agent.config import bearer_headers
 
 
 class ChatModel:

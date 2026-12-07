@@ -42,3 +42,9 @@ Architecture boundaries are defined in [the design](architecture/overview.md). E
 | FR-18 | [Replayable journal](../src/voice_agent/infrastructure/persistence/sessions.py), [regression runner](../src/voice_agent/evaluation.py), [Opik export](../src/voice_agent/infrastructure/observability/opik.py). |
 | Storage and synchronization | [PostgreSQL and Redis contract](../tests/contract/test_deployment.py). |
 | Production targets | One-second first audio, 200 ms interruption, 100 live voice sessions and monthly 99.9% availability require deployment measurements. |
+| Authenticated voice transports | [Real WebRTC data channel round trip](../tests/audio/test_webrtc.py), [signed Twilio callbacks and retry handling](../tests/contract/test_telephony.py). |
+| Dispatch and closure | [Exclusive dispatcher lease, readiness and stale work after session close](../tests/integration/test_lifecycle.py). |
+| Parallel delegation and command races | [Three-way concurrent delegation and overlapping retries](../tests/load/test_concurrency.py). |
+| Remote worker lifecycle | [Modal SDK-boundary success and failure cleanup](../tests/contract/test_modal.py), [worker restart journal](../tests/contract/test_sandbox_journal.py). |
+| Evaluation export | [Opik HTTP ingestion contract and saved delivery state](../tests/contract/test_opik.py). |
+| Channel steering and end-to-end sandbox dispatch | [Signed WhatsApp steering](../tests/integration/test_whatsapp.py), [approval to MCP to Docker](../tests/contract/test_sandbox.py). |

@@ -29,7 +29,7 @@ try {
     $env:HARNESS_TEST_REDIS = "redis://127.0.0.1:$redisPort/0"
     $env:HARNESS_TEST_CHROME = $Chrome
     $env:HARNESS_TEST_DOCKER_IMAGE = $PythonImage
-    uv run --frozen pytest -q --tb=short --basetemp ".pytest_cache/run-$run"
+    uv run --all-extras --frozen pytest -q --tb=short --basetemp ".pytest_cache/run-$run"
     $result = $LASTEXITCODE
 } finally {
     docker rm -f $pg $redis | Out-Null

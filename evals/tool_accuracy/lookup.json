@@ -1,4 +1,18 @@
 [
-  {"id":"lookup-exact-argument","prompt":"/tool fixture__lookup {\"key\":\"alpha\"}","status":"done",
-   "tools":["fixture__lookup"],"arguments":[{"key":"alpha"}],"contains":["green"]}
+  {
+    "id": "lookup-exact-argument",
+    "prompt": "/tool work__list_events {\"day\":\"tomorrow\"}",
+    "status": "done",
+    "tools": [
+      "work__list_events"
+    ],
+    "arguments": [
+      {
+        "day": "tomorrow"
+      }
+    ],
+    "contains": [
+      "Design review"
+    ]
+  }
 ]

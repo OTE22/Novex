@@ -20,7 +20,7 @@ For the local worker, provision a trusted Python image on a dedicated Docker hos
 uv run python -m voice_agent.infrastructure.sandbox_server --backend docker --port 8766
 ```
 
-Configure a server with URL `http://127.0.0.1:8766/mcp` and tool policy `{"run_python":"confirm"}`. For Modal, provision the Modal account and SDK credential on the worker host, then run `uv run --with modal python -m voice_agent.infrastructure.sandbox_server --backend modal`. Optional `VOICE_AGENT_MODAL_APP` selects the app. Modal execution creates a remote sandbox only when the approved call runs. No host files or agent credentials are mounted into the guest. For background jobs register start_python and cancel_job with confirmation, and job_status for read access. Cancelling by job handle waits for worker cleanup. Both modes return bounded text. Optionally supply outputs with up to four filenames, each up to 64 KiB, written in the job's working directory. The harness persists validated artifacts and serves them to authorized session clients. The worker binds to loopback and trusts callers on its host. Place an authenticated gateway in front of it for use across machines.
+Configure a server with URL `http://127.0.0.1:8766/mcp` and tool policy `{"run_python":"confirm"}`. For Modal, provision the Modal account and SDK credential on the worker host, then run `uv run --frozen --extra modal python -m voice_agent.infrastructure.sandbox_server --backend modal`. Optional `VOICE_AGENT_MODAL_APP` selects the app. Modal execution creates a remote sandbox only when the approved call runs. No host files or agent credentials are mounted into the guest. For background jobs register start_python and cancel_job with confirmation, and job_status for read access. Cancelling by job handle waits for worker cleanup. Both modes return bounded text. Optionally supply outputs with up to four filenames, each up to 64 KiB, written in the job's working directory. The harness persists validated artifacts and serves them to authorized session clients. The worker binds to loopback and trusts callers on its host. Place an authenticated gateway in front of it for use across machines.
 
 ## Telegram and WhatsApp
 
@@ -60,6 +60,49 @@ For the database-backed Compose profile, set a URL-safe HARNESS_DATABASE_PASSWOR
 
 Run `scripts/verify-local.ps1` for the full Windows suite with headless Chrome, PostgreSQL, Redis and Docker. Its test databases and containers are disposable. The read-only `/metrics` endpoint exposes session counts by state in Prometheus format. Replay session in the web control center lets an operator scrub committed events while all action controls are disabled. Select a configured fallback model in the control center to change the primary provider for the lifetime of the process.
 
-## Verified build
+## Historical verification before the repository reorganization
 
 On December 6, 2026 the integrated Windows suite passed all 17 tests using headless Chrome, disposable PostgreSQL and Redis, and a restricted Docker worker. The browser test replayed a completed session without repeating the approved tool call. The two offline evaluation cases matched their baseline. The final Linux application image was built with verified locked wheels and networking disabled during installation, then started and checked for authenticated session creation and packaged web assets. The local image tag is `voice-agent-harness:local`. Live external account access and the production SLOs remain unverified.
+
+## Service deployment
+
+A database-scoped lease guards startup recovery. Run one dispatcher for each database. Additional HTTP replicas can use PostgreSQL and `VOICE_AGENT_API_ONLY=1`. Configure Redis on all replicas for worker notifications. Every client can catch up from the durable sequence cursor. Use `/health/live` for process liveness and `/health/ready` for database and dispatcher readiness. Select primary models per process or restart replicas with a shared configuration.
+
+Apply the read-only container profile with `docker compose -f compose.yaml -f deploy/compose.readonly.yaml up --build`. The profile keeps the data volume writable and grants temporary scratch space under `/tmp`. Exercise backup restore and external write reconciliation in staging before accepting traffic.
+
+## Optional transports and workers
+
+- Run `uv sync --frozen --all-extras` to install the locked WebRTC, Twilio and Modal SDKs. Start the service using `uv run --frozen --all-extras voice-agent serve`. The base service works with its core dependencies.
+- Set `VOICE_AGENT_WEBRTC=1` and configure a streaming or native speech provider. Choose **WebRTC** in the browser. Negotiation uses an authenticated HTTP offer and an ordered data channel for the existing PCM protocol. This transport uses host ICE candidates and requires a directly reachable server address and UDP ports. Use the WebSocket transport on networks that need a relay.
+- Set `VOICE_AGENT_TWILIO_URL` to the exact public HTTPS URL ending in `/webhooks/twilio/voice`, `VOICE_AGENT_TWILIO_CALL_SID` to the specific trusted call, `VOICE_AGENT_TWILIO_SESSION` to an existing local session, and `TWILIO_AUTH_TOKEN` for signature verification. Route the provisioned call to that URL by POST. TwiML Gather transcribes each utterance. TwiML Say reads the result. Review pending external writes in a linked client.
+- Select `--backend docker`, `--backend podman` or `--backend modal` when starting `python -m voice_agent.infrastructure.sandbox_server`. Preload the trusted Linux Python image locally for Docker and Podman. Podman needs working resource limits. For Modal, provision the worker identity and app and install the optional SDK on the worker. Verify cleanup, artifact return and explicit cancellation in your target account.
+- To deploy the bundled sample skill, configure `skills_dir` relative to the agent JSON file and make the repository's `skills/` directory readable there.
+
+## Evaluation commands
+
+```sh
+uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --output baseline.json
+uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --baseline baseline.json
+uv run --frozen python -m voice_agent.evaluation evals/replay/denied.json
+uv run --frozen python evals/latency/load.py --sessions 100
+```
+
+The tool and conversation datasets expect a dedicated fixture that advertises the read-only tool `work__list_events` and returns a “Design review” event for tomorrow. The integration suite runs them through the model and MCP wire adapters. For a quality comparison on a real model, run the same evaluation command with the relevant dataset and `--config` pointing to a dedicated read-only fixture configuration. A failing case exits with status 1. Opik delivery state is included in exported evaluation reports when configured.
+
+For the container with optional provider SDKs, add `-f deploy/compose.providers.yaml` to the Compose invocation. Its build uses the hash-locked dependency export under `deploy/`.
+
+The sandbox worker keeps its last 64 completed job results in a local SQLite journal under `.voice-agent/sandbox`. Select a persistent directory with `--data`. A job that was in flight at process loss is reported as uncertain after restart. Recover its outcome at the worker or provider before submitting it again.
+
+## Verification of the reorganized repository
+
+On December 6, 2026 the complete local suite passed 30 tests with zero skips in 56.99 seconds. Starlette emitted one deprecation warning about the HTTP client used by its test client. Chrome sent synthetic microphone PCM through a real WebRTC connection to a fixture recognizer and displayed the resulting shared session turn. PostgreSQL, Redis, the Docker isolation and cancellation tests, signed Twilio form callbacks, Opik HTTP ingestion, parallel delegation and stale-generation handling also ran. The hosted speech, messaging, Opik, calendar and Modal accounts need staging verification. Podman needs verification on a host with that engine installed.
+
+The two offline regression cases matched the checked-in baseline. The replay case matched the expected event sequence. The integration suite ran the tool-argument and grounded-conversation datasets against local MCP and model fixtures. The Python wheel served the dashboard and accepted a session command from an isolated extraction. The core Linux image built with offline locked wheels and ran with networking disabled and a read-only root filesystem.
+
+Two 100-session SQLite runs on this development host measured p95 end-to-end headless turn times of 5,921 ms and 594 ms. The first overlapped other verification work. These tests used a deterministic model without speech or external inference. Live first-audio latency, barge-in timing, acoustic accuracy, 100 simultaneous voice sessions and sustained availability still require representative production measurements.
+
+Each MCP server can set `tool_timeout_seconds` (5–300 seconds, default 45). The HTTP read timeout and invocation deadline share this budget. The worker example allows 90 seconds for provisioning, execution and cleanup. If a confirmed dispatch times out, reconcile the outcome before issuing a new command.
+
+A signed WhatsApp correction appeared in the existing API session once under repeated delivery. The integrated worker regression confirmed an approved request traversed MCP, executed in Docker and returned 42. An earlier standalone smoke attempt produced an uncertain outcome. Its nested transport cause was unavailable. A fresh run completed successfully. The harness now logs nested exception types without request contents.
+
+The optional Linux provider image also built from the pinned dependency hashes. It loaded the native media libraries and Modal SDK, exposed WebRTC capability and handled a signed Twilio fixture callback with networking disabled and a read-only root filesystem.

@@ -1,5 +1,7 @@
 **
 !requirements.txt
+!deploy/
+!deploy/requirements-providers.txt
 !src/
 !src/**
 !frontend/

@@ -1,4 +1,19 @@
 [
-  {"id":"ground-answer-in-lookup","cohort":"en","prompt":"Look up the color for alpha using the external lookup tool.",
-   "status":"done","tools":["fixture__lookup"],"arguments":[{"key":"alpha"}],"contains":["green"]}
+  {
+    "id": "ground-answer-in-lookup",
+    "cohort": "en",
+    "prompt": "Check my external calendar for tomorrow.",
+    "status": "done",
+    "tools": [
+      "work__list_events"
+    ],
+    "arguments": [
+      {
+        "day": "tomorrow"
+      }
+    ],
+    "contains": [
+      "Design review"
+    ]
+  }
 ]

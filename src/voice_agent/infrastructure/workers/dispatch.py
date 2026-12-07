@@ -5,9 +5,10 @@ import logging
 from voice_agent.application.ports.event_bus import notify
 
 
-async def dispatch_jobs(harness, stop):
+async def dispatch_jobs(harness, stop, check_lease):
     active = {}
     next_expiry = 0
+    next_lease_check = 0
 
     async def run(job):
         await asyncio.to_thread(harness.dispatch_one, job)
@@ -20,6 +21,9 @@ async def dispatch_jobs(harness, stop):
     try:
         while not stop.is_set():
             now = asyncio.get_running_loop().time()
+            if now >= next_lease_check:
+                await asyncio.to_thread(check_lease)
+                next_lease_check = now + 1
             if harness.retention_days and now >= next_expiry:
                 await asyncio.to_thread(harness.store.expire, harness.retention_days)
                 next_expiry = now + 3600

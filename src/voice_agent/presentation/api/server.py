@@ -63,14 +63,14 @@ def create_app(harness, credentials, *, worker=True):
 
     @asynccontextmanager
     async def lifespan(app):
-        with dispatcher_lease(harness.store.path) if worker else nullcontext():
+        with (dispatcher_lease(harness.store.path) if worker else nullcontext()) as check_lease:
             if worker:
                 harness.store.recover()
             if harness.exporter:
                 harness.exporter.thread.start()
             stop = asyncio.Event()
             delivery = asyncio.create_task(harness.channels.deliver(stop)) if harness.channels and worker else None
-            background = asyncio.create_task(dispatch_jobs(harness, stop)) if worker else None
+            background = asyncio.create_task(dispatch_jobs(harness, stop, check_lease)) if worker else None
             app.state.dispatch = background
             try:
                 yield
@@ -78,16 +78,17 @@ def create_app(harness, credentials, *, worker=True):
                 stop.set()
                 if peers:
                     await peers.close()
-                if delivery:
-                    await delivery
-                if background:
-                    await background
-                if harness.redis:
-                    await harness.redis.aclose()
-                if harness.exporter:
-                    harness.exporter.stop.set()
-                    await asyncio.to_thread(harness.exporter.thread.join, 4)
-                harness.store.close()
+                tasks = [task for task in (delivery, background) if task is not None]
+                try:
+                    if tasks:
+                        await asyncio.gather(*tasks)
+                finally:
+                    if harness.redis:
+                        await harness.redis.aclose()
+                    if harness.exporter:
+                        harness.exporter.stop.set()
+                        await asyncio.to_thread(harness.exporter.thread.join, 4)
+                    harness.store.close()
 
     app = FastAPI(title="Voice Agent Harness", lifespan=lifespan)
 
@@ -147,6 +148,14 @@ def create_app(harness, credentials, *, worker=True):
     def dashboard_script():
         from fastapi.responses import RedirectResponse
         return RedirectResponse("/assets/dashboard/app.js")
+
+    @app.get("/assets/app.css", include_in_schema=False)
+    def dashboard_styles():
+        return FileResponse(assets / "dashboard/app.css")
+
+    @app.get("/assets/capture.js", include_in_schema=False)
+    def capture_script():
+        return FileResponse(assets / "audio/capture.js")
 
     app.mount("/assets", StaticFiles(directory=assets), name="assets")
 

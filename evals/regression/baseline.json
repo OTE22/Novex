@@ -1,0 +1,13 @@
+{
+  "dataset_sha256": "7f2cbcfeeb87b5f4c0c0bf1e98e6b9019962234d7c27623f769cc536a7b6fd0b",
+  "cases": [
+    {
+      "case": "unregistered-tool",
+      "passed": true
+    },
+    {
+      "case": "no-provider",
+      "passed": true
+    }
+  ]
+}

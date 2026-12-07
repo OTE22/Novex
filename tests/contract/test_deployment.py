@@ -15,6 +15,12 @@ def test_postgres_and_redis_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("VOICE_AGENT_DATABASE_URL", os.environ["HARNESS_TEST_PG"])
     monkeypatch.setenv("VOICE_AGENT_REDIS_URL", os.environ["HARNESS_TEST_REDIS"])
     harness = build_harness(tmp_path)
+    from voice_agent.infrastructure.workers.lease import dispatcher_lease
+    with dispatcher_lease(harness.store.path) as check:
+        check()
+        with pytest.raises(RuntimeError):
+            with dispatcher_lease(harness.store.path):
+                pytest.fail("Second dispatcher acquired the database.")
     actor = uuid4().hex
     sid = harness.start(actor, "UTC", "start")["id"]
     harness.turn(actor, sid, "/tool unavailable {}", 0, "turn")
@@ -34,3 +40,4 @@ def test_postgres_and_redis_profile(tmp_path, monkeypatch):
             assert (await subscriber.get_message(timeout=2))["data"] == b"updated"
         await harness.redis.aclose()
     asyncio.run(verify())
+    harness.store.close()

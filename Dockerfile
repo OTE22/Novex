@@ -3,7 +3,8 @@ FROM ${WHEEL_SOURCE} AS wheelhouse
 FROM python:3.12-slim
 WORKDIR /app
 ARG PIP_NO_INDEX
-COPY requirements.txt .
+ARG REQUIREMENTS_FILE=requirements.txt
+COPY ${REQUIREMENTS_FILE} /app/requirements.txt
 RUN --mount=type=bind,from=wheelhouse,target=/wheels,ro --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --timeout 120 --require-hashes --find-links=/wheels -r requirements.txt
 COPY src ./src

@@ -2,7 +2,7 @@
 from voice_agent.application.ports.audio_transport import AudioTransport
 from voice_agent.application.ports.realtime_provider import RealtimeProvider
 from voice_agent.application.ports.stt_provider import STTProvider
-from voice_agent.infrastructure.audio.resampler import valid_rate
+from voice_agent.domain.value_objects.audio_frame import valid_rate
 
 
 async def converse(transport: AudioTransport, hello, harness, actor, sid,

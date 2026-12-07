@@ -1,11 +1,12 @@
 """Signed TwiML speech callbacks for an explicitly linked call and session."""
 import asyncio
 import os
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
+from starlette.datastructures import FormData
 from voice_agent.config import validate_endpoint
 
 
@@ -33,8 +34,6 @@ def install_telephony(app, harness):
             chunks.extend(chunk)
             if len(chunks) > 16384:
                 raise HTTPException(413, "Callback too large.")
-        from urllib.parse import parse_qsl
-        from starlette.datastructures import FormData
         form = FormData(parse_qsl(chunks.decode(), keep_blank_values=True, max_num_fields=80))
         query = request.url.query
         signed_url = url + ("?" + query if query else "")
@@ -48,7 +47,7 @@ def install_telephony(app, harness):
         else:
             cmd = request.query_params.get("turn")
             if cmd and form.get("SpeechResult"):
-                revision = int(request.query_params["revision"])
+                revision = int(request.query_params.get("revision", "-1"))
                 await asyncio.to_thread(harness.turn, "local", sid, form["SpeechResult"], revision, "call-" + cmd)
                 response.pause(length=1)
                 response.redirect(url + "?poll=1")

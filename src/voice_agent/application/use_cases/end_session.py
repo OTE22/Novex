@@ -1,9 +1,10 @@
 """Close a session while preserving its audit trail and outstanding outcome evidence."""
+from voice_agent.application.ports.message_bus import MessageBus
 from voice_agent.application.harness.permission_gate import check_revision
 from voice_agent.domain import Conflict
 
 
-def end_session(store, owner, sid, revision, key):
+def end_session(store: MessageBus, owner, sid, revision, key):
     def apply(state):
         check_revision(state, revision)
         if state["status"] == "uncertain":

@@ -13,8 +13,8 @@ src/voice_agent/
     use_cases/              session, turn, approval and cancellation operations
   infrastructure/
     audio/ webrtc/ stt/ llm/ tts/ realtime/
-    persistence/ workers/ sandbox/ mcp/ tools/ observability/
-  presentation/             api, websocket, cli, tui, webhooks, channel adapters
+    persistence/ workers/ sandbox/ mcp/ telephony/ observability/
+  presentation/             api, websocket, cli (including TUI), webhooks
   bootstrap.py              composition root
   config.py main.py         validated configuration and entry point
 frontend/                   web voice client and operator dashboard
@@ -30,7 +30,10 @@ Makefile .env.example       reproducible commands and configuration template
 README.md AGENTS.md SECURITY.md
 ```
 
-## Vertical slices
+## Original implementation phases
+
+The [traceability matrix](traceability.md) and [verification record](runbooks/operations.md) describe the current implementation and release evidence.
+
 
 1. Review requirements, domain model, UML, contracts, decisions, traceability and repository structure. Record reviewer decisions before building the foundation.
 2. Introduce project configuration, CI, composition root and domain types. Implement headless CLI/API scheduling, steering, approvals, persistence, message bus and event replay. Verify against a standalone test MCP server, then an explicitly provisioned external connector.

@@ -14,6 +14,7 @@ from voice_agent.infrastructure.webrtc.peer import PeerService
 from voice_agent.application.voice.session_orchestrator import converse
 from voice_agent.application.voice.speech_output import answer_audio as synthesize
 from voice_agent.infrastructure.audio.echo_cancellation import microphone_constraints
+from voice_agent.infrastructure.audio.resampler import capture_rates
 from voice_agent.infrastructure.stt.deepgram import DeepgramSTT
 from voice_agent.infrastructure.tts.deepgram import DeepgramTTS
 
@@ -70,7 +71,7 @@ def install_speech(app, harness, authenticate, actor_dep):
 
     @app.get("/speech")
     def capability(actor: str = actor_dep):
-        return {"streaming": adapter is not None, "native": native is not None, "microphone": microphone_constraints(), "webrtc": peers is not None}
+        return {"streaming": adapter is not None, "native": native is not None, "microphone": microphone_constraints(), "capture_rates": capture_rates(), "webrtc": peers is not None}
 
     @app.websocket("/sessions/{sid}/speech")
     async def speech(websocket: WebSocket, sid: str):

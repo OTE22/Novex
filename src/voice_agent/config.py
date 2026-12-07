@@ -33,6 +33,7 @@ class ServerConfig(BaseModel):
     url: str
     token_env: str | None = None
     tools: dict[str, Literal["read", "confirm"]]
+    tool_timeout_seconds: int = Field(default=45, ge=5, le=300)
     _url = field_validator("url")(validate_endpoint)
 
 

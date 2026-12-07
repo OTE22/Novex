@@ -65,31 +65,53 @@ These contracts describe the initial design. Concrete adapters implement the con
 
 | Class | Runtime responsibility | Source |
 |---|---|---|
-| DelegatingRegistry | Executes up to three independent, bounded research objectives with read-only tools. | [delegation](../../../src/voice_agent/application/harness/subagent_manager.py) |
-| AgentHarness | Coordinates model turns, tool policy, steering, durable approvals and results. | [harness](../../../src/voice_agent/application/harness/agent_loop.py) |
-| Tool | Binds an advertised schema to the operator's policy and external destination. | [ports](../../../src/voice_agent/application/ports/_original.py) |
-| ToolRegistry | Discovers configured tools and invokes them at their external server. | [ports](../../../src/voice_agent/application/ports/_original.py) |
-| LanguageModel | Produces an assistant reply or one structured tool request per step. | [ports](../../../src/voice_agent/application/ports/_original.py) |
-| SkillManager | Reads bounded SKILL.md instructions from an operator-owned directory. | [skills](../../../src/voice_agent/application/harness/skill_manager.py) |
-| NoRedirect | Keep the bearer credential on the API origin configured by the operator. | [cli](../../../src/voice_agent/presentation/cli/commands.py) |
-| Conflict | The command conflicts with the current revision or an operation in flight. | [domain](../../../src/voice_agent/domain/exceptions.py) |
-| Missing | The authenticated caller cannot access the requested session. | [domain](../../../src/voice_agent/domain/exceptions.py) |
-| ServerConfig | Defines one trusted MCP endpoint and the tool names this operator permits. | [connectors](../../../src/voice_agent/infrastructure/mcp/registry.py) |
-| ModelConfig | Identifies the tool-capable chat-completions endpoint and its credential source. | [connectors](../../../src/voice_agent/infrastructure/mcp/registry.py) |
-| AgentConfig | Collects the allowed external connections for the single-owner local service. | [connectors](../../../src/voice_agent/infrastructure/mcp/registry.py) |
-| MCPRegistry | Lists allowed MCP tools and invokes their real, advertised names over HTTP. | [connectors](../../../src/voice_agent/infrastructure/mcp/registry.py) |
-| ChatModel | Streams model text and assembles complete function arguments before validation. | [model](../../../src/voice_agent/infrastructure/llm/chat.py) |
-| FallbackModel | Retries explicitly configured model providers until the first visible text is emitted. | [model](../../../src/voice_agent/infrastructure/llm/chat.py) |
+| AgentHarness | Coordinates model turns, tool policy, steering, durable approvals and results. | [agent_loop](../../../src/voice_agent/application/harness/agent_loop.py) |
+| SkillManager | Reads bounded SKILL.md instructions from an operator-owned directory. | [skill_manager](../../../src/voice_agent/application/harness/skill_manager.py) |
+| DelegatingRegistry | Executes up to three independent, bounded research objectives with read-only tools. | [subagent_manager](../../../src/voice_agent/application/harness/subagent_manager.py) |
+| Tool | Binds an advertised schema to the operator's policy and external destination. | [tool_registry](../../../src/voice_agent/application/harness/tool_registry.py) |
+| ToolRegistry | Discovers configured tools and invokes them at their external server. | [tool_registry](../../../src/voice_agent/application/harness/tool_registry.py) |
+| AudioTransport | Exchanges bounded microphone PCM and transcript or playback events with a client. | [audio_transport](../../../src/voice_agent/application/ports/audio_transport.py) |
+| EventBus | Wakes live consumers after a committed session update. | [event_bus](../../../src/voice_agent/application/ports/event_bus.py) |
+| LanguageModel | Produces an assistant reply or one structured tool request per step. | [llm_provider](../../../src/voice_agent/application/ports/llm_provider.py) |
+| MemoryStore | Reads the authenticated owner's durable preferences for model context. | [memory_store](../../../src/voice_agent/application/ports/memory_store.py) |
+| RealtimeProvider | Connects a native speech stream with the same session and tool permissions. | [realtime_provider](../../../src/voice_agent/application/ports/realtime_provider.py) |
+| SandboxRunner | Executes one bounded program and returns its status, output and requested artifacts. | [sandbox](../../../src/voice_agent/application/ports/sandbox.py) |
+| STTProvider | Streams microphone audio and produces partial, final and onset events. | [stt_provider](../../../src/voice_agent/application/ports/stt_provider.py) |
+| TTSProvider | Yields little-endian 24 kHz PCM chunks for assistant speech. | [tts_provider](../../../src/voice_agent/application/ports/tts_provider.py) |
+| InterruptionManager | Tracks provider response IDs whose remaining audio the client must discard. | [interruption_manager](../../../src/voice_agent/application/voice/interruption_manager.py) |
+| TurnManager | Accumulates committed STT fragments until endpointing closes the utterance. | [turn_manager](../../../src/voice_agent/application/voice/turn_manager.py) |
+| ServerConfig | Defines one trusted MCP endpoint and the tool names this operator permits. | [config](../../../src/voice_agent/config.py) |
+| ModelConfig | Identifies the tool-capable chat-completions endpoint and its credential source. | [config](../../../src/voice_agent/config.py) |
+| AgentConfig | Collects the allowed external connections for the single-owner local service. | [config](../../../src/voice_agent/config.py) |
+| Conflict | The command conflicts with the current revision or an operation in flight. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
+| Missing | The authenticated caller cannot access the requested session. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
+| Transcript | Represents a bounded partial or final utterance for a single conversation turn. | [transcript](../../../src/voice_agent/domain/value_objects/transcript.py) |
+| AudioBuffer | Queues complete PCM frames and signals overload before audio silently drifts. | [audio_buffer](../../../src/voice_agent/infrastructure/audio/audio_buffer.py) |
+| ChatModel | Streams model text and assembles complete function arguments before validation. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
+| FallbackModel | Retries explicitly configured model providers until the first visible text is emitted. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
+| MCPRegistry | Lists allowed MCP tools and invokes their real, advertised names over HTTP. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
+| OpikExporter | Sends traces outside the agent loop and counts discarded spans on backpressure. | [opik](../../../src/voice_agent/infrastructure/observability/opik.py) |
 | SessionStore | Serializes commands per database and atomically records their resulting snapshots. | [sessions](../../../src/voice_agent/infrastructure/persistence/sessions.py) |
-| DeepgramSpeech | Streams mono PCM to STT and returns streaming PCM from the configured TTS voice. | [speech](../../../src/voice_agent/presentation/websocket/speech.py) |
 | PostgresConnection | Adapts the store's static parameterized statements to psycopg's parameter syntax. | [storage](../../../src/voice_agent/infrastructure/persistence/storage.py) |
-| OpikExporter | Sends traces outside the agent loop and counts discarded spans on backpressure. | [telemetry](../../../src/voice_agent/infrastructure/observability/opik.py) |
-| StartRequest | Specifies the session timezone and a retry-safe client command ID. | [api](../../../src/voice_agent/presentation/api/server.py) |
-| TurnRequest | Carries a text instruction bound to the revision the caller observed. | [api](../../../src/voice_agent/presentation/api/server.py) |
-| DecisionRequest | Approves or cancels the exact revision displayed to the caller. | [api](../../../src/voice_agent/presentation/api/server.py) |
+| RealtimeVoiceProvider | Bridges native speech to durable harness turns and speaks their committed results. | [native](../../../src/voice_agent/infrastructure/realtime/native.py) |
+| SandboxJobs | Owns worker-local job handles, bounded concurrency, cancellation and recent results. | [server](../../../src/voice_agent/infrastructure/sandbox/server.py) |
+| DeepgramSTT | Forwards PCM frames to the recognizer and returns endpointed transcript events. | [deepgram](../../../src/voice_agent/infrastructure/stt/deepgram.py) |
+| DeepgramTTS | Streams mono 24 kHz PCM for a configured provider voice. | [deepgram](../../../src/voice_agent/infrastructure/tts/deepgram.py) |
+| PeerAudio | Receives bounded PCM messages and sends transcript or playback events over SCTP. | [peer](../../../src/voice_agent/infrastructure/webrtc/peer.py) |
+| PeerService | Owns authenticated peer connections, negotiation deadlines and provider task cleanup. | [peer](../../../src/voice_agent/infrastructure/webrtc/peer.py) |
+| StartRequest | Specifies the session timezone and a retry-safe client command ID. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| TurnRequest | Carries a text instruction bound to the revision the caller observed. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| RevisionRequest | Names the observed session revision and retry-safe command identifier. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| DecisionRequest | Approves or cancels the exact revision displayed to the caller. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| NoRedirect | Keep the bearer credential on the API origin configured by the operator. | [commands](../../../src/voice_agent/presentation/cli/commands.py) |
 | ChatLink | Links an operator-authorized private sender to one existing local session. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
 | ChannelConfig | Selects explicit private chats to receive session answers and approval requests. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
 | Channels | Authenticates platform callbacks, accepts commands, and delivers committed updates. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
+| DeepgramSpeech | Supplies the paired recognition and synthesis interfaces for a single account. | [speech](../../../src/voice_agent/presentation/websocket/speech.py) |
+| PeerOffer | Carries an authenticated browser SDP offer and PCM capture settings. | [speech](../../../src/voice_agent/presentation/websocket/speech.py) |
 | MicrophoneCapture | Batches live microphone samples into bounded PCM frames. | [Audio worklet](../../../frontend/audio/capture.js) |
-| SandboxJobs | Owns bounded worker-local jobs, status, cancellation and recent results. | [Sandbox worker](../../../src/voice_agent/infrastructure/sandbox/server.py) |
-| RealtimeVoiceProvider | Streams native speech and delegates user objectives to the same durable harness and permission checks. | [Native voice](../../../src/voice_agent/infrastructure/realtime/native.py) |
+| JobJournal | Persists bounded job results and marks interrupted jobs for reconciliation at startup. | [Worker journal](../../../src/voice_agent/infrastructure/sandbox/journal.py) |
+| VoiceSession | Creates the initial persisted conversation snapshot. | [Session](../../../src/voice_agent/domain/entities/voice_session.py) |
+| ConversationTurn | Validates an instruction and renders its journal message. | [Turn](../../../src/voice_agent/domain/entities/conversation_turn.py) |
+| ToolCall | Binds a dispatch proposal to the external destination, schema identity and policy. | [Tool call](../../../src/voice_agent/domain/value_objects/tool_call.py) |
+| MessageBus | Accepts commands atomically and replays the original receipt on retry. SessionStore implements this protocol. | [Command contract](../../../src/voice_agent/application/ports/message_bus.py) |

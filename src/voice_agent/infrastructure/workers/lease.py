@@ -12,7 +12,7 @@ def dispatcher_lease(path):
             locked, = db.execute("SELECT pg_try_advisory_lock(496417734)").fetchone()
             if not locked:
                 raise RuntimeError("This database already has an active dispatcher.")
-            yield
+            yield lambda: db.execute("SELECT 1").fetchone()
         return
 
     # SQLite releases process locks on exit, including after an unclean shutdown.
@@ -22,6 +22,6 @@ def dispatcher_lease(path):
             db.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as exc:
             raise RuntimeError("Cannot acquire the database dispatcher lease.") from exc
-        yield
+        yield lambda: None
     finally:
         db.close()

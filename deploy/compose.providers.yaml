@@ -1,0 +1,5 @@
+services:
+  harness:
+    build:
+      args:
+        REQUIREMENTS_FILE: deploy/requirements-providers.txt

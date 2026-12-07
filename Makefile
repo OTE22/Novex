@@ -3,7 +3,7 @@ test:
 	uv run --frozen pytest -q
 
 eval:
-	uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json
+	uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --baseline evals/regression/baseline.json
 	uv run --frozen python -m voice_agent.evaluation evals/replay/denied.json
 
 load:

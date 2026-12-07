@@ -39,3 +39,40 @@ def test_control_center_approval_and_live_sync(tmp_path, provider):
             assert calls == [("write","hello")]
         finally:
             browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_browser_webrtc_microphone_reaches_shared_session(tmp_path, monkeypatch):
+    import asyncio
+    pytest.importorskip("aiortc")
+    from voice_agent.infrastructure.stt.deepgram import DeepgramSTT
+
+    async def fixture_transcribe(self, transport, language, rate):
+        frame = await asyncio.wait_for(transport.receive_bytes(), timeout=10)
+        assert language == "en" and rate == 16000 and len(frame) == 2048
+        await transport.send_json({"kind": "partial", "text": "Browser microphone"})
+        await transport.send_json({"kind": "final", "text": "Browser microphone received"})
+        while True:
+            await transport.receive_bytes()
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "local-speech-fixture")
+    monkeypatch.setenv("VOICE_AGENT_WEBRTC", "1")
+    monkeypatch.setattr(DeepgramSTT, "transcribe", fixture_transcribe)
+    token = "local-browser-test-credential" * 2
+    harness = build_harness(tmp_path)
+    sid = harness.start("local", "UTC", "create")["id"]
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"], headless=True,
+            args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"])
+        try:
+            page = browser.new_page(permissions=["microphone"])
+            page.goto(base)
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.locator("#state")).to_contain_text("ready")
+            page.get_by_label("WebRTC", exact=True).check()
+            page.get_by_role("button", name="Start voice").click()
+            expect(page.locator("#conversation")).to_contain_text("Browser microphone received", timeout=25000)
+            assert harness.get("local", sid)["history"][0]["content"] == "Browser microphone received"
+        finally:
+            browser.close()

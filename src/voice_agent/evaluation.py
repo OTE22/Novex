@@ -72,11 +72,11 @@ def main():
             scores = run_cases(cases, harness)
         finally:
             harness.store.close()
-    report = {"evaluated_at": datetime.now(timezone.utc).isoformat(), "dataset_sha256": sha256(raw).hexdigest(),
+    report = {"evaluated_at": datetime.now(timezone.utc).isoformat(), "dataset_sha256": sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
               "model": config.model.model if config.model else None, "cases": scores}
     if args.baseline:
         prior = json.loads(args.baseline.read_bytes())
-        if prior["dataset_sha256"] != report["dataset_sha256"]:
+        if prior["dataset_sha256"] not in {report["dataset_sha256"], sha256(raw).hexdigest()}:
             parser.error("Baseline and candidate datasets differ.")
         passed_before = {entry["case"] for entry in prior["cases"] if entry["passed"]}
         report["regressions"] = [entry["case"] for entry in scores if not entry["passed"] and entry["case"] in passed_before]

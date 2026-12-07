@@ -7,7 +7,7 @@ from threading import Event, Thread
 
 import httpx
 
-from voice_agent.infrastructure.mcp.registry import validate_endpoint
+from voice_agent.config import validate_endpoint
 
 
 class OpikExporter:

@@ -2,7 +2,7 @@ import {line} from "../components/dom.js";
 import {describeMetrics} from "../agent-visualizer/metrics.js";
 import {eventData} from "../session-monitor/events.js";
 import {openPeer} from "../audio/peer.js";
-let microphoneOptions, peer;
+let microphoneOptions, captureRates, peer;
 const el = id => document.getElementById(id);
 let token="", session=null, cursor=0, generation=0, timer, recognition, audioContext, media, frame;
 let liveAbort,replaying=false;
@@ -52,7 +52,10 @@ async function api(path, body){
   return data;
 }
 function render(s){
-  session=s;el("state").textContent=s.status+" · revision "+s.revision;
+  session=s;
+  el("compose").hidden=replaying || s.status==="ended";
+  el("endSession").hidden=replaying || ["ended","uncertain"].includes(s.status) || (s.status==="executing" && s.pending?.policy==="confirm");
+  el("state").textContent=s.status+" · revision "+s.revision;
   const log=el("conversation");log.replaceChildren();
   for(const m of s.history){
     if(m.role==="tool" || typeof m.content!=="string")continue;
@@ -99,8 +102,17 @@ async function poll(g,id,initial){
         const block=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);
         const e = eventData(block);
         if(!e || g!==generation)continue;
-      cursor=e.sequence;if(e.kind==="turn_submitted" && e.sequence>initial)muteUntilTurn=false;line(el("activity"),"li",e.sequence+" · "+e.kind);
-      if(e.sequence>=session.sequence)render(e.state);
+      cursor=e.sequence;
+      if(e.kind==="turn_submitted" && e.sequence>initial){
+        blockedRevision=Math.max(blockedRevision,e.state.revision-1);
+        muteUntilTurn=false;
+        stopPlayback();
+      }
+      line(el("activity"),"li",e.sequence+" · "+e.kind);
+      if(e.sequence>=session.sequence){
+        if(e.kind==="session_ended"){stopVoice();stopPlayback();}
+        render(e.state);
+      }
       if(e.sequence>initial && (e.kind==="speech_segment" || (e.kind==="answered" && !e.state.streamed)) && el("speak").checked && !nativeActive){
         const epoch=speechEpoch;
         speechChain=speechChain.then(()=>{if(epoch===speechEpoch && g===generation)return playAnswer(e);})
@@ -123,7 +135,7 @@ async function decide(action){
   if(s.id===session.id && s.sequence>=session.sequence)render(s);
 }
 el("login").onsubmit=async e=>{e.preventDefault();try{
-  token=el("token").value;const modes=await api("/speech");microphoneOptions=modes.microphone;el("rtcOption").hidden=!modes.webrtc;streaming=modes.streaming;nativeAvailable=modes.native;el("nativeOption").hidden=!nativeAvailable;const list=await refreshList();el("workspace").hidden=false;el("login").hidden=true;el("connection").textContent="Connected";
+  token=el("token").value;const modes=await api("/speech");microphoneOptions=modes.microphone;captureRates=modes.capture_rates;el("rtcOption").hidden=!modes.webrtc;streaming=modes.streaming;nativeAvailable=modes.native;el("nativeOption").hidden=!nativeAvailable;const list=await refreshList();el("workspace").hidden=false;el("login").hidden=true;el("connection").textContent="Connected";
   if(list.length)await choose(list[0].id);
   const profile=await api("/configuration");el("profile").textContent=JSON.stringify(profile,null,2);
   if(profile.fallbacks?.length){
@@ -140,6 +152,12 @@ el("login").onsubmit=async e=>{e.preventDefault();try{
 }catch(err){warn(err);}};
 el("newSession").onclick=async()=>{try{const s=await api("/sessions",{timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,command_id:crypto.randomUUID()});await refreshList();await choose(s.id);}catch(e){warn(e);}};
 el("compose").onsubmit=e=>{e.preventDefault();submit(el("input").value).catch(warn);};
+el("endSession").onclick=async()=>{
+  try{
+    const state=await api("/sessions/"+session.id+"/end",{revision:session.revision,command_id:crypto.randomUUID()});
+    if(session?.id===state.id){stopVoice();stopPlayback();render(state);}
+  }catch(err){warn(err);}
+};
 el("cancelTask").onclick=()=>decide("cancel").catch(warn);
 el("approve").onclick=()=>decide("approve").catch(warn);el("cancel").onclick=()=>decide("cancel").catch(warn);
 function stopVoice(){
@@ -161,7 +179,7 @@ el("mic").onclick=async()=>{
   try{
     const stream=await navigator.mediaDevices.getUserMedia({audio:microphoneOptions});
     if(g!==generation){stream.getTracks().forEach(t=>t.stop());return;}
-    media=stream;nativeActive=nativeMode;audioContext=new AudioContext(nativeMode?{sampleRate:24000}:{});const analyser=audioContext.createAnalyser();
+    media=stream;nativeActive=nativeMode;audioContext=new AudioContext({sampleRate:nativeMode?captureRates.native:captureRates.pipeline});const analyser=audioContext.createAnalyser();
     audioContext.createMediaStreamSource(media).connect(analyser);const buf=new Uint8Array(256);
     const c=el("wave");c.hidden=false;const ctx=c.getContext("2d");
     function draw(){analyser.getByteTimeDomainData(buf);ctx.clearRect(0,0,c.width,c.height);ctx.beginPath();
@@ -188,6 +206,7 @@ el("mic").onclick=async()=>{
           capture=new AudioWorkletNode(audioContext,"microphone-capture",{numberOfOutputs:0});analyser.connect(capture);
           capture.port.onmessage=frame=>{if(ws.readyState===1 || ws.readyState==="open"){if(ws.bufferedAmount>65536){stopVoice();warn(Error("Audio connection fell behind. Please repeat."));}else ws.send(frame.data);}};
         }else if(m.kind==="audio" && nativeMode){
+          if(muteUntilTurn || m.revision<=blockedRevision)return;
           if(!playback)playback=new AudioContext({sampleRate:24000});
           const data=Uint8Array.from(atob(m.data),ch=>ch.charCodeAt(0)),pcm=new Int16Array(data.buffer);
           if(nativeNext-playback.currentTime>5){stopVoice();warn(Error("Voice playback fell behind."));return;}
