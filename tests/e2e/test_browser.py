@@ -9,6 +9,33 @@ from voice_agent.bootstrap import build_harness
 from voice_agent.presentation.api import create_app
 
 
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_dashboard_opens_session_from_terminal_link(tmp_path):
+    harness = build_harness(tmp_path)
+    target = harness.start("local", "UTC", "target")["id"]
+    harness.manage("local", target, "rename", "Selected conversation", 0, "rename")
+    harness.turn("local", target, "chosen from the terminal", 1, "turn")
+    harness.start("local", "UTC", "more-recent")
+    token = "x" * 32
+    with serve(create_app(harness, {"local": token}, worker=False)) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"], headless=True)
+        try:
+            page = browser.new_page()
+            page.goto(base + "/?session=" + target)
+            expect(page).to_have_title("Novex workspace")
+            expect(page.locator("#agentName")).to_have_text("Novex")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("button", name="Selected conversation")).to_be_visible()
+            expect(page.locator("#state")).to_contain_text("queued")
+            state = harness.get("local",target)
+            harness.decide("local",target,"cancel",state["revision"],"cancel")
+            harness.manage("local",target,"delete","",state["revision"],"delete")
+            expect(page.locator("#state")).to_contain_text("Session removed")
+        finally:
+            browser.close()
+
+
 @pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="set HARNESS_TEST_CHROME to a Chrome executable")
 def test_control_center_approval_and_live_sync(tmp_path, provider):
     url, calls = provider

@@ -33,7 +33,7 @@ class RealtimeVoiceProvider:
                         "parameters":{"type":"object","properties":{"message":{"type":"string"}},
                                       "required":["message"],"additionalProperties":False}}
             await send({"type":"session.update","session":{"type":"realtime","tools":[function],"tool_choice":"required",
-                        "instructions":"For each spoken turn, pass the user's instruction faithfully to ask_harness. Never invent an action or its result.",
+                        "instructions":f"Your name is {harness.name}. For each spoken turn, pass the user's instruction faithfully to ask_harness. Never invent an action or its result.",
                         "audio":{"input":{"format":fmt,"turn_detection":{"type":"server_vad","interrupt_response":True,
                                   "create_response":True}},"output":{"format":fmt}}}})
 

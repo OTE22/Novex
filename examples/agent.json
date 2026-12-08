@@ -1,4 +1,5 @@
 {
+  "name": "Novex",
   "servers": {
     "work": {
       "url": "https://calendarmcp.googleapis.com/mcp/v1self",

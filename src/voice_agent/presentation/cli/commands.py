@@ -1,8 +1,12 @@
-"""Terminal client for the shared service and local server entry point."""
+"""Run Novex or connect to its shared agent service."""
 import argparse
 import json
 import os
 import sys
+from hashlib import sha256
+from pathlib import Path
+from subprocess import SubprocessError
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -17,7 +21,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def parser():
-    root = argparse.ArgumentParser(prog="voice-agent", description=__doc__)
+    prog = "voice-agent" if Path(sys.argv[0]).stem.lower() == "voice-agent" else "novex"
+    root = argparse.ArgumentParser(prog=prog, description=__doc__)
     sub = root.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="serve the local API and agent worker")
     serve.add_argument("--data", default=".voice-agent")
@@ -27,41 +32,89 @@ def parser():
     tui = sub.add_parser("tui", help="enter the interactive terminal")
     tui.add_argument("--session")
     tui.add_argument("--timezone", default="UTC")
+    resume = sub.add_parser("resume", help="open an existing session in the interactive terminal")
+    resume.add_argument("session", help=f"session ID from {prog} list")
     sub.add_parser("tools", help="discover authorized external tools")
-    sub.add_parser("list", help="list your sessions")
+    sub.add_parser("skills", help="list the skills loaded by the server")
+    listing = sub.add_parser("list", aliases=["agents"], help="list your sessions")
+    listing.add_argument("--archived", action="store_true")
+    sub.add_parser("doctor", help="check service liveness and readiness")
+    debug = sub.add_parser("debug", help="show the service configuration or model catalog")
+    debug.add_argument("section", nargs="?", choices=["models"])
+    features = sub.add_parser("features", help="show configured service features")
+    features.add_argument("section", nargs="?", choices=["list"])
+    mcp = sub.add_parser("mcp", help="show discovered MCP tools, servers and grants")
+    mcp.add_argument("operation", nargs="?", choices=["list", "get"])
+    mcp.add_argument("server", nargs="?")
+    apply = sub.add_parser("apply", aliases=["a"], help="apply a unified Git patch from the latest session answer")
+    apply.add_argument("session")
+    apply.add_argument("--check", action="store_true", help="validate the patch without changing the checkout")
+    help_cmd = sub.add_parser("help", help="show command help")
+    help_cmd.add_argument("topic", nargs="?")
+    completion = sub.add_parser("completion", help=f"print shell completion for {prog} command names")
+    completion.add_argument("shell", choices=["powershell", "bash", "zsh", "fish"])
+    execute = sub.add_parser("exec", aliases=["e"], help="run a prompt in a new session and wait for its outcome")
+    execute.add_argument("prompt")
+    execute.add_argument("arguments", nargs="*", help="exec resume|fork ID PROMPT, or exec review [PATH]")
+    execute.add_argument("--revision", type=int, help="observed source revision for exec resume or fork")
+    review = sub.add_parser("review", help="review a local Git diff in a fresh session")
+    review.add_argument("path", nargs="?", default="")
+    sandbox = sub.add_parser("sandbox", help="propose a Python file to an approved MCP sandbox worker")
+    sandbox.add_argument("server", help="configured MCP server name")
+    sandbox.add_argument("file", type=Path)
+    for cmd in (execute, review, sandbox):
+        cmd.add_argument("--command-id", help="stable retry key for this run")
+        cmd.add_argument("--timezone", default="UTC")
+        cmd.add_argument("--timeout", type=float, default=120)
+    for name in ("fork", "archive", "unarchive", "delete"):
+        cmd = sub.add_parser(name, help=f"{name} an idle session")
+        cmd.add_argument("session")
+        cmd.add_argument("--revision", type=int, required=True)
+        cmd.add_argument("--command-id")
+        if name == "delete":
+            cmd.add_argument("--confirm-id", required=True, help="repeat the exact session ID to confirm erasure")
     start = sub.add_parser("start", help="open an agent session")
     start.add_argument("--timezone", default="UTC")
     start.add_argument("--command-id")
-    for name in ("show", "turn", "approve", "cancel", "end", "events"):
-        cmd = sub.add_parser(name)
+    for name in ("show", "turn", "approve", "cancel", "end", "compact", "events"):
+        cmd = sub.add_parser(name, aliases=["queue"] if name == "turn" else [])
         cmd.add_argument("session")
         if name == "events":
             cmd.add_argument("--after", type=int, default=0)
         if name == "turn":
             cmd.add_argument("text")
-        if name in {"turn", "approve", "cancel", "end"}:
+        if name in {"turn", "approve", "cancel", "end", "compact"}:
             cmd.add_argument("--revision", type=int, required=True)
             cmd.add_argument("--command-id")
     return root
 
 
 def client_request(args):
-    name = args.command
+    name = {"queue": "turn", "agents": "list", "mcp": "tools"}.get(args.command, args.command)
     path = "/sessions"
     body = None
-    if name == "tools":
-        path = "/tools"
+    if name in {"tools", "skills"}:
+        path = "/" + name
+    elif name in {"debug", "features"}:
+        path = "/configuration"
+    elif name == "list" and args.archived:
+        path += "?archived=true"
     elif name == "start":
         body = {"timezone": args.timezone}
     elif name != "list":
         path += "/" + quote(args.session, safe="")
         if name == "events":
             path += f"/events?after={args.after}"
+        elif name in {"fork", "archive", "unarchive", "delete"}:
+            if name == "delete" and args.confirm_id != args.session:
+                raise RuntimeError("--confirm-id must match the session ID.")
+            path += "/manage"
+            body = {"action": name, "revision": args.revision}
         elif name == "turn":
             path += "/turns"
             body = {"text": args.text, "revision": args.revision}
-        elif name == "end":
-            path += "/end"
+        elif name in {"end", "compact"}:
+            path += "/" + name
             body = {"revision": args.revision}
         elif name in {"approve", "cancel"}:
             path += "/decisions"
@@ -71,8 +124,101 @@ def client_request(args):
     return path, body
 
 
+def execute_prompt(request, args):
+    """Submit once and follow the original turn until completion, approval or timeout."""
+    from .workspace import working_diff
+    if not 0 < args.timeout <= 86400:
+        raise RuntimeError("Choose a timeout between zero and 86400 seconds.")
+    operation = args.command
+    source_path = None
+    scope = getattr(args, "path", "")
+    if operation in {"exec", "e"} and args.prompt in {"resume", "fork"} and args.arguments:
+        if len(args.arguments) != 2 or args.revision is None:
+            raise ValueError("Use exec resume|fork ID PROMPT --revision N.")
+        operation = args.prompt
+        source_path = "/sessions/" + quote(args.arguments[0], safe="")
+        prompt = args.arguments[1]
+    elif operation in {"exec", "e"} and args.prompt == "review":
+        if len(args.arguments) > 1:
+            raise ValueError("Use exec review [PATH].")
+        operation = "review"
+        scope = args.arguments[0] if args.arguments else ""
+    elif operation in {"exec", "e"}:
+        prompt = " ".join([args.prompt, *args.arguments])
+    if operation == "review":
+        diff = working_diff(Path.cwd(), scope)
+        if not diff:
+            raise RuntimeError("No working-tree changes.")
+        prompt = "Review this Git diff and report issues:\n" + diff
+    elif args.command == "sandbox":
+        tool = args.server + "__run_python"
+        grants = {t["name"]: t["policy"] for t in request("/tools")}
+        if grants.get(tool) != "confirm":
+            raise RuntimeError("Configure the worker's run_python tool with a confirm grant.")
+        with args.file.open("rb") as source:
+            encoded = source.read(8001)
+        if len(encoded) > 8000:
+            raise ValueError("Sandbox source exceeds 8000 bytes.")
+        prompt = "/tool " + tool + " " + json.dumps({"source": encoded.decode("utf-8-sig")}, ensure_ascii=False)
+    if not prompt.strip() or len(prompt) > 2000:
+        raise RuntimeError("The prompt or selected diff must fit in a 2000-character turn.")
+    run_key = args.command_id or uuid4().hex
+    key = sha256(run_key.encode()).hexdigest()
+    try:
+        if operation == "resume":
+            path, revision = source_path, args.revision
+        else:
+            if operation == "fork":
+                session = request(source_path + "/manage", {"action": "fork", "revision": args.revision, "command_id": "exec-start-" + key})
+            else:
+                session = request("/sessions", {"command_id": "exec-start-" + key, "timezone": args.timezone})
+            path, revision = "/sessions/" + session["id"], session["revision"]
+        state = request(path + "/turns", {"command_id": "exec-turn-" + key, "revision": revision, "text": prompt})
+    except RuntimeError as exc:
+        raise RuntimeError(f"{str(exc).split(' Retry with --command-id')[0]} Run key: {run_key}") from exc
+    deadline = monotonic() + args.timeout
+    active = {"queued", "approved", "executing"}
+    while state["status"] in active:
+        if monotonic() >= deadline:
+            raise RuntimeError(f"Timed out waiting for {path}. Retry with --command-id {run_key}.")
+        try:
+            events = request(path + f"/events?after={state['sequence']}")
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc} Retry with --command-id {run_key}.") from exc
+        if not events:
+            sleep(0.2)
+        for event in events:
+            if event["kind"] == "turn_submitted":
+                raise RuntimeError(f"A later turn superseded this run in {path}.")
+            state = event["state"]
+            if state["status"] not in active:
+                break
+    print(json.dumps(state, ensure_ascii=True, indent=2))
+    if state["status"] != "done":
+        raise SystemExit(2 if state["status"] == "awaiting_approval" else 1)
+
+
 def main(argv=None):
-    args = parser().parse_args(argv)
+    root = parser()
+    args = root.parse_args(argv)
+    if args.command == "help":
+        if args.topic:
+            root.parse_args([args.topic, "--help"])
+        root.print_help()
+        return
+    if args.command == "completion":
+        names = next(action.choices for action in root._actions if isinstance(action, argparse._SubParsersAction))
+        words = " ".join(names)
+        if args.shell == "bash":
+            print(f"complete -W '{words}' {root.prog}")
+        elif args.shell == "zsh":
+            print(f"#compdef {root.prog}\n_arguments '1:command:({words})'")
+        elif args.shell == "fish":
+            print(f"complete -c {root.prog} -n '__fish_use_subcommand' -a '{words}'")
+        else:
+            print(f"Register-ArgumentCompleter -Native -CommandName {root.prog} -ScriptBlock {{ param($wordToComplete) "
+                  f"'{words}'.Split(' ') | Where-Object {{ $_.StartsWith($wordToComplete) }} }}")
+        return
     token = os.environ.get("VOICE_AGENT_TOKEN", "")
     if not token:
         sys.exit("Set VOICE_AGENT_TOKEN to a random credential shared by server and client.")
@@ -87,9 +233,9 @@ def main(argv=None):
     url = urlsplit(base)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}):
         sys.exit("Use HTTPS for a remote server or HTTP on loopback.")
-    def request_json(path, body=None):
+    def request_json(path, body=None, *, method=None):
         payload = json.dumps(body).encode() if body is not None else None
-        request = Request(base + path, data=payload, headers={
+        request = Request(base + path, data=payload, method=method, headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json"})
         try:
             with build_opener(NoRedirect()).open(request, timeout=60) as response:
@@ -97,16 +243,37 @@ def main(argv=None):
         except HTTPError as exc:
             raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
         except (URLError, TimeoutError) as exc:
-            hint = f" Retry with --command-id {body['command_id']}." if body else ""
+            hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""
             raise RuntimeError(f"Service unavailable: {exc}.{hint}") from exc
 
     try:
-        if args.command == "tui":
+        if args.command in {"tui", "resume"}:
             from voice_agent.presentation.cli.terminal import run_terminal
-            run_terminal(request_json, args.session, args.timezone)
+            run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"))
+        elif args.command in {"exec", "e", "review", "sandbox"}:
+            execute_prompt(request_json, args)
+        elif args.command == "doctor":
+            print(json.dumps({kind: request_json("/health/" + kind) for kind in ("live", "ready")}, indent=2))
+        elif args.command in {"apply", "a"}:
+            from .workspace import apply_response
+            apply_response(Path.cwd(), request_json("/sessions/" + quote(args.session, safe="")), args.check)
+            print("Patch checks passed." if args.check else "Patch applied.")
+        elif args.command == "mcp" and args.operation:
+            servers = request_json("/configuration").get("servers", [])
+            if args.operation == "get":
+                if args.server not in servers:
+                    raise ValueError("Choose a configured server from mcp list.")
+                print(json.dumps([t for t in request_json("/tools") if t["name"].startswith(args.server + "__")], indent=2))
+            elif args.server:
+                raise ValueError("Use mcp list or mcp get NAME.")
+            else:
+                print(json.dumps(servers, indent=2))
+        elif args.command == "debug" and args.section == "models":
+            profile = request_json("/configuration")
+            print(json.dumps({"primary": profile.get("model"), "fallbacks": profile.get("fallbacks", [])}, indent=2))
         else:
             print(json.dumps(request_json(*client_request(args)), ensure_ascii=True, indent=2))
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError, SubprocessError) as exc:
         sys.exit(str(exc))
 
 

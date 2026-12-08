@@ -10,25 +10,11 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from fastapi.responses import PlainTextResponse
 import httpx
-from pydantic import BaseModel, ConfigDict
 
+from voice_agent.config import ChannelConfig, ChatLink
 from voice_agent.domain import Missing
 
-
-class ChatLink(BaseModel):
-    """Links an operator-authorized private sender to one existing local session."""
-
-    model_config = ConfigDict(extra="forbid")
-    sender: str
-    session: str
-
-
-class ChannelConfig(BaseModel):
-    """Selects explicit private chats to receive session answers and approval requests."""
-
-    model_config = ConfigDict(extra="forbid")
-    telegram: ChatLink | None = None
-    whatsapp: ChatLink | None = None
+__all__ = ["ChannelConfig", "Channels", "ChatLink"]
 
 
 class Channels:
@@ -159,6 +145,9 @@ class Channels:
                     except Missing:
                         continue
                     for event in events:
+                        if event["kind"] in {"context_compacted", "session_updated"}:
+                            self.harness.store.link_cursor(platform, link.sender, link.session, event["sequence"], advance=True)
+                            continue
                         state = event["state"]
                         text = None
                         if state["status"] in {"done", "failed", "uncertain", "cancelled"}:

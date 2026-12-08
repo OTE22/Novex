@@ -3,6 +3,8 @@ from voice_agent.domain import Conflict
 
 
 def check_revision(state, revision):
+    if state.get("archived"):
+        raise Conflict("Unarchive this session first.")
     if state["revision"] != revision:
         raise Conflict("Session changed. Review the current revision.")
     if state["status"] == "ended":

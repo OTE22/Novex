@@ -4,6 +4,7 @@ import json
 
 from fastapi.responses import StreamingResponse
 from voice_agent.application.ports.event_bus import session_channel
+from voice_agent.domain import Missing
 
 
 def live_stream(harness, owner, sid, after, request):
@@ -23,7 +24,11 @@ def live_stream(harness, owner, sid, after, request):
                         await sub.aclose()
                     sub = None
             while not await request.is_disconnected():
-                rows = await asyncio.to_thread(harness.events, owner, sid, cursor)
+                try:
+                    rows = await asyncio.to_thread(harness.events, owner, sid, cursor)
+                except Missing:
+                    yield 'data: {"kind":"session_removed"}\n\n'
+                    return
                 for row in rows:
                     cursor = row["sequence"]
                     yield f"id: {cursor}\ndata: {json.dumps(row)}\n\n"

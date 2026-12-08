@@ -4,7 +4,8 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from voice_agent.presentation.webhooks.channels import ChannelConfig
+
+from voice_agent import DEFAULT_AGENT_NAME
 
 
 def validate_endpoint(value):
@@ -48,10 +49,27 @@ class ModelConfig(BaseModel):
     _url = field_validator("url")(validate_endpoint)
 
 
-class AgentConfig(BaseModel):
-    """Collects the allowed external connections for the single-owner local service."""
+class ChatLink(BaseModel):
+    """Links an operator-authorized private sender to one existing local session."""
 
     model_config = ConfigDict(extra="forbid")
+    sender: str
+    session: str
+
+
+class ChannelConfig(BaseModel):
+    """Selects explicit private chats to receive session answers and approval requests."""
+
+    model_config = ConfigDict(extra="forbid")
+    telegram: ChatLink | None = None
+    whatsapp: ChatLink | None = None
+
+
+class AgentConfig(BaseModel):
+    """Defines one agent's name, model, tool grants, skills and optional integrations."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(default=DEFAULT_AGENT_NAME, min_length=1, max_length=64)
     servers: dict[str, ServerConfig] = Field(default_factory=dict)
     model: ModelConfig | None = None
     fallbacks: list[ModelConfig] = Field(default_factory=list)
@@ -60,3 +78,11 @@ class AgentConfig(BaseModel):
     delegation: bool = False
     opik_endpoint: str | None = None
     channels: ChannelConfig | None = None
+
+    @field_validator("name")
+    @classmethod
+    def display_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or not value.isprintable() or "<" in value or ">" in value:
+            raise ValueError("Use a printable agent name without angle brackets.")
+        return value

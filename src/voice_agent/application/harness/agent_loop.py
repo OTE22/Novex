@@ -5,13 +5,18 @@ import logging
 from time import monotonic
 from threading import Lock
 
+from voice_agent import DEFAULT_AGENT_NAME
+
 from voice_agent.application.artifacts import extract_artifacts
+from voice_agent.application.harness.compaction import compact_history
 from voice_agent.application.harness.context_manager import build_messages
+from voice_agent.application.harness.permission_gate import check_revision
 from voice_agent.application.harness.tool_executor import resolve_tool, validate_call
 from voice_agent.application.use_cases.start_session import start_session
 from voice_agent.application.use_cases.process_turn import process_turn
 from voice_agent.application.use_cases.approve_action import decide_action
 from voice_agent.application.use_cases.end_session import end_session
+from voice_agent.application.use_cases.manage_session import manage_session
 from voice_agent.domain.entities.agent_task import consume_step
 from voice_agent.domain.value_objects.tool_call import ToolCall
 from voice_agent.domain.value_objects.tool_result import record_result
@@ -29,7 +34,7 @@ def failure_types(exc):
 class AgentHarness:
     """Coordinates model turns, tool policy, steering, durable approvals and results."""
 
-    def __init__(self, store, registry: ToolRegistry, model: LanguageModel | None = None, skills=None):
+    def __init__(self, store, registry: ToolRegistry, model: LanguageModel | None = None, skills=None, *, name=DEFAULT_AGENT_NAME):
         self.store = store
         self.registry = registry
         self.model = model
@@ -39,10 +44,23 @@ class AgentHarness:
         self.redis = None
         self.retention_days = None
         self.report_dir = None
+        self.name = name
         self.profile = {}
 
     def tools(self):
         return [asdict(tool) for tool in self.registry.discover().values()]
+
+    def list_skills(self):
+        return self.skills.names() if self.skills else []
+
+    def compact(self, owner, sid, revision, key):
+        def apply(state):
+            check_revision(state, revision)
+            if state["status"] in {"queued", "approved", "executing"}:
+                raise Conflict("An agent step is running. Retry /compact after it finishes.")
+            compact_history(state)
+            return state, "context_compacted"
+        return self.store.command(owner, sid, key, ["compact", sid, revision], apply)
 
     def start(self, owner, timezone_name, key):
         return start_session(self.store, owner, timezone_name, key)
@@ -53,8 +71,11 @@ class AgentHarness:
     def get(self, owner, sid):
         return self.store.get(owner, sid)
 
-    def sessions(self, owner):
-        return self.store.sessions(owner)
+    def sessions(self, owner, archived=False):
+        return [s for s in self.store.sessions(owner) if bool(s.get("archived")) == archived]
+
+    def manage(self, owner, sid, action, value, revision, key):
+        return manage_session(self.store, owner, sid, action, value, revision, key)
 
     def events(self, owner, sid, after):
         return self.store.events(owner, sid, after)
@@ -75,7 +96,7 @@ class AgentHarness:
         else:
             if self.model is None:
                 raise ValueError("Configure a language model or invoke an external tool using /tool NAME {}.")
-            messages = build_messages(state, owner, self.store, self.skills)
+            messages = build_messages(state, owner, self.store, self.skills, self.name)
             state.pop("fragment", None)
             state["streamed"] = False
 
@@ -122,7 +143,9 @@ class AgentHarness:
         attempted = False
         started = monotonic()
         try:
-            tools = self.registry.discover()
+            tools = {} if state.get("plan_mode") else self.registry.discover()
+            if state.get("read_only"):
+                tools = {name: tool for name, tool in tools.items() if tool.policy == "read"}
             if state["status"] == "queued":
                 try:
                     kind = self._plan(owner, state, tools)

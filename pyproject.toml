@@ -1,7 +1,7 @@
 [project]
 name = "voice-agent-harness"
 version = "0.1.0"
-description = "Tool-driven voice agent harness"
+description = "Novex, a tool-driven voice agent with a reusable harness"
 requires-python = ">=3.11"
 dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "tzdata>=2024.1", "mcp>=1.12,<2", "httpx>=0.27,<1", "jsonschema>=4.20,<5", "psycopg[binary]>=3.2,<4", "redis>=5,<8", "websockets>=14,<17"]
 
@@ -9,8 +9,12 @@ dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "tzdata>=2024.1", "mcp>
 webrtc = ["aiortc>=1.12,<2"]
 modal = ["modal>=1,<2"]
 telephony = ["twilio>=9,<10"]
+terminal = [
+    "prompt-toolkit>=3.0.43,<4",
+]
 
 [project.scripts]
+novex = "voice_agent.cli:main"
 voice-agent = "voice_agent.cli:main"
 
 [build-system]

@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent workspace</title><link rel="stylesheet" href="/assets/dashboard/app.css"></head><body>
-<header><strong>Agent workspace</strong><span id="connection">Disconnected</span></header>
+<title>{{agent_name}} workspace</title><link rel="stylesheet" href="/assets/dashboard/app.css"></head><body>
+<header><strong id="agentName">{{agent_name}}</strong><span id="connection">Disconnected</span></header>
 <form id="login"><label>Service token <input id="token" type="password" required autocomplete="off"></label><button>Connect</button></form>
 <main hidden id="workspace">
 <nav><h2>Sessions</h2><button id="newSession">New session</button><div id="sessions"></div></nav>
 <section><div class="toolbar"><h1>Conversation</h1><output id="state">Choose a session</output><button id="endSession" hidden>End session</button><button id="cancelTask" hidden>Cancel task</button></div>
 <div id="conversation" aria-live="polite"></div>
 <div id="approval" hidden><strong>Tool approval</strong><pre id="proposal"></pre><button id="approve">Approve action</button><button id="cancel">Cancel</button></div>
-<form id="compose"><label for="input">Message</label><textarea id="input" rows="3" placeholder="Ask the agent…" required></textarea>
+<form id="compose"><label for="input">Message</label><textarea id="input" rows="3" placeholder="Ask {{agent_name}}…" required></textarea>
 <div class="controls"><button>Send</button><button type="button" id="mic">Start voice</button>
 <select id="language" aria-label="Speech language"><option value="en-US">English</option><option value="ar-LB">العربية اللبنانية</option><option value="ar-SA">العربية الفصحى</option></select>
 <label id="rtcOption" hidden><input id="rtc" type="checkbox"> WebRTC</label><label id="nativeOption" hidden><input id="native" type="checkbox"> Native voice</label><label><input id="speak" type="checkbox"> Speak replies</label></div><canvas id="wave" height="32" hidden></canvas><output id="partial"></output></form>

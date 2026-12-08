@@ -2,11 +2,12 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager, nullcontext
+from html import escape
 import hmac
 import json
 from pathlib import Path
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 import os
 from threading import Lock
 from time import monotonic
@@ -53,6 +54,13 @@ class DecisionRequest(RevisionRequest):
     action: Literal["approve", "cancel"]
 
 
+class SessionControl(RevisionRequest):
+    """Binds an explicit session-management action to its observed revision and retry key."""
+
+    action: Literal["rename", "archive", "unarchive", "fork", "delete", "permissions", "plan", "goal"]
+    value: str = Field(default="", max_length=2000)
+
+
 
 def create_app(harness, credentials, *, worker=True):
     """Build an API for a fixed mapping of authenticated actor names to bearer tokens."""
@@ -90,7 +98,7 @@ def create_app(harness, credentials, *, worker=True):
                         await asyncio.to_thread(harness.exporter.thread.join, 4)
                     harness.store.close()
 
-    app = FastAPI(title="Voice Agent Harness", lifespan=lifespan)
+    app = FastAPI(title=f"{harness.name} API", lifespan=lifespan)
 
     @app.get("/health/live", include_in_schema=False)
     def live_health():
@@ -157,11 +165,13 @@ def create_app(harness, credentials, *, worker=True):
     def capture_script():
         return FileResponse(assets / "audio/capture.js")
 
-    app.mount("/assets", StaticFiles(directory=assets), name="assets")
-
     @app.get("/", include_in_schema=False)
+    @app.get("/assets/dashboard/index.html", include_in_schema=False)
     def workspace():
-        return FileResponse(assets / "dashboard/index.html")
+        template = (assets / "dashboard/index.html").read_text(encoding="utf-8")
+        return HTMLResponse(template.replace("{{agent_name}}", escape(harness.name)))
+
+    app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
 
     @app.exception_handler(ValueError)
@@ -188,7 +198,7 @@ def create_app(harness, credentials, *, worker=True):
 
     @app.get("/configuration")
     def configuration(actor: str = actor_dep):
-        return harness.profile
+        return {"name": harness.name, **harness.profile}
 
     @app.post("/configuration/model")
     def select_model(body: dict[str, str], actor: str = actor_dep):
@@ -198,7 +208,7 @@ def create_app(harness, credentials, *, worker=True):
         harness.model.select(body.get("model"))
         names = [provider.config.model for provider in harness.model.providers]
         harness.profile.update(model=names[0], fallbacks=names[1:])
-        return harness.profile
+        return configuration(actor)
 
     @app.get("/evaluations")
     def evaluations(actor: str = actor_dep):
@@ -233,13 +243,21 @@ def create_app(harness, credentials, *, worker=True):
     def tools(actor: str = actor_dep):
         return harness.tools()
 
+    @app.get("/skills")
+    def skills(actor: str = actor_dep):
+        return harness.list_skills()
+
     @app.post("/sessions")
     def start(body: StartRequest, actor: str = actor_dep):
         return harness.start(actor, body.timezone, body.command_id)
 
     @app.get("/sessions")
-    def sessions(actor: str = actor_dep):
-        return harness.sessions(actor)
+    def sessions(actor: str = actor_dep, archived: bool = False):
+        return harness.sessions(actor, archived)
+
+    @app.post("/sessions/{sid}/manage")
+    def manage(sid: str, body: SessionControl, actor: str = actor_dep):
+        return harness.manage(actor, sid, body.action, body.value, body.revision, body.command_id)
 
     @app.get("/sessions/{sid}")
     def session(sid: str, actor: str = actor_dep):
@@ -256,6 +274,10 @@ def create_app(harness, credentials, *, worker=True):
     @app.post("/sessions/{sid}/end")
     def end(sid: str, body: RevisionRequest, actor: str = actor_dep):
         return harness.end(actor, sid, body.revision, body.command_id)
+
+    @app.post("/sessions/{sid}/compact")
+    def compact(sid: str, body: RevisionRequest, actor: str = actor_dep):
+        return harness.compact(actor, sid, body.revision, body.command_id)
 
     @app.get("/sessions/{sid}/artifacts/{key}")
     def artifact(sid: str, key: str, actor: str = actor_dep):

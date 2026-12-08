@@ -8,12 +8,9 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from voice_agent.application.harness import AgentHarness
 from voice_agent.application.replay import journal
+from voice_agent.bootstrap import build_agent
 from voice_agent.config import AgentConfig
-from voice_agent.infrastructure.mcp.registry import MCPRegistry
-from voice_agent.infrastructure.llm.chat import ChatModel
-from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
 def edit_distance(reference, actual):
@@ -60,14 +57,14 @@ def main():
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    config = AgentConfig.model_validate_json(args.config.read_bytes()) if args.config else AgentConfig()
+    config = AgentConfig.model_validate_json(args.config.read_text(encoding="utf-8-sig")) if args.config else AgentConfig()
     if any(policy != "read" for server in config.servers.values() for policy in server.tools.values()):
         parser.error("Use a dedicated read-only evaluation connector configuration.")
     raw = args.dataset.read_bytes()
     cases = json.loads(raw)
     with TemporaryDirectory() as root:
-        harness = AgentHarness(SessionStore(Path(root) / "evaluation.sqlite3"), MCPRegistry(config.servers),
-                               ChatModel(config.model) if config.model else None)
+        harness = build_agent(config, database=Path(root) / "evaluation.sqlite3",
+                              config_dir=args.config.parent if args.config else Path(root))
         try:
             scores = run_cases(cases, harness)
         finally:

@@ -66,7 +66,7 @@ These contracts describe the initial design. Concrete adapters implement the con
 | Class | Runtime responsibility | Source |
 |---|---|---|
 | AgentHarness | Coordinates model turns, tool policy, steering, durable approvals and results. | [agent_loop](../../../src/voice_agent/application/harness/agent_loop.py) |
-| SkillManager | Reads bounded SKILL.md instructions from an operator-owned directory. | [skill_manager](../../../src/voice_agent/application/harness/skill_manager.py) |
+| SkillManager | Lists and loads the same bounded set of skills from an operator-owned directory. | [skill_manager](../../../src/voice_agent/application/harness/skill_manager.py) |
 | DelegatingRegistry | Executes up to three independent, bounded research objectives with read-only tools. | [subagent_manager](../../../src/voice_agent/application/harness/subagent_manager.py) |
 | Tool | Binds an advertised schema to the operator's policy and external destination. | [tool_registry](../../../src/voice_agent/application/harness/tool_registry.py) |
 | ToolRegistry | Discovers configured tools and invokes them at their external server. | [tool_registry](../../../src/voice_agent/application/harness/tool_registry.py) |
@@ -82,7 +82,7 @@ These contracts describe the initial design. Concrete adapters implement the con
 | TurnManager | Accumulates committed STT fragments until endpointing closes the utterance. | [turn_manager](../../../src/voice_agent/application/voice/turn_manager.py) |
 | ServerConfig | Defines one trusted MCP endpoint and the tool names this operator permits. | [config](../../../src/voice_agent/config.py) |
 | ModelConfig | Identifies the tool-capable chat-completions endpoint and its credential source. | [config](../../../src/voice_agent/config.py) |
-| AgentConfig | Collects the allowed external connections for the single-owner local service. | [config](../../../src/voice_agent/config.py) |
+| AgentConfig | Defines the agent's display name, model, tool grants, skills and optional service integrations. The service and evaluator share the headless agent construction path. | [config](../../../src/voice_agent/config.py) |
 | Conflict | The command conflicts with the current revision or an operation in flight. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
 | Missing | The authenticated caller cannot access the requested session. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
 | Transcript | Represents a bounded partial or final utterance for a single conversation turn. | [transcript](../../../src/voice_agent/domain/value_objects/transcript.py) |
@@ -103,9 +103,11 @@ These contracts describe the initial design. Concrete adapters implement the con
 | TurnRequest | Carries a text instruction bound to the revision the caller observed. | [server](../../../src/voice_agent/presentation/api/server.py) |
 | RevisionRequest | Names the observed session revision and retry-safe command identifier. | [server](../../../src/voice_agent/presentation/api/server.py) |
 | DecisionRequest | Approves or cancels the exact revision displayed to the caller. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| SessionControl | Validates a named session action, optional value, observed revision and retry key. | [server](../../../src/voice_agent/presentation/api/server.py) |
+| TerminalWorkspace | Tracks the operator's local directory and unsent file mention independently for each session. | [workspace](../../../src/voice_agent/presentation/cli/workspace.py) |
 | NoRedirect | Keep the bearer credential on the API origin configured by the operator. | [commands](../../../src/voice_agent/presentation/cli/commands.py) |
-| ChatLink | Links an operator-authorized private sender to one existing local session. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
-| ChannelConfig | Selects explicit private chats to receive session answers and approval requests. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
+| ChatLink | Links an operator-authorized private sender to one existing local session. | [config](../../../src/voice_agent/config.py) |
+| ChannelConfig | Selects explicit private chats to receive session answers and approval requests. | [config](../../../src/voice_agent/config.py) |
 | Channels | Authenticates platform callbacks, accepts commands, and delivers committed updates. | [channels](../../../src/voice_agent/presentation/webhooks/channels.py) |
 | DeepgramSpeech | Supplies the paired recognition and synthesis interfaces for a single account. | [speech](../../../src/voice_agent/presentation/websocket/speech.py) |
 | PeerOffer | Carries an authenticated browser SDP offer and PCM capture settings. | [speech](../../../src/voice_agent/presentation/websocket/speech.py) |

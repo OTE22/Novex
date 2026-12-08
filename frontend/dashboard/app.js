@@ -53,13 +53,13 @@ async function api(path, body){
 }
 function render(s){
   session=s;
-  el("compose").hidden=replaying || s.status==="ended";
-  el("endSession").hidden=replaying || ["ended","uncertain"].includes(s.status) || (s.status==="executing" && s.pending?.policy==="confirm");
-  el("state").textContent=s.status+" · revision "+s.revision;
+  el("compose").hidden=replaying || s.archived || s.status==="ended";
+  el("endSession").hidden=replaying || s.archived || ["ended","uncertain"].includes(s.status) || (s.status==="executing" && s.pending?.policy==="confirm");
+  el("state").textContent=(s.archived?"archived · ":"")+s.status+" · revision "+s.revision;
   const log=el("conversation");log.replaceChildren();
   for(const m of s.history){
     if(m.role==="tool" || typeof m.content!=="string")continue;
-    const div=line(log,"div","");div.className="entry";line(div,"strong",m.role==="user"?"You":"Agent");div.append(m.content);
+    const div=line(log,"div","");div.className="entry";line(div,"strong",m.role==="user"?"You":el("agentName").textContent);div.append(m.content);
   }
   if(s.fragment && s.status==="queued")line(log,"p",s.fragment);
   if(s.status==="failed" || s.status==="uncertain" || (s.direct && s.status==="done"))line(log,"pre",s.message);
@@ -79,7 +79,7 @@ function render(s){
 }
 async function refreshList(){
   const sessions=await api("/sessions");el("sessions").replaceChildren();
-  for(const s of sessions){const title=s.history.find(m=>m.role==="user")?.content || "New session";
+  for(const s of sessions){const title=s.name || s.history.find(m=>m.role==="user")?.content || "New session";
     const btn=line(el("sessions"),"button",title);btn.onclick=()=>choose(s.id).catch(warn);}
   return sessions;
 }
@@ -90,9 +90,17 @@ async function choose(id){
   muteUntilTurn=false;render(s);cursor=0;el("activity").replaceChildren();poll(g,id,s.sequence);
 }
 async function poll(g,id,initial){
+  async function removed(){
+    if(g!==generation)return;
+    ++generation;stopVoice();stopPlayback();session=null;
+    for(const item of ["conversation","activity","metrics","proposal"])el(item).replaceChildren();
+    for(const item of ["compose","endSession","approval","cancelTask"])el(item).hidden=true;
+    el("state").textContent="Session removed";await refreshList();
+  }
   try{
     liveAbort=new AbortController();
     const response=await fetch("/sessions/"+id+"/live?after="+cursor,{headers:{Authorization:"Bearer "+token},signal:liveAbort.signal});
+    if(response.status===404){await removed();return;}
     if(!response.ok)throw Error("Session stream unavailable");
     const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();let buffer="";
     while(g===generation){
@@ -102,6 +110,7 @@ async function poll(g,id,initial){
         const block=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);
         const e = eventData(block);
         if(!e || g!==generation)continue;
+      if(e.kind==="session_removed"){await removed();return;}
       cursor=e.sequence;
       if(e.kind==="turn_submitted" && e.sequence>initial){
         blockedRevision=Math.max(blockedRevision,e.state.revision-1);
@@ -112,6 +121,7 @@ async function poll(g,id,initial){
       if(e.sequence>=session.sequence){
         if(e.kind==="session_ended"){stopVoice();stopPlayback();}
         render(e.state);
+        if(e.kind==="session_updated" && e.sequence>initial)await refreshList();
       }
       if(e.sequence>initial && (e.kind==="speech_segment" || (e.kind==="answered" && !e.state.streamed)) && el("speak").checked && !nativeActive){
         const epoch=speechEpoch;
@@ -127,16 +137,20 @@ async function submit(text){
   if(!session)throw Error("Choose a session first.");
   onset();
   const s=await api("/sessions/"+session.id+"/turns",{text,revision:session.revision,command_id:crypto.randomUUID()});
-  if(session.id===s.id && session.sequence<=s.sequence)render(s);
+  if(session?.id===s.id && session.sequence<=s.sequence)render(s);
   el("input").value="";await refreshList();
 }
 async function decide(action){
   const s=await api("/sessions/"+session.id+"/decisions",{action,revision:session.revision,command_id:crypto.randomUUID()});
-  if(s.id===session.id && s.sequence>=session.sequence)render(s);
+  if(s.id===session?.id && s.sequence>=session.sequence)render(s);
 }
 el("login").onsubmit=async e=>{e.preventDefault();try{
   token=el("token").value;const modes=await api("/speech");microphoneOptions=modes.microphone;captureRates=modes.capture_rates;el("rtcOption").hidden=!modes.webrtc;streaming=modes.streaming;nativeAvailable=modes.native;el("nativeOption").hidden=!nativeAvailable;const list=await refreshList();el("workspace").hidden=false;el("login").hidden=true;el("connection").textContent="Connected";
-  if(list.length)await choose(list[0].id);
+  const requested=new URLSearchParams(location.search).get("session");
+  if(requested){
+    if(list.some(s=>s.id===requested))await choose(requested);
+    else warn(Error("The linked session is unavailable. Choose an accessible session."));
+  }else if(list.length)await choose(list[0].id);
   const profile=await api("/configuration");el("profile").textContent=JSON.stringify(profile,null,2);
   if(profile.fallbacks?.length){
     el("modelPicker").hidden=false;el("model").replaceChildren();

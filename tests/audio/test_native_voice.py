@@ -59,5 +59,6 @@ def test_native_voice_handoff_uses_harness(tmp_path, monkeypatch):
     asyncio.run(exercise())
     assert browser_events == [{"kind":"ready"}, {"kind":"audio","revision":1,"data":"AAA="}, {"kind":"onset"}]
     assert sent[0]["session"]["tools"][0]["name"] == "ask_harness"
+    assert "Your name is Novex." in sent[0]["session"]["instructions"]
     assert "Configure a language model" in sent[-2]["item"]["output"]
     assert harness.get("user",sid)["history"][0]["content"] == "hello"

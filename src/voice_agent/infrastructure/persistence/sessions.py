@@ -105,6 +105,38 @@ class SessionStore:
         with self._connection() as db:
             return self._load(db, owner, sid)
 
+    def delete_session(self, owner, sid, revision, key):
+        """Erase an idle, unlinked conversation while reserving its old command IDs."""
+        if not isinstance(key, str) or not key.strip() or len(key) > 128:
+            raise ValueError("Supply a command ID of 1 to 128 characters.")
+        signature = json.dumps(["delete", sid, revision])
+        with self._connection(write=True) as db:
+            row = db.execute("SELECT request,response FROM receipts WHERE owner=? AND key=?", (owner, key)).fetchone()
+            if row:
+                if row["request"] != signature:
+                    raise Conflict("Command ID reused for a different request.")
+                return json.loads(row["response"])
+            state = self._load(db, owner, sid)
+            if state["revision"] != revision or state["status"] not in {"ready", "done", "failed", "cancelled", "ended"}:
+                raise Conflict("Review the current revision and resolve any pending operation first.")
+            if db.execute("SELECT 1 FROM deliveries WHERE session=?", (sid,)).fetchone():
+                raise Conflict("A channel delivery record still refers to this session.")
+            siblings = db.execute("SELECT state FROM sessions WHERE owner=?", (owner,))
+            if any(json.loads(row["state"]).get("forked_from") == sid for row in siblings):
+                raise Conflict("Delete descendant sessions first.")
+            receipt = {"id": sid, "status": "deleted", "revision": revision + 1}
+            encoded = json.dumps(receipt)
+            rows = db.execute("SELECT key,response FROM receipts WHERE owner=?", (owner,)).fetchall()
+            for row in rows:
+                if json.loads(row["response"])["id"] == sid:
+                    db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
+                               (encoded, owner, row["key"]))
+            for table in ("events", "artifacts", "activity"):
+                db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
+            db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
+            db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, encoded))
+            return receipt
+
     def sessions(self, owner):
         with self._connection() as db:
             return [json.loads(r["state"]) for r in db.execute(

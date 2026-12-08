@@ -52,7 +52,8 @@ def test_web_workspace_and_verified_chat(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN","test-token")
     harness = build_harness(tmp_path, config)
     with TestClient(create_app(harness, {"local":"x"*32}, worker=False)) as client:
-        assert "Agent workspace" in client.get("/").text
+        assert "<title>Novex workspace</title>" in client.get("/").text
+        assert client.get("/configuration", headers={"Authorization": "Bearer "+"x"*32}).json()["name"] == "Novex"
         assert client.get("/assets/app.js").is_success
         body = {"update_id":55,"message":{"from":{"id":12},"chat":{"type":"private","id":12},"text":"hello"}}
         assert client.post("/hooks/telegram",json=body).status_code == 403
