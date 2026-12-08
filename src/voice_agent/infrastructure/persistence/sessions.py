@@ -30,6 +30,8 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS dispatch_queue ON sessions(status);
                 CREATE TABLE IF NOT EXISTS artifacts (
                     session TEXT, id TEXT, name TEXT, content TEXT, PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS model_continuations (
+                    session TEXT, id TEXT, content TEXT NOT NULL, PRIMARY KEY(session,id));
                 CREATE TABLE IF NOT EXISTS activity (session TEXT PRIMARY KEY, touched REAL);
                 CREATE TABLE IF NOT EXISTS deliveries (
                     platform TEXT, sender TEXT, session TEXT, seq INTEGER, PRIMARY KEY(platform,sender,session));
@@ -98,6 +100,9 @@ class SessionStore:
             before = self._load(db, owner, session_id) if session_id else None
             state, kind = transition(before)
             self._save(db, owner, state, kind)
+            if kind == "session_forked":
+                db.execute("""INSERT INTO model_continuations(session,id,content)
+                    SELECT ?,id,content FROM model_continuations WHERE session=?""", (state["id"], session_id))
             db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, json.dumps(state)))
             return state
 
@@ -131,7 +136,7 @@ class SessionStore:
                 if json.loads(row["response"])["id"] == sid:
                     db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
                                (encoded, owner, row["key"]))
-            for table in ("events", "artifacts", "activity"):
+            for table in ("events", "artifacts", "activity", "model_continuations"):
                 db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
             db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
             db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, encoded))
@@ -157,11 +162,24 @@ class SessionStore:
                     return row["owner"], state
         return None
 
-    def advance(self, owner, state, expected_sequence, kind, artifacts=()):
+    def model_continuations(self, owner, sid, ids):
+        if not ids:
+            return {}
+        with self._connection() as db:
+            placeholders = ",".join("?" for _ in ids)
+            rows = db.execute(f"""SELECT c.id,c.content FROM model_continuations c
+                JOIN sessions s ON s.id=c.session WHERE s.owner=? AND c.session=? AND c.id IN ({placeholders})""",
+                              (owner, sid, *ids))
+            return {row["id"]: json.loads(row["content"]) for row in rows}
+
+    def advance(self, owner, state, expected_sequence, kind, artifacts=(), *, continuation=None):
         with self._connection(write=True) as db:
             current = self._load(db, owner, state["id"])
             if current["sequence"] != expected_sequence:
                 return False
+            if continuation is not None:
+                db.execute("INSERT INTO model_continuations VALUES(?,?,?)",
+                           (state["id"], state["pending"]["id"], json.dumps(continuation)))
             for key, name, encoded in artifacts:
                 db.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (state["id"], key, name, encoded))
             self._save(db, owner, state, kind)
@@ -220,7 +238,7 @@ class SessionStore:
                 if json.loads(receipt["response"])["id"] in expired:
                     db.execute("DELETE FROM receipts WHERE owner=? AND key=?", (receipt["owner"], receipt["key"]))
             for sid in expired:
-                for table in ("deliveries", "events", "activity", "artifacts"):
+                for table in ("deliveries", "events", "activity", "artifacts", "model_continuations"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
 

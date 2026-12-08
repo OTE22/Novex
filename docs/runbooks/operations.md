@@ -58,7 +58,7 @@ The read-only example uses Google's documented external endpoint and requires a 
 
 For the database-backed Compose profile, set a URL-safe HARNESS_DATABASE_PASSWORD and use `docker compose -f compose.yaml -f compose.services.yaml up --build`. PostgreSQL and Redis stay on the private Compose network. A local .env file can supply connector-specific credentials to the service.
 
-Run `scripts/verify-local.ps1` for the full Windows suite with headless Chrome, PostgreSQL, Redis and Docker. Its test databases and containers are disposable. The read-only `/metrics` endpoint exposes session counts by state in Prometheus format. Replay session in the web control center lets an operator scrub committed events while all action controls are disabled. Select a configured fallback model in the control center to change the primary provider for the lifetime of the process.
+Run `scripts/verify-local.ps1` for the full Windows suite with headless Chrome, PostgreSQL, Redis and Docker. Its test databases and containers are disposable. The read-only `/metrics` endpoint exposes session counts by state in Prometheus format. Replay session in the web control center lets an operator scrub committed events while all action controls are disabled. Choose a provider and a model under Runtime configuration to set the service-wide primary for the lifetime of the process. Set the agent JSON `model` field to persist the choice.
 
 ## Historical verification before the repository reorganization
 
@@ -92,6 +92,14 @@ The tool and conversation datasets expect a dedicated fixture that advertises th
 For the container with optional provider SDKs, add `-f deploy/compose.providers.yaml` to the Compose invocation. Its build uses the hash-locked dependency export under `deploy/`.
 
 The sandbox worker keeps its last 64 completed job results in a local SQLite journal under `.voice-agent/sandbox`. Select a persistent directory with `--data`. A job that was in flight at process loss is reported as uncertain after restart. Recover its outcome at the worker or provider before submitting it again.
+
+## Bash workspaces
+
+Set `session_workspace: true` on the sandbox worker's MCP entry. The harness supplies an owner-and-session-derived identifier in MCP request metadata. The model only supplies tool arguments. Read-only subagents inherit the parent's workspace and read grants. All clients resuming the same session share that workspace. Forks and newly created sessions start with empty workspaces. The worker trusts callers authorized to reach its MCP port. Keep it on loopback or behind an authenticated gateway that limits access to the harness.
+
+The worker stores workspace snapshots in `workspaces.sqlite3` under its `--data` directory. Protect and retain that directory independently of the harness database. A session deletion removes its harness records. The external worker has its own data lifecycle. A completed Bash call commits its regular files, directories and executable flags atomically. A nonzero exit code still commits filesystem changes. Timeout, an invalid snapshot or a concurrent workspace update discards that invocation's changes. Bash variables, background processes, symlinks and special files do not persist.
+
+Each workspace can store 128 entries and 256 KiB of file content, up to 64 KiB per file. The `read` tool paginates UTF-8 text. Bash can handle binary files inside the guest. Commands run for up to 12 seconds and return an exit code and up to 8000 bytes of combined output. Use a directory under `/work` for persistent files. Bash can use utilities present in the chosen image. Set `VOICE_AGENT_BASH_IMAGE` on Docker or Podman workers to a locally preloaded Linux image with Python, Bash and `timeout`. The default is `python:3.12-slim`. The Modal backend uses a network-blocked Debian Python sandbox. [Worker configuration](../../examples/local-worker.json)
 
 ## Verification of the reorganized repository
 

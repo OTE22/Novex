@@ -1,0 +1,9 @@
+{
+  "name": "Novex",
+  "model": "openrouter/moonshotai/kimi-k2.5",
+  "providers": {
+    "local-nim": {
+      "base_url": "http://127.0.0.1:8000/v1"
+    }
+  }
+}

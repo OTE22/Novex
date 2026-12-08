@@ -82,19 +82,22 @@ These contracts describe the initial design. Concrete adapters implement the con
 | TurnManager | Accumulates committed STT fragments until endpointing closes the utterance. | [turn_manager](../../../src/voice_agent/application/voice/turn_manager.py) |
 | ServerConfig | Defines one trusted MCP endpoint and the tool names this operator permits. | [config](../../../src/voice_agent/config.py) |
 | ModelConfig | Identifies the tool-capable chat-completions endpoint and its credential source. | [config](../../../src/voice_agent/config.py) |
+| ProviderConfig | Holds an operator-approved API base, credential variable, model allowlist and shared chat settings. | [config](../../../src/voice_agent/config.py) |
+| ProviderCatalog | Resolves qualified IDs to routes and caches provider model metadata and published prices. | [catalog](../../../src/voice_agent/infrastructure/llm/catalog.py) |
 | AgentConfig | Defines the agent's display name, model, tool grants, skills and optional service integrations. The service and evaluator share the headless agent construction path. | [config](../../../src/voice_agent/config.py) |
 | Conflict | The command conflicts with the current revision or an operation in flight. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
 | Missing | The authenticated caller cannot access the requested session. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
 | Transcript | Represents a bounded partial or final utterance for a single conversation turn. | [transcript](../../../src/voice_agent/domain/value_objects/transcript.py) |
 | AudioBuffer | Queues complete PCM frames and signals overload before audio silently drifts. | [audio_buffer](../../../src/voice_agent/infrastructure/audio/audio_buffer.py) |
 | ChatModel | Streams model text and assembles complete function arguments before validation. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
-| FallbackModel | Retries explicitly configured model providers until the first visible text is emitted. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
+| FallbackModel | Selects the service-wide model and retries configured alternatives before visible output. Restores private tool continuations scoped to the issuing model. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
 | MCPRegistry | Lists allowed MCP tools and invokes their real, advertised names over HTTP. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
 | OpikExporter | Sends traces outside the agent loop and counts discarded spans on backpressure. | [opik](../../../src/voice_agent/infrastructure/observability/opik.py) |
 | SessionStore | Serializes commands per database and atomically records their resulting snapshots. | [sessions](../../../src/voice_agent/infrastructure/persistence/sessions.py) |
 | PostgresConnection | Adapts the store's static parameterized statements to psycopg's parameter syntax. | [storage](../../../src/voice_agent/infrastructure/persistence/storage.py) |
 | RealtimeVoiceProvider | Bridges native speech to durable harness turns and speaks their committed results. | [native](../../../src/voice_agent/infrastructure/realtime/native.py) |
 | SandboxJobs | Owns worker-local job handles, bounded concurrency, cancellation and recent results. | [server](../../../src/voice_agent/infrastructure/sandbox/server.py) |
+| AgentWorkspace | Stores each session's sandbox files and working directory, pages text reads and atomically commits changes against the observed workspace revision. | [workspace](../../../src/voice_agent/infrastructure/sandbox/workspace.py) |
 | DeepgramSTT | Forwards PCM frames to the recognizer and returns endpointed transcript events. | [deepgram](../../../src/voice_agent/infrastructure/stt/deepgram.py) |
 | DeepgramTTS | Streams mono 24 kHz PCM for a configured provider voice. | [deepgram](../../../src/voice_agent/infrastructure/tts/deepgram.py) |
 | PeerAudio | Receives bounded PCM messages and sends transcript or playback events over SCTP. | [peer](../../../src/voice_agent/infrastructure/webrtc/peer.py) |

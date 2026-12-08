@@ -87,6 +87,7 @@ class AgentHarness:
         return decide_action(self.store, owner, sid, action, revision, key)
 
     def _plan(self, owner, state, tools):
+        continuation = None
         if state["direct"]:
             parts = state["history"][-1]["content"].split(maxsplit=2)
             if len(parts) < 2:
@@ -107,7 +108,10 @@ class AgentHarness:
                 state.update(sequence=frame["sequence"], streamed=True)
 
             state["context_characters"] = len(json.dumps(messages, ensure_ascii=False))
-            reply = self.model.respond(messages, tools, emit)
+            if hasattr(type(self.model), "respond_to_session"):
+                reply = self.model.respond_to_session(messages, tools, emit, self.store, owner, state["id"])
+            else:
+                reply = self.model.respond(messages, tools, emit)
             usage = reply.get("usage") or {}
             totals = state.setdefault("usage", {})
             for field in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
@@ -120,7 +124,8 @@ class AgentHarness:
                     raise ValueError("Model returned an empty answer.")
                 state["history"].append({"role": "assistant", "content": answer})
                 state.update(status="done", message=answer)
-                return "answered"
+                return "answered", None
+            continuation = reply.get("_novex_continuation")
             name = calls[0]["function"]["name"]
             arguments = json.loads(calls[0]["function"]["arguments"])
         tool = tools.get(name)
@@ -131,7 +136,7 @@ class AgentHarness:
         state["pending"] = ToolCall.propose(tool, arguments)
         state["status"] = "approved" if tool.policy == "read" else "awaiting_approval"
         state["message"] = "Reading from external tool." if tool.policy == "read" else "Review tool and arguments."
-        return "tool_requested"
+        return "tool_requested", continuation
 
     def dispatch_one(self, job=None):
         job = job or self.store.next_job()
@@ -141,14 +146,17 @@ class AgentHarness:
         expected = state["sequence"]
         artifacts = []
         attempted = False
+        continuation = None
         started = monotonic()
         try:
-            tools = {} if state.get("plan_mode") else self.registry.discover()
+            bind = getattr(self.registry, "for_session", None)
+            registry = bind(owner, state["id"]) if bind else self.registry
+            tools = {} if state.get("plan_mode") else registry.discover()
             if state.get("read_only"):
                 tools = {name: tool for name, tool in tools.items() if tool.policy == "read"}
             if state["status"] == "queued":
                 try:
-                    kind = self._plan(owner, state, tools)
+                    kind, continuation = self._plan(owner, state, tools)
                 finally:
                     expected = state["sequence"]
             else:
@@ -159,7 +167,7 @@ class AgentHarness:
                     return True
                 expected = state["sequence"]
                 attempted = True
-                if hasattr(self.registry, "invoke_with_progress"):
+                if hasattr(registry, "invoke_with_progress"):
                     reporting = Lock()
                     def progress(child, phase):
                         nonlocal expected
@@ -168,9 +176,9 @@ class AgentHarness:
                             if not self.store.advance(owner, state, expected, "subagent_" + phase):
                                 raise Conflict("Delegation superseded.")
                             expected = state["sequence"]
-                    result = self.registry.invoke_with_progress(tool, call["arguments"], progress)
+                    result = registry.invoke_with_progress(tool, call["arguments"], progress)
                 else:
-                    result = self.registry.invoke(tool, call["arguments"])
+                    result = registry.invoke(tool, call["arguments"])
                 result, artifacts = extract_artifacts(result, call["id"])
                 if artifacts:
                     state.setdefault("artifacts", []).extend(result["artifacts"])
@@ -186,6 +194,6 @@ class AgentHarness:
             state.update(status="uncertain" if uncertain else "failed", message=message)
             kind = state["status"]
         state["last_step_ms"] = round((monotonic() - started) * 1000, 1)
-        if self.store.advance(owner, state, expected, kind, artifacts) and self.exporter:
+        if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation) and self.exporter:
             self.exporter.submit(state, kind)
         return True

@@ -1,17 +1,20 @@
 """Serve bounded local and remote sandbox jobs over MCP."""
 import argparse
 import asyncio
+from functools import partial
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
 from voice_agent.application.ports.sandbox import SandboxRunner
 from voice_agent.domain.entities.sandbox_session import execute_job, job_id
-from .docker_sandbox import docker_run, podman_run
+from .docker_sandbox import docker_run, oci_bash, podman_run
 from .guest import filenames
 from .journal import JobJournal
 from voice_agent.infrastructure.workers.lease import dispatcher_lease
-from .remote_sandbox import modal_run
+from .remote_sandbox import modal_bash, modal_run
+from .workspace import AgentWorkspace
+from .workspace_tools import install_workspace
 
 
 class SandboxJobs:
@@ -80,11 +83,15 @@ def main():
     with dispatcher_lease(journal):
         backend = {"docker": docker_run, "podman": podman_run, "modal": modal_run}[args.backend]
         jobs = SandboxJobs(backend, JobJournal(journal))
-        create_worker(jobs, args.port).run(transport="streamable-http")
+        bash_backend = modal_bash if args.backend == "modal" else partial(oci_bash, args.backend)
+        workspace = AgentWorkspace(args.data / "workspaces.sqlite3", bash_backend)
+        create_worker(jobs, args.port, workspace=workspace).run(transport="streamable-http")
 
 
-def create_worker(jobs, port=8766):
+def create_worker(jobs, port=8766, *, workspace=None):
     service = FastMCP("isolated-worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True)
+    if workspace is not None:
+        install_workspace(service, workspace)
 
     @service.tool()
     async def run_python(source: str, outputs: list[str] | None = None) -> dict:

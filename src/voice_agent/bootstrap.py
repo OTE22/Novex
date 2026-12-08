@@ -9,19 +9,21 @@ from voice_agent.application.harness import AgentHarness
 from voice_agent.config import AgentConfig
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
 from voice_agent.infrastructure.llm.chat import ChatModel, FallbackModel
+from voice_agent.infrastructure.llm.catalog import ProviderCatalog
 from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
 def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path) -> AgentHarness:
     """Create a headless agent with its own store and config-relative skills."""
     registry = MCPRegistry(config.servers)
-    model = ChatModel(config.model) if config.model else None
-    if config.fallbacks:
-        if model is None:
-            raise ValueError("Configure a primary model before its fallbacks.")
-        model = FallbackModel([model, *(ChatModel(c) for c in config.fallbacks)])
+    catalog = ProviderCatalog(config.providers)
+    selections = [config.model, *config.fallbacks] if config.model is not None else []
+    if config.fallbacks and not selections:
+        raise ValueError("Configure a primary model before its fallbacks.")
+    model = FallbackModel([ChatModel(catalog.resolve(s), s if isinstance(s, str) else s.model)
+                           for s in selections], catalog)
     if config.delegation:
-        if model is None:
+        if not selections:
             raise ValueError("Delegation requires a model.")
         registry = DelegatingRegistry(registry, model)
     skills = None
@@ -39,8 +41,7 @@ def build_harness(directory, config_path=None):
     harness = build_agent(config, database=os.environ.get("VOICE_AGENT_DATABASE_URL") or root / "harness.sqlite3",
                           config_dir=path.parent if path else root)
     harness.report_dir = root / "evaluations"
-    harness.profile = {"model":config.model.model if config.model else None,
-                       "fallbacks":[model.model for model in config.fallbacks],
+    harness.profile = {**harness.model.settings(),
                        "servers": sorted(config.servers), "delegation":config.delegation,
                        "trace_export":bool(config.opik_endpoint), "retention_days":config.retention_days}
     harness.retention_days = config.retention_days

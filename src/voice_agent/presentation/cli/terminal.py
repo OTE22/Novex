@@ -35,7 +35,7 @@ COMMANDS = {
     "/status": "Show the session status and any pending action.",
     "/history": "Show the recorded conversation and tool calls.",
     "/usage, /stats": "Show session turns, context size and usage reported for the main agent.",
-    "/model [NAME]": "Show or select a configured model for the service.",
+    "/model [NAME]": "Show the primary model or select provider/model-id. Browse with /models.",
     "/agents [ID]": "List or switch between conversations served by this agent.",
     "/rename NAME": "Rename an idle session.",
     "/archive, /unarchive": "Hide or restore an idle session. Use /sessions archived to list it.",

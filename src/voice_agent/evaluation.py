@@ -70,7 +70,7 @@ def main():
         finally:
             harness.store.close()
     report = {"evaluated_at": datetime.now(timezone.utc).isoformat(), "dataset_sha256": sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
-              "model": config.model.model if config.model else None, "cases": scores}
+              "model": harness.model.settings()["model"], "cases": scores}
     if args.baseline:
         prior = json.loads(args.baseline.read_bytes())
         if prior["dataset_sha256"] not in {report["dataset_sha256"], sha256(raw).hexdigest()}:

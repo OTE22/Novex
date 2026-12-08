@@ -36,6 +36,11 @@ def parser():
     resume.add_argument("session", help=f"session ID from {prog} list")
     sub.add_parser("tools", help="discover authorized external tools")
     sub.add_parser("skills", help="list the skills loaded by the server")
+    models = sub.add_parser("models", help="list providers or discover models and published prices")
+    models.add_argument("provider", nargs="?", default="")
+    models.add_argument("--search", default="", help="filter a provider catalog by ID or display name")
+    model = sub.add_parser("model", help="show or select the service-wide primary model")
+    model.add_argument("selection", nargs="?", help="provider/model-id or configured model name")
     listing = sub.add_parser("list", aliases=["agents"], help="list your sessions")
     listing.add_argument("--archived", action="store_true")
     sub.add_parser("doctor", help="check service liveness and readiness")
@@ -252,6 +257,13 @@ def main(argv=None):
             run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"))
         elif args.command in {"exec", "e", "review", "sandbox"}:
             execute_prompt(request_json, args)
+        elif args.command == "models":
+            from .inspection import model_catalog_path
+            print(json.dumps(request_json(model_catalog_path(args.provider, args.search)), indent=2))
+        elif args.command == "model":
+            profile = (request_json("/configuration/model", {"model": args.selection})
+                       if args.selection else request_json("/configuration"))
+            print(json.dumps({"model": profile.get("model"), "fallbacks": profile.get("fallbacks", [])}, indent=2))
         elif args.command == "doctor":
             print(json.dumps({kind: request_json("/health/" + kind) for kind in ("live", "ready")}, indent=2))
         elif args.command in {"apply", "a"}:

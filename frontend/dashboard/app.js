@@ -144,6 +144,52 @@ async function decide(action){
   const s=await api("/sessions/"+session.id+"/decisions",{action,revision:session.revision,command_id:crypto.randomUUID()});
   if(s.id===session?.id && s.sequence>=session.sequence)render(s);
 }
+async function setupModelPicker(profile){
+  const providers=await api("/models"), picker=el("modelPicker"), provider=el("modelProvider");
+  const input=el("model"), options=el("modelOptions"), notice=el("modelNotice");
+  if(!providers.length && !profile.fallbacks?.length)return;
+  picker.hidden=false;
+  for(const item of providers){
+    const option=line(provider,"option",item.id + (item.ready ? "" : " (key required)"));
+    option.value=item.id;
+  }
+  function configured(){
+    options.replaceChildren();
+    for(const id of [profile.model,...(profile.fallbacks || [])].filter(Boolean))line(options,"option",id).value=id;
+    input.value=profile.model || "";
+  }
+  configured();
+  provider.onchange=async()=>{
+    const id=provider.value;
+    notice.textContent="";
+    if(!id){configured();return;}
+    options.replaceChildren();input.value=id+"/";notice.textContent="Loading models…";
+    try{
+      const models=await api("/models/"+encodeURIComponent(id));
+      if(provider.value!==id)return;
+      const entries=document.createDocumentFragment();
+      for(const row of models){
+        const option=document.createElement("option");option.value=row.id;
+        option.label=row.name || row.id;
+        const price=row.usd_per_token;
+        if(price?.prompt != null && price?.completion != null){
+          option.label+=" · USD/token in "+price.prompt+" / out "+price.completion;
+        }
+        entries.appendChild(option);
+      }
+      options.replaceChildren(entries);
+      notice.textContent=models.length+(models.length===1?" model":" models");
+    }catch(e){if(provider.value===id)notice.textContent=e.message;}
+  };
+  picker.onsubmit=async event=>{
+    event.preventDefault();
+    try{
+      profile=await api("/configuration/model",{model:input.value.trim()});
+      el("profile").textContent=JSON.stringify(profile,null,2);
+      notice.textContent="Active model: "+profile.model;
+    }catch(e){notice.textContent=e.message;}
+  };
+}
 el("login").onsubmit=async e=>{e.preventDefault();try{
   token=el("token").value;const modes=await api("/speech");microphoneOptions=modes.microphone;captureRates=modes.capture_rates;el("rtcOption").hidden=!modes.webrtc;streaming=modes.streaming;nativeAvailable=modes.native;el("nativeOption").hidden=!nativeAvailable;const list=await refreshList();el("workspace").hidden=false;el("login").hidden=true;el("connection").textContent="Connected";
   const requested=new URLSearchParams(location.search).get("session");
@@ -152,13 +198,7 @@ el("login").onsubmit=async e=>{e.preventDefault();try{
     else warn(Error("The linked session is unavailable. Choose an accessible session."));
   }else if(list.length)await choose(list[0].id);
   const profile=await api("/configuration");el("profile").textContent=JSON.stringify(profile,null,2);
-  if(profile.fallbacks?.length){
-    el("modelPicker").hidden=false;el("model").replaceChildren();
-    for(const name of [profile.model,...profile.fallbacks])line(el("model"),"option",name);
-    el("model").onchange=async()=>{try{
-      el("profile").textContent=JSON.stringify(await api("/configuration/model",{model:el("model").value}),null,2);
-    }catch(e){warn(e);}};
-  }
+  await setupModelPicker(profile);
   const reports=await api("/evaluations");el("reports").replaceChildren();
   for(const r of reports)line(el("reports"),"p",r.name+" ? "+r.passed+"/"+r.cases+" passed");
   if(!reports.length)el("reports").textContent="No evaluation runs recorded.";

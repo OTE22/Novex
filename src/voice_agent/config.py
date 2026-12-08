@@ -1,9 +1,10 @@
 """Validated operator configuration shared by the composition root and providers."""
 import os
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from voice_agent import DEFAULT_AGENT_NAME
 
@@ -35,6 +36,7 @@ class ServerConfig(BaseModel):
     token_env: str | None = None
     tools: dict[str, Literal["read", "confirm"]]
     tool_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    session_workspace: bool = False
     _url = field_validator("url")(validate_endpoint)
 
 
@@ -46,7 +48,30 @@ class ModelConfig(BaseModel):
     model: str
     streaming: bool = True
     token_env: str | None = None
+    send_parallel_tool_calls: bool = True
+    options: dict[str, JsonValue] = Field(default_factory=dict)
     _url = field_validator("url")(validate_endpoint)
+
+    @field_validator("options")
+    @classmethod
+    def check_options(cls, options):
+        reserved = {"model", "messages", "tools", "tool_choice", "parallel_tool_calls", "stream", "n", "functions", "function_call"}
+        if reserved.intersection(options):
+            raise ValueError("Model options cannot override harness messages, routing, tools or streaming.")
+        return options
+
+
+class ProviderConfig(BaseModel):
+    """Maps one provider to its trusted API base, credential source and optional model allowlist."""
+
+    model_config = ConfigDict(extra="forbid")
+    base_url: str
+    token_env: str | None = None
+    models: list[str] | None = None
+    streaming: bool = True
+    send_parallel_tool_calls: bool = False
+    options: dict[str, JsonValue] = Field(default_factory=dict)
+    _url = field_validator("base_url")(validate_endpoint)
 
 
 class ChatLink(BaseModel):
@@ -71,13 +96,21 @@ class AgentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(default=DEFAULT_AGENT_NAME, min_length=1, max_length=64)
     servers: dict[str, ServerConfig] = Field(default_factory=dict)
-    model: ModelConfig | None = None
-    fallbacks: list[ModelConfig] = Field(default_factory=list)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    model: ModelConfig | str | None = None
+    fallbacks: list[ModelConfig | str] = Field(default_factory=list)
     retention_days: int | None = Field(default=None, ge=1)
     skills_dir: str | None = None
     delegation: bool = False
     opik_endpoint: str | None = None
     channels: ChannelConfig | None = None
+
+    @field_validator("providers")
+    @classmethod
+    def provider_names(cls, providers):
+        if any(not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) for name in providers):
+            raise ValueError("Use lowercase provider names containing letters, digits, hyphens or underscores.")
+        return providers
 
     @field_validator("name")
     @classmethod

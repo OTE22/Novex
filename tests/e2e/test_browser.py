@@ -11,7 +11,9 @@ from voice_agent.presentation.api import create_app
 
 @pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
 def test_dashboard_opens_session_from_terminal_link(tmp_path):
-    harness = build_harness(tmp_path)
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps({"providers": {"test": {"base_url": "http://localhost:1/v1", "models": ["team/chat"]}}}))
+    harness = build_harness(tmp_path, config)
     target = harness.start("local", "UTC", "target")["id"]
     harness.manage("local", target, "rename", "Selected conversation", 0, "rename")
     harness.turn("local", target, "chosen from the terminal", 1, "turn")
@@ -28,6 +30,12 @@ def test_dashboard_opens_session_from_terminal_link(tmp_path):
             page.get_by_role("button", name="Connect", exact=True).click()
             expect(page.get_by_role("button", name="Selected conversation")).to_be_visible()
             expect(page.locator("#state")).to_contain_text("queued")
+            page.get_by_text("Runtime configuration", exact=True).click()
+            page.get_by_label("Model provider").select_option("test")
+            expect(page.locator("#modelNotice")).to_have_text("1 model")
+            page.get_by_label("Primary model").fill("test/team/chat")
+            page.get_by_role("button", name="Use model").click()
+            expect(page.locator("#modelNotice")).to_have_text("Active model: test/team/chat")
             state = harness.get("local",target)
             harness.decide("local",target,"cancel",state["revision"],"cancel")
             harness.manage("local",target,"delete","",state["revision"],"delete")

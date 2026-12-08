@@ -1,6 +1,7 @@
 """Inspect harness capabilities and perform explicit terminal-local actions."""
 import json
 import os
+import re
 from urllib.parse import quote, urlencode, urlsplit
 
 from .workspace import clipboard, git, transcript, working_diff
@@ -10,6 +11,7 @@ HELP = {
     "/config, /debug-config": "Inspect the service configuration.",
     "/apps": "List configured MCP connector names.",
     "/mcp [verbose]": "List discovered tools or show schemas and grants.",
+    "/models [PROVIDER [SEARCH]]": "List providers or search their model IDs and published prices.",
     "/subagents": "Show recorded child task IDs and phases.",
     "/memories [set LABEL TEXT | forget LABEL]": "Inspect or edit your saved preferences.",
     "/warnings": "Show failure and uncertain-outcome events for this session.",
@@ -29,12 +31,23 @@ HELP = {
 }
 
 
+def model_catalog_path(provider="", search=""):
+    if not provider and not search:
+        return "/models"
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", provider):
+        raise ValueError("Choose a provider from /models before searching.")
+    return "/models/" + provider + ("?" + urlencode({"search": search}) if search else "")
+
+
 def inspect_command(command, arg, path, request, workspace, output):
     sid = path.rsplit("/", 1)[-1]
     root = workspace.root(sid)
     if command in {"/config", "/debug-config", "/apps"} and not arg:
         profile = request("/configuration")
         output(profile.get("servers", []) if command == "/apps" else profile)
+    elif command == "/models":
+        provider, _, search = arg.partition(" ")
+        output(request(model_catalog_path(provider, search.strip())))
     elif command == "/mcp" and arg in {"", "verbose"}:
         tools = request("/tools")
         output(tools if arg else [item["name"] for item in tools])

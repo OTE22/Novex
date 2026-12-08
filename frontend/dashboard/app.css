@@ -1,5 +1,6 @@
 :root{font:16px/1.5 "Inter","Segoe UI",sans-serif;color:#212e2b;background:#f4f6f3}
 *{box-sizing:border-box}body{margin:0}header{background:#172f2a;color:#f8fbf5;display:flex;align-items:center;justify-content:space-between;padding:18px 4vw}header strong{font-size:1.3rem}header span,output{font-size:.86rem}
+#modelPicker{display:grid;gap:8px;white-space:normal}#modelPicker label,#modelPicker select,#modelPicker input{display:block;width:100%}
 main{display:grid;grid-template-columns:minmax(155px,1fr) minmax(290px,3fr) minmax(180px,1.25fr);min-height:82vh}
 [hidden]{display:none!important}nav,aside,section{padding:24px;min-width:0}nav,aside{background:#eaf0eb}section{background:#fff}
 h1,h2{margin:0 0 16px}h1{font-size:1.5rem}h2{font-size:1rem}aside h2:not(:first-child){margin-top:2rem}

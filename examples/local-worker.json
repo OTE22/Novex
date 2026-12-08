@@ -2,7 +2,15 @@
   "servers": {
     "worker": {
       "url": "http://127.0.0.1:8766/mcp",
+      "session_workspace": true,
       "tools": {
+        "pwd": "read",
+        "ls": "read",
+        "read": "read",
+        "cd": "confirm",
+        "write": "confirm",
+        "edit": "confirm",
+        "bash": "confirm",
         "run_python": "confirm",
         "start_python": "confirm",
         "job_status": "read",

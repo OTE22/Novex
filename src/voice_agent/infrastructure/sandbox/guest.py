@@ -1,6 +1,7 @@
 """Guest command, bounded artifact collector and filename validation."""
 import json
 import re
+from pathlib import Path
 
 
 # Bound stdout inside the guest before transferring any output to the worker.
@@ -28,3 +29,8 @@ def filenames(names):
     if len(names)>4 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",n) for n in names):
         raise ValueError("Use up to four simple artifact filenames.")
     return json.dumps(names)
+
+
+def bash_guest(command, snapshot):
+    script = Path(__file__).with_name("workspace_guest.py").read_text(encoding="utf-8")
+    return ["python", "-I", "-c", script], json.dumps({"command": command, "snapshot": snapshot}).encode()

@@ -14,6 +14,11 @@ class DelegatingRegistry:
         self.registry = registry
         self.model = model
 
+    def for_session(self, owner, sid):
+        bind = getattr(self.registry, "for_session", None)
+        registry = bind(owner, sid) if bind else self.registry
+        return self if registry is self.registry else DelegatingRegistry(registry, self.model)
+
     def discover(self):
         tools = self.registry.discover()
         if self.name in tools:
@@ -57,7 +62,11 @@ class DelegatingRegistry:
                 args = json.loads(fn["arguments"])
                 validate_call(target, args)
                 data = self.registry.invoke(target, args)
-                messages.extend([{"role": "assistant", "tool_calls": calls},
+                assistant = {"role": "assistant", "tool_calls": [
+                    {key: call[key] for key in ("id", "type", "function") if key in call} for call in calls]}
+                if answer.get("_novex_continuation"):
+                    assistant["_novex_continuation"] = answer["_novex_continuation"]
+                messages.extend([assistant,
                                  {"role": "tool", "tool_call_id": calls[0]["id"], "content": json.dumps(data)[:12000]}])
                 answer = self.model.respond(messages, {})
             return {"objective": objective, "answer": answer.get("content")}

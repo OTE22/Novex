@@ -26,7 +26,8 @@ Type `/help` at the `>` prompt to see the command list. From your shell, run `uv
 | `/sessions` or `/resume` | List the sessions accessible to your credential. Use `/resume ID` to switch this terminal to one of them. |
 | `/history` | Print the active session's recorded messages, tool calls and results. |
 | `/usage` or `/stats` | Show user turns, the last model context size in characters, and cumulative main-agent token counts and cost when the provider reports them. Missing usage appears as `unreported`. Delegated model usage is currently omitted. |
-| `/model [NAME]` | Inspect the service's model catalog, or select a configured model as the service-wide primary. |
+| `/models [PROVIDER [SEARCH]]` | List providers or search a provider's available model IDs, capabilities and published prices. |
+| `/model [PROVIDER/MODEL-ID]` | Show or select the service-wide primary model. Previously configured model names also work. |
 | `/fork`, `/side QUESTION`, `/plan PROMPT`, `/goal TEXT` | Branch a transcript, ask a side question, plan with tools disabled, or track a persistent objective. |
 | `/rename NAME`, `/archive`, `/export FILE` | Name or archive an idle session, or export its transcript to a new Markdown file on this client. |
 | `/quit` or `/exit` | Disconnect the terminal. Use `/end` to close the session itself. |
@@ -38,6 +39,37 @@ At the interactive `>` prompt, type `/skills` to list the skill names loaded by 
 Type `/compact` after a turn finishes to shorten future model prompts. The server saves bounded excerpts of up to eight recent completed exchanges and keeps the full transcript for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
 
 ## Connect your model and external tools
+
+### Choose a hosted model
+
+Novex supports free and paid text models through OpenRouter and a direct NVIDIA NIM integration. Search by model family to find DeepSeek, Qwen, Kimi, GLM, MiniMax, Claude and others. The service also has direct provider presets. API keys belong to the Novex **server** process. Keep the existing `VOICE_AGENT_TOKEN` for authenticating the terminal and dashboard.
+
+| Provider ID | Server environment variable |
+|---|---|
+| `openrouter`, `nvidia` | `OPENROUTER_API_KEY`, `NVIDIA_API_KEY` |
+| `deepseek`, `qwen` (Alibaba international), `moonshot` (Kimi) | `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `MOONSHOT_API_KEY` |
+| `zai` (GLM), `minimax` | `ZAI_API_KEY`, `MINIMAX_API_KEY` |
+| `openai`, `gemini`, `mistral`, `xai` | `OPENAI_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY` |
+| `groq`, `together` | `GROQ_API_KEY`, `TOGETHER_API_KEY` |
+
+With the service running, browse models from a second terminal. Only the providers you use for inference need credentials.
+
+```powershell
+uv run novex models
+uv run novex models openrouter --search kimi
+uv run novex models nvidia
+uv run novex model openrouter/moonshotai/kimi-k2.5
+```
+
+The interactive equivalents are `/models openrouter qwen` and `/model provider/model-id`. In the dashboard, open **Runtime configuration**, choose a provider, choose or type a full model ID, then press **Use model**. Preserve the provider prefix even when the upstream model already contains a slash. For example, NVIDIA IDs starting with `nvidia/` become `nvidia/nvidia/…` in Novex.
+
+Catalogs are fetched on demand and cached for five minutes. OpenRouter exposes prompt and completion rates in USD per token. An absent price means the provider did not report it. Discovery and selection do not run inference. Sending a turn or running an evaluation with a paid model uses the selected provider account. Model availability, tool support and billing are provider-specific. Select a chat model with function calling to use Novex tools. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/get-models) · [NVIDIA NIM API](https://docs.nvidia.com/nim/large-language-models/latest/api-reference.html)
+
+Set `"model"` in the agent JSON to keep a choice across service restarts. The [model-provider example](examples/model-providers.json) shows a paid OpenRouter model and a custom local NIM endpoint. Start it with `uv run novex serve --config examples/model-providers.json`. To enable automatic fallback, explicitly add selections such as `"fallbacks": ["local-nim/YOUR_DEPLOYED_MODEL_ID"]`. Only configured routes participate in automatic fallback. Switching in the terminal or dashboard affects all clients of the running service.
+
+For another OpenAI-compatible Chat Completions service, add an entry under `providers` with a `base_url` and optional `token_env`. For region-specific providers use the base URL from your own account. A provider can optionally specify `"models": ["exact-id"]` to supply an allowlist instead of remote discovery. Providers without a model-list endpoint also accept an exact `provider/model-id`. The harness handles one tool call per model step. Multiple steps can use multiple tools. A provider using another inference protocol needs a compatible gateway or adapter. [OpenCode provider conventions](https://opencode.ai/docs/providers/) · [Alibaba regional endpoints](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope)
+
+### Configure external tools
 
 1. Copy [the example configuration](examples/agent.json) to a local file. It uses Google's external Calendar MCP endpoint as a read-only example. Keep it for Google Calendar or substitute your own authorized Streamable HTTP MCP endpoint. Use its exact advertised tool names. Mark trusted lookups as `read` and operations requiring review as `confirm`. The connector must already have access to the desired account.
 2. Set the referenced credential environment variables on the server. The model endpoint accepts tool-capable chat completions. Configure a local endpoint or an enabled hosted model and its identifier. Optional `fallbacks` use the same configuration shape.
@@ -67,6 +99,29 @@ uv run novex serve --config writer.json --data .agents-data/writer --port 8766
 ```
 
 To use the writer from a client terminal, set `VOICE_AGENT_URL` to `http://127.0.0.1:8766` and `VOICE_AGENT_TOKEN` to its token, then run `uv run novex tui`. With PostgreSQL, configure a separate database per agent. The database holds sessions, command receipts, memory and the worker queue.
+
+### Give Novex Bash and file tools
+
+The sandbox worker exposes seven tools the **model** can call from any interface: `pwd`, `ls`, `cd`, `read`, `write`, `edit` and `bash`. Each session starts with an empty `/work` directory. Files and the working directory persist in the worker across calls and restarts. Your terminal checkout and the worker workspace are separate locations.
+
+For Docker, preload the Bash image and start the worker in one terminal:
+
+```powershell
+docker pull python:3.12-slim
+uv run --frozen python -m voice_agent.infrastructure.sandbox_server --backend docker
+```
+
+Start Novex with `uv run --frozen novex serve --config examples/local-worker.json` in a second terminal with the service token and your model provider key. Open `uv run --frozen novex tui`, select your model with `/model`, and enter `/tools`. For an existing agent configuration, copy the `worker` server entry from the [worker example](examples/local-worker.json).
+
+Ask **“Create a file called notes.txt containing hello, then read it back.”** Novex can propose `worker__write` and then use `worker__read`. To try a Bash pipeline directly in the same session:
+
+```text
+/tool worker__bash {"command":"mkdir -p notes && printf '%s\\n' red blue | sort > notes/colors.txt"}
+/approve
+/tool worker__read {"path":"notes/colors.txt"}
+```
+
+The dedicated `cd` tool sets the working directory for later calls. A `cd` inside a Bash script lasts for that script. Bash supports shell syntax and the programs installed in the Linux image. Each call runs noninteractively with network access blocked. The example requires approval for Bash and workspace changes. [Limits and worker deployment](docs/runbooks/operations.md#bash-workspaces)
 
 To add a client to an existing agent, submit authenticated turns to `POST /sessions/{id}/turns` with the observed revision and a stable command ID for retries. Read committed results through the session events API. For an embedded Python agent, `build_agent(config, database=..., config_dir=...)` returns the headless harness. The host drives queued work with `dispatch_one()`, as the service worker and evaluation runner do. [Composition code](src/voice_agent/bootstrap.py)
 

@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from voice_agent.domain import Conflict, Missing
+from voice_agent.infrastructure.llm.chat import FallbackModel
 from voice_agent.infrastructure.workers.dispatch import dispatch_jobs
 from voice_agent.infrastructure.workers.lease import dispatcher_lease
 
@@ -198,16 +199,26 @@ def create_app(harness, credentials, *, worker=True):
 
     @app.get("/configuration")
     def configuration(actor: str = actor_dep):
-        return {"name": harness.name, **harness.profile}
+        settings = harness.model.settings() if isinstance(harness.model, FallbackModel) else {}
+        return {"name": harness.name, **harness.profile, **settings}
+
+    @app.get("/models")
+    def model_providers(actor: str = actor_dep):
+        if isinstance(harness.model, FallbackModel) and harness.model.catalog:
+            return harness.model.catalog.describe()
+        return []
+
+    @app.get("/models/{provider}")
+    def provider_models(provider: str, search: Annotated[str, Query(max_length=256)] = "", actor: str = actor_dep):
+        if not isinstance(harness.model, FallbackModel) or not harness.model.catalog:
+            raise ValueError("This agent has no provider catalog.")
+        return harness.model.catalog.models(provider, search)
 
     @app.post("/configuration/model")
     def select_model(body: dict[str, str], actor: str = actor_dep):
-        from voice_agent.infrastructure.llm.chat import FallbackModel
         if not isinstance(harness.model, FallbackModel):
-            raise ValueError("Configure alternate models to enable switching.")
-        harness.model.select(body.get("model"))
-        names = [provider.config.model for provider in harness.model.providers]
-        harness.profile.update(model=names[0], fallbacks=names[1:])
+            raise ValueError("This agent uses a fixed model adapter.")
+        harness.model.select(body.get("model", ""))
         return configuration(actor)
 
     @app.get("/evaluations")
