@@ -6,7 +6,7 @@ from time import monotonic
 
 import httpx
 
-from voice_agent.config import ModelConfig, ProviderConfig, bearer_headers
+from voice_agent.config import ModelConfig, ProviderConfig, bearer_headers, loopback_endpoint
 
 
 BUILTINS = {
@@ -25,6 +25,12 @@ BUILTINS = {
     "together": ("https://api.together.ai/v1", "TOGETHER_API_KEY"),
 }
 
+LOCAL_SERVERS = {
+    "ollama": "http://127.0.0.1:11434/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "sglang": "http://127.0.0.1:30000/v1",
+}
+
 
 def valid_model_id(value):
     return isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable() and not any(c.isspace() for c in value)
@@ -38,6 +44,11 @@ class ProviderCatalog:
         self.providers["openrouter"].send_parallel_tool_calls = True
         self.providers["minimax"].options = {"reasoning_split": True}
         self.providers.update(overrides)
+        for name, url in LOCAL_SERVERS.items():
+            preset = ProviderConfig(base_url=url, send_parallel_tool_calls=name in {"vllm", "sglang"})
+            if name in overrides:
+                preset = preset.model_copy(update=overrides[name].model_dump(exclude_unset=True))
+            self.providers[name] = preset
         self.cache = {}
         self.locks = {name: Lock() for name in self.providers}
         for provider in self.providers.values():
@@ -62,13 +73,16 @@ class ProviderCatalog:
         if not valid_model_id(model) or (p.models is not None and model not in p.models):
             raise ValueError("Choose a permitted provider/model-id from the catalog.")
         return ModelConfig(url=p.base_url.rstrip("/") + "/chat/completions", token_env=p.token_env,
-                           model=model, streaming=p.streaming, send_parallel_tool_calls=p.send_parallel_tool_calls,
+                           model=model, streaming=p.streaming, timeout_seconds=p.timeout_seconds,
+                           send_parallel_tool_calls=p.send_parallel_tool_calls,
                            options=p.options)
 
     def models(self, name, search=""):
         provider = self.provider(name)
         if provider.models is not None:
             rows = [{"id": m} for m in provider.models]
+        elif name in LOCAL_SERVERS:
+            rows = self._fetch(name, provider)
         else:
             with self.locks[name]:
                 expires, rows = self.cache.get(name, (0, []))
@@ -88,7 +102,8 @@ class ProviderCatalog:
         entries, seen = [], set()
         params, size = {}, 0
         try:
-            with httpx.Client(headers=headers, timeout=15, follow_redirects=False) as client:
+            with httpx.Client(headers=headers, timeout=15, follow_redirects=False,
+                              trust_env=not loopback_endpoint(base)) as client:
                 while True:
                     with client.stream("GET", base + "/models", params=params) as response:
                         response.raise_for_status()
@@ -121,6 +136,8 @@ class ProviderCatalog:
             raise ValueError(f"{name} model listing returned HTTP {exc.response.status_code}. "
                              "Check the server credential or use an exact provider/model-id.") from None
         except (httpx.RequestError, json.JSONDecodeError, UnicodeError):
+            if name in LOCAL_SERVERS:
+                raise ValueError(f"Cannot read {name} models from {base}/models. Check the model server and its port.") from None
             raise ValueError(f"Cannot read the {name} model catalog. Check the endpoint or use an exact model ID.") from None
         rows = {}
         for item in entries:

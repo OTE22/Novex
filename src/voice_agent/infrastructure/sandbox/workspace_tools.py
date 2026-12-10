@@ -1,4 +1,5 @@
 """Expose the worker workspace as model-callable MCP tools with explicit effect policies."""
+import asyncio
 from typing import Any
 
 from mcp.server.fastmcp import Context
@@ -39,15 +40,20 @@ def install_workspace(service, workspace):
         """Read a UTF-8 workspace file by character offset. Continue at next_offset for more."""
         return workspace.read(scope(ctx), path, offset, limit)
 
-    @service.tool(annotations=change)
-    def write(ctx: Context, path: str, text: str, overwrite: bool = False) -> dict[str, Any]:
-        """Write a UTF-8 file in an existing sandbox directory. Replacing a file requires overwrite=true."""
-        return apply_change(workspace.write, scope(ctx), path, text, overwrite=overwrite)
+    @service.tool(annotations=read_only)
+    async def diagnostics(ctx: Context, path: str) -> dict[str, Any]:
+        """Check the syntax of one session file without executing it. Locations use one-based lines and columns."""
+        return await asyncio.to_thread(workspace.diagnostics, scope(ctx), path)
 
     @service.tool(annotations=change)
-    def edit(ctx: Context, path: str, old_text: str, new_text: str) -> dict[str, Any]:
-        """Replace one exact, unique piece of text in an existing UTF-8 sandbox file."""
-        return apply_change(workspace.write, scope(ctx), path, new_text, find=old_text)
+    async def write(ctx: Context, path: str, text: str, overwrite: bool = False) -> dict[str, Any]:
+        """Write UTF-8 text and return syntax diagnostics. Replacing a file requires overwrite=true."""
+        return await asyncio.to_thread(apply_change, workspace.write, scope(ctx), path, text, overwrite=overwrite)
+
+    @service.tool(annotations=change)
+    async def edit(ctx: Context, path: str, old_text: str, new_text: str) -> dict[str, Any]:
+        """Replace one exact, unique piece of text and report syntax diagnostics for the resulting file."""
+        return await asyncio.to_thread(apply_change, workspace.write, scope(ctx), path, new_text, find=old_text)
 
     @service.tool(annotations=change)
     async def bash(ctx: Context, command: str) -> dict[str, Any]:

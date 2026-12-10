@@ -9,12 +9,15 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from voice_agent import DEFAULT_AGENT_NAME
 
 
+def loopback_endpoint(value):
+    return urlsplit(value).hostname in {"localhost", "127.0.0.1", "::1"}
+
+
 def validate_endpoint(value):
     url = urlsplit(value)
-    loopback = url.hostname in {"localhost", "127.0.0.1", "::1"}
     if not url.hostname or url.username or url.password or url.fragment or url.query:
         raise ValueError("Use an endpoint URL without embedded credentials, query, or fragment.")
-    if url.scheme != "https" and not (loopback and url.scheme == "http"):
+    if url.scheme != "https" and not (url.scheme == "http" and loopback_endpoint(value)):
         raise ValueError("Use HTTPS for remote endpoints or HTTP on loopback.")
     return value
 
@@ -47,6 +50,7 @@ class ModelConfig(BaseModel):
     url: str
     model: str
     streaming: bool = True
+    timeout_seconds: int | None = Field(default=None, ge=5, le=600)
     token_env: str | None = None
     send_parallel_tool_calls: bool = True
     options: dict[str, JsonValue] = Field(default_factory=dict)
@@ -69,6 +73,7 @@ class ProviderConfig(BaseModel):
     token_env: str | None = None
     models: list[str] | None = None
     streaming: bool = True
+    timeout_seconds: int | None = Field(default=None, ge=5, le=600)
     send_parallel_tool_calls: bool = False
     options: dict[str, JsonValue] = Field(default_factory=dict)
     _url = field_validator("base_url")(validate_endpoint)

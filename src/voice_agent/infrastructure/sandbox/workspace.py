@@ -7,6 +7,7 @@ import posixpath
 import re
 import sqlite3
 
+from voice_agent.infrastructure.syntax import check_syntax
 from .workspace_guest import MAX_FILE, ROOT, validate_snapshot
 
 
@@ -32,7 +33,7 @@ def file_text(entries, name):
 
 
 class AgentWorkspace:
-    """Stores private workspace files and cwd by session and commits isolated Bash results by revision."""
+    """Owns revisioned session files and cwd, checks edited text and commits isolated Bash results."""
 
     def __init__(self, database, run_bash):
         self.database = database
@@ -89,6 +90,15 @@ class AgentWorkspace:
         end = offset + limit
         return {"text": body[offset:end], "next_offset": end if end < len(body) else None}
 
+    def diagnostics(self, scope, path):
+        revision, state = self.load(scope)
+        name = resolve(state["cwd"], path)
+        try:
+            report = check_syntax(name, file_text(state["entries"], name))
+        except UnicodeDecodeError:
+            report = {"status": "unsupported", "reason": "Syntax checks require UTF-8 text."}
+        return {"path": posixpath.join(ROOT, name), "revision": revision, **report}
+
     def write(self, scope, path, text, *, overwrite=False, find=None):
         revision, state = self.load(scope)
         entries = state["entries"]
@@ -109,7 +119,8 @@ class AgentWorkspace:
             raise ValueError("File exceeds 64 KiB.")
         entries[name] = {"data": base64.b64encode(data).decode(), "executable": entries.get(name, {}).get("executable", False)}
         self.commit(scope, revision, state)
-        return {"path": posixpath.join(ROOT, name), "bytes": len(data)}
+        return {"path": posixpath.join(ROOT, name), "bytes": len(data), "revision": revision + 1,
+                "syntax": check_syntax(name, text)}
 
     async def bash(self, scope, command):
         if not command.strip() or len(command.encode()) > 8000 or "\0" in command:

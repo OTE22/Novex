@@ -4,7 +4,7 @@ from hashlib import sha256
 from threading import Lock
 import httpx
 
-from voice_agent.config import bearer_headers
+from voice_agent.config import bearer_headers, loopback_endpoint
 from .continuation import append_reasoning_details, continuation_for, wire_messages
 
 
@@ -18,6 +18,9 @@ class ChatModel:
 
     def respond(self, messages, tools, on_text=None):
         request = {**self.config.options, "model": self.config.model, "messages": wire_messages(messages, self.origin)}
+        local = loopback_endpoint(self.config.url)
+        transport = {"headers": bearer_headers(self.config.token_env), "trust_env": not local,
+                     "timeout": self.config.timeout_seconds or (180 if local else 45)}
         if tools:
             request.update(tools=[{"type": "function", "function": {
                 "name": tool.name, "description": tool.description, "parameters": tool.schema
@@ -26,15 +29,14 @@ class ChatModel:
                 request["parallel_tool_calls"] = False
         if on_text and self.config.streaming:
             request["stream"] = True
-            with httpx.stream("POST", self.config.url, json=request, headers=bearer_headers(self.config.token_env),
-                              timeout=45) as response:
+            with httpx.stream("POST", self.config.url, json=request, **transport) as response:
                 response.raise_for_status()
                 if "text/event-stream" in response.headers.get("content-type", ""):
                     message = self._stream(response.iter_lines(), on_text)
                 else:
                     message = self._message(json.loads(response.read()))
         else:
-            response = httpx.post(self.config.url, json=request, headers=bearer_headers(self.config.token_env), timeout=45)
+            response = httpx.post(self.config.url, json=request, **transport)
             response.raise_for_status()
             message = self._message(response.json())
         if len(message.get("tool_calls") or []) > 1:

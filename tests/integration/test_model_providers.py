@@ -12,7 +12,7 @@ import pytest
 from tests.conftest import serve
 from voice_agent.bootstrap import build_harness
 from voice_agent.config import AgentConfig
-from voice_agent.infrastructure.llm.catalog import ProviderCatalog
+from voice_agent.infrastructure.llm.catalog import LOCAL_SERVERS, ProviderCatalog
 from voice_agent.presentation.api import create_app
 
 
@@ -123,3 +123,73 @@ def test_provider_cli_and_pins(tmp_path, monkeypatch):
         AgentConfig.model_validate({"providers":{"bad/name":{"base_url":"https://example.test/v1"}}})
     with pytest.raises(ValueError):
         ProviderCatalog({}).resolve("unknown/model")
+
+
+@pytest.mark.parametrize(("engine", "port", "model"), [
+    ("ollama", 11434, "qwen2.5:1.5b"),
+    ("vllm", 8000, "Qwen/Qwen2.5-7B-Instruct"),
+    ("sglang", 30000, "local-chat"),
+])
+def test_local_engine_discovery_and_approved_tool(tmp_path, provider, monkeypatch, engine, port, model):
+    selector = f"{engine}/{model}"
+    route = ProviderCatalog({}).resolve(selector)
+    assert route.url == f"http://127.0.0.1:{port}/v1/chat/completions"
+    assert route.model == model and route.token_env is None
+    upstream = FastAPI()
+    requests = []
+    loaded = []
+
+    @upstream.get("/v1/models")
+    def list_models(req: Request):
+        assert "authorization" not in req.headers
+        return {"object": "list", "data": [{"id": item, "object": "model"} for item in loaded]}
+
+    @upstream.post("/v1/chat/completions")
+    def chat(req: Request, body: dict):
+        assert "authorization" not in req.headers and body["model"] == model
+        assert body["tools"][0]["function"]["name"] == "work__add_note"
+        if engine in {"vllm", "sglang"}:
+            assert body["parallel_tool_calls"] is False
+        else:
+            assert "parallel_tool_calls" not in body
+        requests.append(body)
+        if body["messages"][-1]["role"] == "tool":
+            assert body["messages"][-1]["tool_call_id"] == "local-1"
+            delta = {"content": "Note saved."}
+        else:
+            delta = {"tool_calls": [{"index": 0, "id": "local-1", "type": "function",
+                                     "function": {"name": "work__add_note", "arguments": '{"text":"hello"}'}}]}
+        chunk = json.dumps({"choices": [{"delta": delta, "finish_reason": "tool_calls" if "tool_calls" in delta else "stop"}]})
+        return StreamingResponse(iter([f"data: {chunk}\n\n", "data: [DONE]\n\n"]), media_type="text/event-stream")
+
+    endpoint, effects = provider
+    with serve(upstream) as url:
+        settings = {"servers": {"work": {"url": endpoint, "tools": {"add_note": "confirm"}}}}
+        if engine == "ollama":
+            monkeypatch.setitem(LOCAL_SERVERS, engine, url + "/v1")
+        else:
+            settings["providers"] = {engine: {"base_url": url + "/v1", "timeout_seconds": 240}}
+        config = tmp_path / "agent.json"
+        config.write_text(json.dumps(settings))
+        harness = build_harness(tmp_path, config)
+        try:
+            catalog = harness.model.catalog
+            with monkeypatch.context() as env:
+                env.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+                env.setenv("NO_PROXY", "")
+                assert catalog.models(engine) == []
+                loaded.append(model)
+                assert [m["id"] for m in catalog.models(engine)] == [selector]
+            harness.model.select(selector)
+            assert not requests
+            sid = harness.start("local", "UTC", "start")["id"]
+            harness.turn("local", sid, "Save a note saying hello", 0, "turn")
+            assert harness.dispatch_one()
+            proposal = harness.get("local", sid)
+            assert proposal["status"] == "awaiting_approval" and not effects
+            harness.decide("local", sid, "approve", proposal["revision"], "ok")
+            assert harness.dispatch_one() and harness.dispatch_one()
+            assert harness.get("local", sid)["message"] == "Note saved."
+            assert effects == [("write", "hello")] and len(requests) == 2
+        finally:
+            harness.store.close()

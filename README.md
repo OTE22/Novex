@@ -51,8 +51,9 @@ Novex supports free and paid text models through OpenRouter and a direct NVIDIA 
 | `zai` (GLM), `minimax` | `ZAI_API_KEY`, `MINIMAX_API_KEY` |
 | `openai`, `gemini`, `mistral`, `xai` | `OPENAI_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY` |
 | `groq`, `together` | `GROQ_API_KEY`, `TOGETHER_API_KEY` |
+| `ollama`, `vllm`, `sglang` | Local server, optional bearer token |
 
-With the service running, browse models from a second terminal. Only the providers you use for inference need credentials.
+With the service running, browse models from a second terminal. Configure the credentials required by the provider you select.
 
 ```powershell
 uv run novex models
@@ -63,11 +64,34 @@ uv run novex model openrouter/moonshotai/kimi-k2.5
 
 The interactive equivalents are `/models openrouter qwen` and `/model provider/model-id`. In the dashboard, open **Runtime configuration**, choose a provider, choose or type a full model ID, then press **Use model**. Preserve the provider prefix even when the upstream model already contains a slash. For example, NVIDIA IDs starting with `nvidia/` become `nvidia/nvidia/…` in Novex.
 
-Catalogs are fetched on demand and cached for five minutes. OpenRouter exposes prompt and completion rates in USD per token. An absent price means the provider did not report it. Discovery and selection do not run inference. Sending a turn or running an evaluation with a paid model uses the selected provider account. Model availability, tool support and billing are provider-specific. Select a chat model with function calling to use Novex tools. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/get-models) · [NVIDIA NIM API](https://docs.nvidia.com/nim/large-language-models/latest/api-reference.html)
+Hosted catalogs are fetched on demand and cached for five minutes. The three local providers refresh their catalogs each time you list models. OpenRouter exposes prompt and completion rates in USD per token. An absent price means the provider did not report it. Discovery and selection do not run inference. Sending a turn or running an evaluation with a paid model uses the selected provider account. Model availability, tool support and billing are provider-specific. Select a chat model with function calling to use Novex tools. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/get-models) · [NVIDIA NIM API](https://docs.nvidia.com/nim/large-language-models/latest/api-reference.html)
 
 Set `"model"` in the agent JSON to keep a choice across service restarts. The [model-provider example](examples/model-providers.json) shows a paid OpenRouter model and a custom local NIM endpoint. Start it with `uv run novex serve --config examples/model-providers.json`. To enable automatic fallback, explicitly add selections such as `"fallbacks": ["local-nim/YOUR_DEPLOYED_MODEL_ID"]`. Only configured routes participate in automatic fallback. Switching in the terminal or dashboard affects all clients of the running service.
 
 For another OpenAI-compatible Chat Completions service, add an entry under `providers` with a `base_url` and optional `token_env`. For region-specific providers use the base URL from your own account. A provider can optionally specify `"models": ["exact-id"]` to supply an allowlist instead of remote discovery. Providers without a model-list endpoint also accept an exact `provider/model-id`. The harness handles one tool call per model step. Multiple steps can use multiple tools. A provider using another inference protocol needs a compatible gateway or adapter. [OpenCode provider conventions](https://opencode.ai/docs/providers/) · [Alibaba regional endpoints](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope)
+
+### Run local models with Ollama, vLLM or SGLang
+
+Start the model server on the same host as the Novex service. Novex discovers models served by that engine and preserves tags, aliases and model IDs containing slashes. The defaults use loopback HTTP and require no provider key.
+
+| Engine | Default API base | Discover models in the Novex TUI |
+|---|---|---|
+| Ollama | `http://127.0.0.1:11434/v1` | `/models ollama` |
+| vLLM | `http://127.0.0.1:8000/v1` | `/models vllm` |
+| SGLang | `http://127.0.0.1:30000/v1` | `/models sglang` |
+
+**Ollama.** Start the Ollama application or run `ollama serve`. For example, if you have `qwen2.5:1.5b` installed, select it with `/model ollama/qwen2.5:1.5b`. To download it first, use `ollama pull qwen2.5:1.5b`. [Ollama local API](https://docs.ollama.com/api/openai-compatibility)
+
+**vLLM and SGLang.** Start your engine with a chat model and the tool parser for that model. For example, these commands serve a Qwen instruct model on a supported machine. Use the command for your engine.
+
+```sh
+vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 8000 --enable-auto-tool-choice --tool-call-parser hermes
+python -m sglang.launch_server --model-path Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 30000 --tool-call-parser qwen
+```
+
+In Novex, copy the full ID returned by `/models vllm` or `/models sglang` into `/model`, for example `/model vllm/Qwen/Qwen2.5-7B-Instruct`. The CLI and dashboard use the same provider list. [vLLM tool calling](https://docs.vllm.ai/en/latest/features/tool_calling/) · [SGLang tool parsers](https://docs.sglang.io/docs/advanced_features/tool_parser)
+
+To keep your selection across restarts, set `"model": "ollama/qwen2.5:1.5b"` in your agent JSON. For a different port or an authenticated deployment, override the provider under `providers`. For example, `"providers": {"vllm": {"base_url": "http://127.0.0.1:9000/v1", "token_env": "LOCAL_MODEL_KEY", "timeout_seconds": 300}}`. Omit `token_env` for an open local server. Loopback inference allows 180 seconds of inactivity by default for model loading. Use HTTPS for a model server on another host. In a container, loopback refers to the Novex container. For exclusively local inference, keep the primary model and all configured fallbacks on local engines.
 
 ### Configure external tools
 
@@ -102,7 +126,7 @@ To use the writer from a client terminal, set `VOICE_AGENT_URL` to `http://127.0
 
 ### Give Novex Bash and file tools
 
-The sandbox worker exposes seven tools the **model** can call from any interface: `pwd`, `ls`, `cd`, `read`, `write`, `edit` and `bash`. Each session starts with an empty `/work` directory. Files and the working directory persist in the worker across calls and restarts. Your terminal checkout and the worker workspace are separate locations.
+The sandbox worker exposes `pwd`, `ls`, `cd`, `read`, `write`, `edit`, `diagnostics` and `bash` as tools the **model** can call from any interface. Each session starts with an empty `/work` directory. Files and the working directory persist in the worker across calls and restarts. Your terminal checkout and the worker workspace are separate locations.
 
 For Docker, preload the Bash image and start the worker in one terminal:
 
@@ -122,6 +146,14 @@ Ask **“Create a file called notes.txt containing hello, then read it back.”*
 ```
 
 The dedicated `cd` tool sets the working directory for later calls. A `cd` inside a Bash script lasts for that script. Bash supports shell syntax and the programs installed in the Linux image. Each call runs noninteractively with network access blocked. The example requires approval for Bash and workspace changes. [Limits and worker deployment](docs/runbooks/operations.md#bash-workspaces)
+
+### Check syntax without running a file
+
+After an approved `write` or `edit`, Novex gets syntax diagnostics for the saved text, including the line and column of each error. Ask “Check the syntax of app.py” or enter `/tool worker__diagnostics {"path":"app.py"}` to check a file on demand, including one created with Bash. The read-only check uses your current session workspace. Existing worker configurations can add `"diagnostics": "read"` to the worker's tool grants.
+
+Python, JavaScript and JSX, TypeScript and TSX, Bash, HTML, CSS, JSON, TOML and YAML have bundled syntax parsers. Other extensions return `unsupported`. A clean result covers syntax only. Type errors and runtime failures need separate checks.
+
+Editors with a configurable LSP client can launch `uv run --frozen novex-lsp` from this repository over standard input and output. The server checks unsaved buffers on open and change. Novex workspace tools use the same parsers directly, so agent checks work with the editor closed.
 
 To add a client to an existing agent, submit authenticated turns to `POST /sessions/{id}/turns` with the observed revision and a stable command ID for retries. Read committed results through the session events API. For an embedded Python agent, `build_agent(config, database=..., config_dir=...)` returns the headless harness. The host drives queued work with `dispatch_one()`, as the service worker and evaluation runner do. [Composition code](src/voice_agent/bootstrap.py)
 

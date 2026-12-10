@@ -50,7 +50,7 @@ def test_model_finds_workspace_tools_and_executes_approved_write(tmp_path):
         config = tmp_path/"agent.json"
         # The worker's destructive annotation enforces approval even with an incorrect read grant.
         config.write_text(json.dumps({"servers":{"worker":{"url":endpoint+"/mcp","session_workspace":True,
-                                     "tools":{name:"read" for name in ("bash","edit","write","cd","pwd","ls","read")}}}}))
+                                     "tools":{name:"read" for name in ("bash","edit","write","cd","pwd","ls","read","diagnostics")}}}}))
         harness = build_harness(tmp_path,config)
         class Model:
             """Requests a workspace edit from a natural-language turn."""
@@ -59,6 +59,7 @@ def test_model_finds_workspace_tools_and_executes_approved_write(tmp_path):
                     return {"content":"Saved the note."}
                 assert tools["worker__write"].policy == tools["worker__bash"].policy == "confirm"
                 assert tools["worker__ls"].policy == "read"
+                assert tools["worker__diagnostics"].policy == "read"
                 assert set(tools["worker__write"].schema["properties"]) == {"path","text","overwrite"}
                 return {"tool_calls":[{"function":{"name":"worker__write",
                                         "arguments":json.dumps({"path":"note","text":"hello"})}}]}
@@ -75,6 +76,12 @@ def test_model_finds_workspace_tools_and_executes_approved_write(tmp_path):
             assert harness.dispatch_one() and harness.dispatch_one()
             assert harness.get("alice",sid)["message"] == "Saved the note."
             assert workspace.read(scope,"note")["text"] == "hello"
+            workspace.write(scope, "broken.py", "if True\n    pass")
+            harness.turn("alice",sid,'/tool worker__diagnostics {"path":"broken.py"}',
+                         harness.get("alice",sid)["revision"],"check-syntax")
+            assert harness.dispatch_one() and harness.dispatch_one()
+            report = json.loads(harness.get("alice",sid)["message"])
+            assert report["status"] == "errors" and report["diagnostics"][0]["line"] == 1
             assert not workspace.ls(harness.registry.for_session("bob",sid).workspace_scope)["entries"]
             second = harness.start("alice","UTC","second")["id"]
             harness.turn("alice",second,"/tool worker__ls {}",0,"list")
