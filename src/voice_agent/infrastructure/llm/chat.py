@@ -11,15 +11,16 @@ from .continuation import append_reasoning_details, continuation_for, wire_messa
 class ChatModel:
     """Streams model text and assembles complete function arguments before validation."""
 
-    def __init__(self, config, selector=None):
+    def __init__(self, config, selector=None, headers=None):
         self.config = config
         self.selector = selector or config.model
+        self.headers = headers or (lambda: bearer_headers(config.token_env))
         self.origin = sha256(json.dumps([self.selector, config.url, config.model, config.token_env]).encode()).hexdigest()
 
     def respond(self, messages, tools, on_text=None):
         request = {**self.config.options, "model": self.config.model, "messages": wire_messages(messages, self.origin)}
         local = loopback_endpoint(self.config.url)
-        transport = {"headers": bearer_headers(self.config.token_env), "trust_env": not local,
+        transport = {"headers": self.headers(), "trust_env": not local,
                      "timeout": self.config.timeout_seconds or (180 if local else 45)}
         if tools:
             request.update(tools=[{"type": "function", "function": {
@@ -44,6 +45,14 @@ class ChatModel:
         if continuation := continuation_for(message, self.origin):
             message["_novex_continuation"] = continuation
         return message
+
+    @classmethod
+    def from_selection(cls, catalog, selection):
+        config = catalog.resolve(selection)
+        if isinstance(selection, str):
+            provider = selection.split("/", 1)[0]
+            return cls(config, selection, headers=lambda: catalog.headers(provider))
+        return cls(config)
 
     @staticmethod
     def _message(data):
@@ -131,11 +140,11 @@ class FallbackModel:
                 chosen = matches[0]
                 remaining = [m for m in self.configured if m is not chosen]
             elif self.catalog and "/" in name:
-                chosen = ChatModel(self.catalog.resolve(name), name)
+                chosen = ChatModel.from_selection(self.catalog, name)
                 remaining = self.configured[1:]
             else:
                 raise ValueError("Choose a configured model or use provider/model-id.")
-            bearer_headers(chosen.config.token_env)
+            chosen.headers()
             self.providers = (chosen, *remaining)
 
     def settings(self):

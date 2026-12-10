@@ -83,7 +83,8 @@ These contracts describe the initial design. Concrete adapters implement the con
 | ServerConfig | Defines one trusted MCP endpoint and the tool names this operator permits. | [config](../../../src/voice_agent/config.py) |
 | ModelConfig | Identifies the tool-capable chat endpoint, optional credential source and optional inference timeout. | [config](../../../src/voice_agent/config.py) |
 | ProviderConfig | Holds an operator-approved API base, credential variable, model allowlist and shared chat settings. | [config](../../../src/voice_agent/config.py) |
-| ProviderCatalog | Resolves qualified IDs to server-owned routes, refreshes local engine inventories on demand and caches hosted catalogs and their published prices. | [catalog](../../../src/voice_agent/infrastructure/llm/catalog.py) |
+| ProviderCatalog | Resolves qualified IDs to server-owned routes, manages route-scoped operator credentials, refreshes local engine inventories and caches hosted catalogs and prices. | [catalog](../../../src/voice_agent/infrastructure/llm/catalog.py) |
+| SlashCompleter | Lists implemented command names and aliases from terminal help as the operator types, with a description beside each suggestion. | [editor](../../../src/voice_agent/presentation/cli/editor.py) |
 | AgentConfig | Defines the agent's display name, model, tool grants, skills and optional service integrations. The service and evaluator share the headless agent construction path. | [config](../../../src/voice_agent/config.py) |
 | Conflict | The command conflicts with the current revision or an operation in flight. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
 | Missing | The authenticated caller cannot access the requested session. | [exceptions](../../../src/voice_agent/domain/exceptions.py) |
@@ -92,6 +93,8 @@ These contracts describe the initial design. Concrete adapters implement the con
 | ChatModel | Sends chat requests, connects directly to loopback model servers, streams reply text and assembles complete function arguments before validation. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
 | FallbackModel | Selects the service-wide model and retries configured alternatives before visible output. Restores private tool continuations scoped to the issuing model. | [chat](../../../src/voice_agent/infrastructure/llm/chat.py) |
 | MCPRegistry | Lists allowed MCP tools and invokes their real, advertised names over HTTP. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
+| DiscoveryUnavailable | Identifies complete external catalog unavailability so an agent with local tools can continue serving them. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
+| EverydayRegistry | Adds read-only arithmetic, time-zone and JSON tools to the profile's MCP grants. Shares the same schema checks, session binding, and audit path as external calls. | [everyday tools](../../../src/voice_agent/infrastructure/everyday_tools.py) |
 | OpikExporter | Sends traces outside the agent loop and counts discarded spans on backpressure. | [opik](../../../src/voice_agent/infrastructure/observability/opik.py) |
 | SessionStore | Serializes commands per database and atomically records their resulting snapshots. | [sessions](../../../src/voice_agent/infrastructure/persistence/sessions.py) |
 | PostgresConnection | Adapts the store's static parameterized statements to psycopg's parameter syntax. | [storage](../../../src/voice_agent/infrastructure/persistence/storage.py) |

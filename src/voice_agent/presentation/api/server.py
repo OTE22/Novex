@@ -221,6 +221,27 @@ def create_app(harness, credentials, *, worker=True):
         harness.model.select(body.get("model", ""))
         return configuration(actor)
 
+    @app.put("/configuration/providers/{provider}/key")
+    async def set_provider_key(provider: str, request: Request, actor: str = actor_dep):
+        if actor != "local":
+            raise HTTPException(403, "Provider setup requires the service operator.")
+        if not isinstance(harness.model, FallbackModel) or harness.model.catalog is None:
+            raise ValueError("This agent has no provider catalog.")
+        # Never echo the submitted credential, even in request-validation errors.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 16384:
+                raise HTTPException(413, "Credential request is too large.")
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid credential request.") from None
+        if not isinstance(body, dict) or set(body) != {"key"}:
+            raise HTTPException(422, "Supply a provider key.")
+        await asyncio.to_thread(harness.model.catalog.set_key, provider, body["key"])
+        return Response(status_code=200, content="{}", media_type="application/json", headers={"Cache-Control": "no-store"})
+
     @app.get("/evaluations")
     def evaluations(actor: str = actor_dep):
         reports = []

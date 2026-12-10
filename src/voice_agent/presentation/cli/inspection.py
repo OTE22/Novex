@@ -11,7 +11,7 @@ HELP = {
     "/config, /debug-config": "Inspect the service configuration.",
     "/apps": "List configured MCP connector names.",
     "/mcp [verbose]": "List discovered tools or show schemas and grants.",
-    "/models [PROVIDER [SEARCH]]": "List providers or search their model IDs and published prices.",
+    "/models [PROVIDER [SEARCH]]": "Connect a provider and select a model, or list models by provider.",
     "/subagents": "Show recorded child task IDs and phases.",
     "/memories [set LABEL TEXT | forget LABEL]": "Inspect or edit your saved preferences.",
     "/warnings": "Show failure and uncertain-outcome events for this session.",

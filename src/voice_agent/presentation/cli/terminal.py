@@ -5,10 +5,12 @@ from subprocess import SubprocessError
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
+from prompt_toolkit.patch_stdout import patch_stdout
 from voice_agent import DEFAULT_AGENT_NAME
 
 from .inspection import HELP as INSPECTION_HELP, inspect_command
 from .editor import editor_command, make_editor
+from .model_picker import select_model
 from .preferences import settings
 from .sandbox_jobs import job_turn, recorded_jobs
 from .workspace import TerminalWorkspace, working_diff
@@ -50,7 +52,7 @@ COMMANDS = {
     "/statusline [FIELDS]": "Select status, revision and session fields, separated by spaces.",
     "/title TEXT": "Set the local terminal window title.",
     "/tui [inline | fullscreen]": "Use normal or alternate-screen output on the next interactive launch.",
-    "/vim [on | off], /keymap": "Use Vim editing or bind shortcuts with the optional terminal editor.",
+    "/vim [on | off], /keymap": "Use Vim editing or bind keyboard shortcuts.",
     "/pets, /pet [cat | dog | off]": "Choose a terminal companion for the session status line.",
     "/ps [JOB_ID]": "List session sandbox job IDs or query one through MCP.",
     "/stop JOB_ID, /clean JOB_ID": "Propose cancellation of a recorded job for approval.",
@@ -92,7 +94,7 @@ def run_terminal(request, session_id, timezone):
 
     name = terminal_text(request("/configuration").get("name") or DEFAULT_AGENT_NAME)
     state = request(session_path(session_id)) if session_id else new_session(timezone)
-    print(name, "· Session", state["id"], "  /help for commands")
+    print(name, "· Session", state["id"], "  Type / for commands")
     stopped = Event()
     lock = Lock()
     workspace = TerminalWorkspace()
@@ -100,12 +102,7 @@ def run_terminal(request, session_id, timezone):
     prefs = settings("display")
     tty = sys.stdout.isatty()
     def configured_editor():
-        if tty and sys.stdin.isatty() and (prefs.get("vim") == "on" or settings("keys")):
-            try:
-                return make_editor(prefs)
-            except ImportError:
-                print("Install the terminal extra to use saved editor settings.", file=sys.stderr)
-        return None
+        return make_editor(prefs, COMMANDS) if tty and sys.stdin.isatty() else None
 
     editor = configured_editor()
     fullscreen = tty and prefs.get("tui") == "fullscreen"
@@ -174,7 +171,11 @@ def run_terminal(request, session_id, timezone):
                 path = session_path(state["id"])
                 zone = state["timezone"]
             try:
-                text = (editor.prompt("> ") if editor else input("> ")).strip()
+                if editor:
+                    with patch_stdout():
+                        text = editor.prompt("> ").strip()
+                else:
+                    text = input("> ").strip()
                 parts = text.split(maxsplit=1)
                 command = parts[0] if parts else ""
                 arg = parts[1].strip() if len(parts) > 1 else ""
@@ -295,6 +296,10 @@ def run_terminal(request, session_id, timezone):
                         raise ValueError("Use /presets save NAME TEXT, run NAME or remove NAME.")
                     text = presets[name]
                     command = ""
+                if text == "/models" and editor:
+                    with patch_stdout():
+                        select_model(request, output)
+                    continue
                 if command.startswith("/") and inspect_command(command, arg, path, request, workspace, output):
                     continue
                 if not text or text == "/status":

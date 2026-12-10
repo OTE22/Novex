@@ -1,5 +1,24 @@
-"""Optional interactive line editor with Vim mode and operator-defined command shortcuts."""
+"""Interactive line editor with slash-command discovery and operator-defined shortcuts."""
+import re
+
+from prompt_toolkit.completion import Completer, Completion
 from .preferences import settings
+
+
+class SlashCompleter(Completer):
+    """Show matching commands and aliases with their help text while editing a slash command."""
+
+    def __init__(self, commands):
+        self.rows = sorted((name, description) for usage, description in commands.items()
+                           for name in re.findall(r"(?:^|,\s*)(/[a-z-]+)", usage))
+
+    def get_completions(self, document, complete_event):
+        prefix = document.text_before_cursor
+        if not prefix.startswith("/") or document.text_after_cursor or any(c.isspace() for c in prefix):
+            return
+        for name, description in self.rows:
+            if name.startswith(prefix):
+                yield Completion(name, start_position=-len(prefix), display_meta=description)
 
 
 def bindings_for(mapping):
@@ -15,10 +34,6 @@ def bindings_for(mapping):
 
 
 def editor_command(command, arg):
-    try:
-        import prompt_toolkit
-    except ImportError as exc:
-        raise ValueError("Install the optional editor with uv sync --extra terminal.") from exc
     if command == "/vim":
         current = settings("display").get("vim", "off")
         mode = arg or ("off" if current == "on" else "on")
@@ -37,6 +52,7 @@ def editor_command(command, arg):
     raise ValueError("Use /keymap bind KEY /help|/sessions|/status|/usage|/history or /keymap unbind KEY.")
 
 
-def make_editor(prefs):
+def make_editor(prefs, commands):
     from prompt_toolkit import PromptSession
-    return PromptSession(vi_mode=prefs.get("vim") == "on", key_bindings=bindings_for(settings("keys")))
+    return PromptSession(vi_mode=prefs.get("vim") == "on", key_bindings=bindings_for(settings("keys")),
+                         completer=SlashCompleter(commands), complete_while_typing=True, reserve_space_for_menu=12)

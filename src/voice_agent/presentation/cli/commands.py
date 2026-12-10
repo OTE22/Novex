@@ -246,6 +246,10 @@ def main(argv=None):
             with build_opener(NoRedirect()).open(request, timeout=60) as response:
                 return json.load(response)
         except HTTPError as exc:
+            if path.startswith("/configuration/providers/") and path.endswith("/key"):
+                if exc.code == 404:
+                    raise RuntimeError("Provider key setup is unavailable. Restart the updated Novex service and reopen /models.") from None
+                raise RuntimeError(f"HTTP {exc.code}: Could not save the API key. Check your operator access and key format.") from None
             raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
         except (URLError, TimeoutError) as exc:
             hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""

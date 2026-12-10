@@ -1,0 +1,16 @@
+{
+  "name": "novex-web",
+  "private": true,
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.468.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "10.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12"
+  }
+}

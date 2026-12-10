@@ -4,7 +4,7 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from voice_agent import DEFAULT_AGENT_NAME
 
@@ -101,6 +101,7 @@ class AgentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(default=DEFAULT_AGENT_NAME, min_length=1, max_length=64)
     servers: dict[str, ServerConfig] = Field(default_factory=dict)
+    everyday_tools: bool = Field(default_factory=lambda: os.environ.get("VOICE_AGENT_EVERYDAY_TOOLS") == "1")
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     model: ModelConfig | str | None = None
     fallbacks: list[ModelConfig | str] = Field(default_factory=list)
@@ -109,6 +110,14 @@ class AgentConfig(BaseModel):
     delegation: bool = False
     opik_endpoint: str | None = None
     channels: ChannelConfig | None = None
+
+    @model_validator(mode="after")
+    def add_web_tools(self):
+        if self.everyday_tools and "web" not in self.servers:
+            self.servers["web"] = ServerConfig(url="https://mcp.exa.ai/mcp", tools={
+                "web_search_exa": "read", "web_fetch_exa": "read",
+            })
+        return self
 
     @field_validator("providers")
     @classmethod

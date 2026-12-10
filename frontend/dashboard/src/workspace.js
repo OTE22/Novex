@@ -1,0 +1,218 @@
+import {eventData} from "../../session-monitor/events.js";
+import {createVoice} from "../../audio/voice.js";
+
+export const titleOf = session => session?.name ||
+  session?.history?.find(message => message.role === "user" && message.content)?.content || "New chat";
+
+const initial = {
+  connected: false, sessions: [], session: null, events: [], replay: null, removed: false,
+  profile: {}, providers: [], tools: [], reports: [], modes: {}, recording: false, partial: "", analyser: null, notice: ""
+};
+let state = initial, credential = "", generation = 0, stream, retry, loginAttempt = 0;
+const listeners = new Set();
+const receipts = new Map();
+export const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+export const snapshot = () => state;
+function update(changes) {
+  state = {...state, ...changes};
+  listeners.forEach(fn => fn());
+}
+export const warn = err => update({notice: err?.message || String(err || "")});
+
+async function request(path, {body, method, signal, token = credential} = {}) {
+  const headers = {Authorization: "Bearer " + token};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, {method: method || (body === undefined ? "GET" : "POST"),
+    headers, signal, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error"});
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    let message = typeof data.detail === "string" ? data.detail : "Request failed (" + res.status + ").";
+    if (path.endsWith("/key")) {
+      message = res.status === 404 ? "Restart the updated Novex service to enable provider key setup." :
+        "Could not save the provider key. Check operator access and key format.";
+    }
+    const error = Error(message);
+    error.status = res.status;
+    throw error;
+  }
+  return res.json();
+}
+export const api = (path, body, method) => request(path, {body, method});
+
+export async function refreshSessions() {
+  if (!state.connected) return;
+  const attempt = loginAttempt, before = state.sessions;
+  const sessions = await api("/sessions");
+  if (attempt === loginAttempt && before === state.sessions) update({sessions});
+}
+
+async function command(path, body) {
+  const key = JSON.stringify([path, body]);
+  const id = receipts.get(key) || crypto.randomUUID();
+  receipts.set(key, id);
+  try {
+    const result = await api(path, {...body, command_id: id});
+    receipts.delete(key);
+    return result;
+  } catch (e) {
+    if (e.status && e.status < 500) receipts.delete(key);
+    throw e;
+  }
+}
+
+export const voice = createVoice({current: () => state.session, api, token: () => credential, submit: send, update, warn});
+function invalidate() {
+  generation++;
+  stream?.abort();
+  clearTimeout(retry);
+  voice.reset();
+  return generation;
+}
+function apply(session) {
+  if (session.id !== state.session?.id || state.replay || session.sequence < state.session.sequence) return;
+  update({session, sessions: state.sessions.map(row => row.id === session.id ? session : row)});
+}
+function link(id) {
+  const url = new URL(location.href);
+  if (id) url.searchParams.set("session", id);
+  else url.searchParams.delete("session");
+  history.replaceState(null, "", url);
+}
+function activate(session, g) {
+  if (g !== generation) return;
+  update({session, events: [], replay: null, removed: false});
+  link(session.id);
+  follow(g, session.id, session.sequence, 0);
+}
+export async function choose(id) {
+  const g = invalidate();
+  update({session: null, replay: null, events: [], removed: false});
+  activate(await api("/sessions/" + encodeURIComponent(id)), g);
+}
+export async function newChat() {
+  const g = invalidate();
+  update({session: null, replay: null, events: [], removed: false});
+  const session = await command("/sessions", {timezone: Intl.DateTimeFormat().resolvedOptions().timeZone});
+  if (g !== generation) return;
+  update({sessions: [session, ...state.sessions.filter(s => s.id !== session.id)]});
+  activate(session, g);
+  return session;
+}
+export async function connect(token, fresh = false) {
+  const attempt = ++loginAttempt;
+  const get = path => request(path, {token});
+  const [sessions, profile, modes, providers, tools, reports] = await Promise.all(
+    ["/sessions", "/configuration", "/speech", "/models", "/tools", "/evaluations"].map(get));
+  if (attempt !== loginAttempt) return;
+  credential = token;
+  update({connected: true, sessions, profile, modes, providers, tools, reports, notice: ""});
+  const requested = new URLSearchParams(location.search).get("session");
+  if (requested && !sessions.some(s => s.id === requested)) {
+    warn(Error("The linked conversation is unavailable. Choose an accessible chat."));
+  } else if (requested || (!fresh && sessions.length)) await choose(requested || sessions[0].id);
+}
+export function disconnect() {
+  ++loginAttempt;
+  invalidate();
+  receipts.clear();
+  credential = "";
+  link(null);
+  update(initial);
+}
+async function follow(g, id, initialSequence, after) {
+  if (g !== generation) return;
+  stream = new AbortController();
+  async function removed() {
+    invalidate();
+    link(null);
+    update({session: null, removed: true, events: [], sessions: state.sessions.filter(s => s.id !== id)});
+  }
+  try {
+    const res = await fetch("/sessions/" + id + "/live?after=" + after,
+      {headers: {Authorization: "Bearer " + credential}, signal: stream.signal, redirect: "error"});
+    if (g !== generation) return;
+    if (res.status === 404) { await removed(); return; }
+    if (!res.ok) throw Error("Conversation stream unavailable.");
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (g === generation) {
+      const {value, done} = await reader.read();
+      if (done || g !== generation) break;
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf("\n\n")) !== -1) {
+        const event = eventData(buffer.slice(0, end));
+        buffer = buffer.slice(end + 2);
+        if (!event) continue;
+        if (event.kind === "session_removed") { await removed(); return; }
+        if (event.sequence <= after) continue;
+        after = event.sequence;
+        update({events: [...state.events.slice(-249), {sequence: after, kind: event.kind}]});
+        apply(event.state);
+        if (after > initialSequence) voice.onEvent(event, state.modes);
+      }
+    }
+  } catch (err) { if (g === generation && err.name !== "AbortError") warn(err); }
+  if (g === generation) retry = setTimeout(() => follow(g, id, initialSequence, after), 500);
+}
+export async function send(text) {
+  if (!text.trim() || !state.connected || state.replay) return;
+  const session = state.session || await newChat();
+  if (!session || state.session?.id !== session.id) return;
+  voice.interrupt();
+  const result = await command("/sessions/" + session.id + "/turns", {text, revision: session.revision});
+  apply(result);
+  return session.id;
+}
+export async function act(session, action) {
+  if (state.session?.id !== session.id || state.session.revision !== session.revision || state.replay) {
+    throw Error("This conversation changed. Check its current state before continuing.");
+  }
+  const ending = action === "end";
+  const result = await command("/sessions/" + session.id + (ending ? "/end" : "/decisions"),
+    ending ? {revision: session.revision} : {action, revision: session.revision});
+  apply(result);
+  if (ending && state.session?.id === session.id) voice.reset();
+}
+export async function toggleReplay() {
+  const session = state.session;
+  if (!session) return;
+  if (state.replay) return choose(session.id);
+  const g = invalidate();
+  update({replay: {rows: [], index: 0}});
+  const rows = [];
+  try {
+    let after = 0;
+    while (after < session.sequence) {
+      const page = await api("/sessions/" + session.id + "/events?after=" + after);
+      if (g !== generation) return;
+      if (!page.length || page.at(-1).sequence <= after) break;
+      rows.push(...page.filter(e => e.sequence <= session.sequence));
+      after = page.at(-1).sequence;
+    }
+    update({replay: {rows, index: 0}});
+  } catch (err) { if (g === generation) { await choose(session.id); throw err; } }
+}
+export const scrub = index => update({replay: {...state.replay, index}});
+export async function useModel(selection) {
+  const attempt = loginAttempt;
+  const profile = await api("/configuration/model", {model: selection});
+  if (attempt === loginAttempt) update({profile});
+}
+export async function saveKey(provider, key) {
+  if (!window.isSecureContext) throw Error("Open Novex on HTTPS or localhost to enter a provider key.");
+  const attempt = loginAttempt;
+  await api("/configuration/providers/" + encodeURIComponent(provider) + "/key", {key}, "PUT");
+  if (attempt === loginAttempt) update({providers: state.providers.map(p => p.id === provider ? {...p, ready: true} : p)});
+}
+export async function downloadArtifact(sid, artifact) {
+  const response = await fetch("/sessions/" + sid + "/artifacts/" + encodeURIComponent(artifact.id),
+    {headers: {Authorization: "Bearer " + credential}, redirect: "error"});
+  if (!response.ok) throw Error("Artifact unavailable.");
+  const url = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = artifact.name;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

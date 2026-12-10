@@ -14,9 +14,23 @@ $server = Start-Process -FilePath ".\.venv\Scripts\novex.exe" -ArgumentList "ser
 
 Open **http://127.0.0.1:8765/** and enter the service token from your shell (PowerShell can copy it with `$env:VOICE_AGENT_TOKEN | Set-Clipboard`). The token stays in browser memory. For an interactive terminal, run `uv run novex tui --timezone Asia/Beirut`. CLI commands include `start`, `list`, `show`, `tools`, `turn`, `approve`, `cancel`, `end` and `events`. Reopen the same session with `tui --session ID`. Stop the example background process with `Stop-Process -Id $server.Id`. API documentation is at `/docs`.
 
+To reuse a token across restarts, store it as `VOICE_AGENT_TOKEN=...` in the Git-ignored `.env` file in the repository root. Start the service with `uv run --frozen --env-file .env novex serve`. Paste the value after the equals sign into **Service token**. Use the same `--env-file .env` option for terminal clients. The [environment template](.env.example) lists optional settings for models, voice and messaging.
+
+### Web chat
+
+Open **http://127.0.0.1:8765/**, choose **Connect to service** in the sidebar, and enter your Novex service token. On a phone, use the sidebar button in the upper left. Choose **New chat** or resume a conversation from the sidebar. **Enter** sends a message and **Shift+Enter** inserts a new line. **Ctrl+K** or **⌘K** searches your chats.
+
+The model menu at the top opens **Runtime configuration**. Choose a provider, enter its API key if required, and select **Use model**. In the composer, the microphone starts voice input and the sliders open voice settings. **Activity** opens session events, replay, tools and evaluation reports. Tool approvals appear directly in the conversation.
+
+The service and Python wheel ship the built React client. To edit the frontend, run `npm ci` at the repository root, edit the components in `frontend/dashboard/src`, then run `npm run build:web` and reload the page.
+
 ### Interactive terminal commands
 
-Type `/help codex` to browse implemented commands and deferred integrations. The [Codex command inventory](docs/codex-terminal-commands.md) compares both slash commands and shell subcommands against the original harness. For Vim editing and custom key bindings, start the client with `uv run --extra terminal novex tui`.
+Start the interactive client with `uv run --frozen --env-file .env novex tui`. Type **/** to see commands with descriptions as you type. Use **↑/↓** to highlight a command and **Enter** to run it. Type `/help codex` to include deferred integrations. [Terminal command inventory](docs/codex-terminal-commands.md)
+
+Enter **/models** to open the provider list. Highlight a provider and press **Enter**. For a hosted provider, paste the API key into the masked field or press **Enter** to reuse a configured key. A keyless local engine goes straight to its model list. Type to filter models, then use **↑/↓** and **Enter** to activate one across the running service. **Esc** goes back. Scripts can still use `novex models PROVIDER` and `novex model PROVIDER/MODEL-ID`.
+
+The service stores keys entered here under its data directory in `provider-keys/`, scoped to the provider ID, endpoint and configured credential variable. Windows uses the service account's DPAPI protection. On POSIX the directory and files are owner-only. These keys take precedence over the corresponding environment credentials. The selected primary model lasts for the running service. Set `model` in your agent JSON to select the startup default.
 
 Type `/help` at the `>` prompt to see the command list. From your shell, run `uv run novex list` to find a session ID and `uv run novex resume SESSION_ID` to open it. Existing scripts can continue using the `voice-agent` command.
 
@@ -26,7 +40,7 @@ Type `/help` at the `>` prompt to see the command list. From your shell, run `uv
 | `/sessions` or `/resume` | List the sessions accessible to your credential. Use `/resume ID` to switch this terminal to one of them. |
 | `/history` | Print the active session's recorded messages, tool calls and results. |
 | `/usage` or `/stats` | Show user turns, the last model context size in characters, and cumulative main-agent token counts and cost when the provider reports them. Missing usage appears as `unreported`. Delegated model usage is currently omitted. |
-| `/models [PROVIDER [SEARCH]]` | List providers or search a provider's available model IDs, capabilities and published prices. |
+| `/models [PROVIDER [SEARCH]]` | Open the interactive provider and model picker. Supply a provider to print its catalog, optionally filtered by search text. |
 | `/model [PROVIDER/MODEL-ID]` | Show or select the service-wide primary model. Previously configured model names also work. |
 | `/fork`, `/side QUESTION`, `/plan PROMPT`, `/goal TEXT` | Branch a transcript, ask a side question, plan with tools disabled, or track a persistent objective. |
 | `/rename NAME`, `/archive`, `/export FILE` | Name or archive an idle session, or export its transcript to a new Markdown file on this client. |
@@ -39,6 +53,28 @@ At the interactive `>` prompt, type `/skills` to list the skill names loaded by 
 Type `/compact` after a turn finishes to shorten future model prompts. The server saves bounded excerpts of up to eight recent completed exchanges and keeps the full transcript for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
 
 ## Connect your model and external tools
+
+### Web search and everyday tools
+
+To add the everyday tools to your current agent, set `VOICE_AGENT_EVERYDAY_TOOLS=1` in `.env` and restart the service with the same profile. You can also set `"everyday_tools": true` in the agent JSON. An explicit profile setting takes precedence over the environment. The [minimal tools profile](examples/everyday-tools.json) works with direct tool calls before you select a model.
+
+| Tool shown in `/tools` | What it does |
+|---|---|
+| `web__web_search_exa` | Search the public web for a query and research objective. Results include source URLs. |
+| `web__web_fetch_exa` | Read public pages by URL. Use `maxCharacters` and `offset` to page through a long source. |
+| `utility__calculate` | Evaluate decimal arithmetic with parentheses and the operators `+`, `-`, `*`, `/` and `%`. |
+| `utility__date_time` | Get the time in an IANA time zone or convert an ISO timestamp with a UTC offset. |
+| `utility__json_lookup` | Read a value from JSON text by JSON Pointer, for example `/items/0/name`. |
+
+Ask a tool-capable model **“Find the official Python tomllib documentation, read the page, and cite the URL.”** For a direct check in the terminal, enter:
+
+```text
+/tool web__web_search_exa {"query":"Python tomllib documentation","objective":"Find the official Python reference","numResults":1}
+/tool web__web_fetch_exa {"urls":["https://docs.python.org/3/library/tomllib.html"],"maxCharacters":3000}
+/tool utility__calculate {"expression":"(12.5 + 7.5) * 3"}
+```
+
+Web queries, objectives, and requested URLs go to Exa. Its public MCP endpoint offers rate-limited search and page reading without a key. These two grants are read-only. The utilities run locally and remain available if external discovery fails. An explicitly configured server named `web` keeps its own endpoint and grants. Use the same profile from the terminal, web UI or linked channels. [Exa MCP documentation](https://exa.ai/docs/get-started/exa-mcp)
 
 ### Choose a hosted model
 

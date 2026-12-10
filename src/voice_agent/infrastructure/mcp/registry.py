@@ -16,6 +16,10 @@ from voice_agent.application.ports import Tool
 from voice_agent.config import AgentConfig, ModelConfig, ServerConfig, bearer_headers, validate_endpoint
 
 
+class DiscoveryUnavailable(ValueError):
+    """Indicates that none of the configured external tool catalogs could be reached."""
+
+
 class MCPRegistry:
     """Lists allowed MCP tools and invokes their real, advertised names over HTTP."""
 
@@ -80,7 +84,7 @@ class MCPRegistry:
             else:
                 tools.update(page)
         if failed and len(failed) == len(pages):
-            raise ValueError("MCP discovery failed for " + ", ".join(failed) + ". Check the endpoint and its credentials.")
+            raise DiscoveryUnavailable("MCP discovery failed for " + ", ".join(failed) + ". Check the endpoint and its credentials.")
         return tools
 
     def discover(self):

@@ -2467,8 +2467,10 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "mcp" },
+    { name = "prompt-toolkit" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pygls" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "redis" },
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
@@ -2489,9 +2491,6 @@ modal = [
 telephony = [
     { name = "twilio" },
 ]
-terminal = [
-    { name = "prompt-toolkit" },
-]
 webrtc = [
     { name = "aiortc" },
 ]
@@ -2510,9 +2509,10 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.20,<5" },
     { name = "mcp", specifier = ">=1.12,<2" },
     { name = "modal", marker = "extra == 'modal'", specifier = ">=1,<2" },
-    { name = "prompt-toolkit", marker = "extra == 'terminal'", specifier = ">=3.0.43,<4" },
+    { name = "prompt-toolkit", specifier = ">=3.0.43,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pygls", specifier = ">=2,<3" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "redis", specifier = ">=5,<8" },
     { name = "tree-sitter", specifier = ">=0.25,<0.26" },
     { name = "tree-sitter-bash", specifier = ">=0.23,<0.26" },

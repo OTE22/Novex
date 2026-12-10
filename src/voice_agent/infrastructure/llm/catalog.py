@@ -7,6 +7,7 @@ from time import monotonic
 import httpx
 
 from voice_agent.config import ModelConfig, ProviderConfig, bearer_headers, loopback_endpoint
+from .provider_keys import key_file, read_key, write_key
 
 
 BUILTINS = {
@@ -39,7 +40,7 @@ def valid_model_id(value):
 class ProviderCatalog:
     """Resolves server-owned provider routes and caches model metadata independently of inference."""
 
-    def __init__(self, overrides):
+    def __init__(self, overrides, credential_dir=None):
         self.providers = {k: ProviderConfig(base_url=url, token_env=key) for k, (url, key) in BUILTINS.items()}
         self.providers["openrouter"].send_parallel_tool_calls = True
         self.providers["minimax"].options = {"reasoning_split": True}
@@ -50,15 +51,41 @@ class ProviderCatalog:
                 preset = preset.model_copy(update=overrides[name].model_dump(exclude_unset=True))
             self.providers[name] = preset
         self.cache = {}
+        self.credential_dir = credential_dir
+        self.keys = {}
+        if credential_dir is not None:
+            for name, provider in self.providers.items():
+                if saved := read_key(key_file(credential_dir, name, provider)):
+                    self.keys[name] = saved
         self.locks = {name: Lock() for name in self.providers}
         for provider in self.providers.values():
             if provider.models is not None and not all(valid_model_id(m) for m in provider.models):
                 raise ValueError("Provider allowlists require nonempty model IDs without spaces.")
 
     def describe(self):
-        return [{"id": name, "token_env": p.token_env,
-                 "ready": not p.token_env or bool(os.environ.get(p.token_env))}
+        return [{"id": name, "token_env": p.token_env, "base_url": p.base_url,
+                 "ready": name in self.keys or not p.token_env or bool(os.environ.get(p.token_env))}
                 for name, p in sorted(self.providers.items())]
+
+    def headers(self, name):
+        if key := self.keys.get(name):
+            return {"Authorization": "Bearer " + key}
+        return bearer_headers(self.provider(name).token_env)
+
+    def set_key(self, name, value):
+        provider = self.provider(name)
+        if not provider.token_env:
+            raise ValueError("This provider is configured for keyless access.")
+        if not isinstance(value, str) or not 1 <= len(value) <= 8192 or not all("!" <= c <= "~" for c in value):
+            raise ValueError("Enter an API key without spaces or control characters.")
+        with self.locks[name]:
+            if self.credential_dir is not None:
+                try:
+                    write_key(key_file(self.credential_dir, name, provider), value)
+                except OSError:
+                    raise ValueError("The service could not save the provider key.") from None
+            self.keys[name] = value
+            self.cache.pop(name, None)
 
     def provider(self, name):
         if name not in self.providers:
@@ -93,12 +120,11 @@ class ProviderCatalog:
         return [dict(row, id=name + "/" + row["id"]) for row in rows
                 if needle in row["id"].casefold() or needle in row.get("name", "").casefold()]
 
-    @staticmethod
-    def _fetch(name, provider):
+    def _fetch(self, name, provider):
         base = provider.base_url.rstrip("/")
         public = name in {"openrouter", "nvidia"} and base == BUILTINS[name][0]
-        headers = ({} if public and (not provider.token_env or not os.environ.get(provider.token_env))
-                   else bearer_headers(provider.token_env))
+        headers = ({} if public and name not in self.keys and not os.environ.get(provider.token_env or "")
+                   else self.headers(name))
         entries, seen = [], set()
         params, size = {}, 0
         try:

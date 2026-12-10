@@ -8,20 +8,20 @@ from voice_agent.infrastructure.observability.opik import OpikExporter
 from voice_agent.application.harness import AgentHarness
 from voice_agent.config import AgentConfig
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
+from voice_agent.infrastructure.everyday_tools import EverydayRegistry
 from voice_agent.infrastructure.llm.chat import ChatModel, FallbackModel
 from voice_agent.infrastructure.llm.catalog import ProviderCatalog
 from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
-def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path) -> AgentHarness:
+def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, credential_dir=None) -> AgentHarness:
     """Create a headless agent with its own store and config-relative skills."""
-    registry = MCPRegistry(config.servers)
-    catalog = ProviderCatalog(config.providers)
+    registry = EverydayRegistry(config.servers) if config.everyday_tools else MCPRegistry(config.servers)
+    catalog = ProviderCatalog(config.providers, credential_dir)
     selections = [config.model, *config.fallbacks] if config.model is not None else []
     if config.fallbacks and not selections:
         raise ValueError("Configure a primary model before its fallbacks.")
-    model = FallbackModel([ChatModel(catalog.resolve(s), s if isinstance(s, str) else s.model)
-                           for s in selections], catalog)
+    model = FallbackModel([ChatModel.from_selection(catalog, s) for s in selections], catalog)
     if config.delegation:
         if not selections:
             raise ValueError("Delegation requires a model.")
@@ -39,7 +39,7 @@ def build_harness(directory, config_path=None):
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     harness = build_agent(config, database=os.environ.get("VOICE_AGENT_DATABASE_URL") or root / "harness.sqlite3",
-                          config_dir=path.parent if path else root)
+                          config_dir=path.parent if path else root, credential_dir=root / "provider-keys")
     harness.report_dir = root / "evaluations"
     harness.profile = {**harness.model.settings(),
                        "servers": sorted(config.servers), "delegation":config.delegation,

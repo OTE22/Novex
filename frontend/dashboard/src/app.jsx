@@ -1,0 +1,241 @@
+import {useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore} from "react";
+import {createRoot} from "react-dom/client";
+import Markdown from "react-markdown";
+import {Activity, ArrowDownToLine, ArrowUp, AudioLines, BookOpen, ChevronDown, ChevronUp,
+  CircleUserRound, ClipboardList, Code2, CornerDownLeft, Feather, MessageSquare, Mic, PanelLeft,
+  PenLine, Search, Settings2, ShieldCheck, Square, Wrench, X} from "lucide-react";
+import {ConnectForm, Details, Dialog, ModelPanel, SearchChats, VoiceSettings} from "./panels.jsx";
+import * as ws from "./workspace.js";
+
+const mount = document.getElementById("root");
+const name = mount.dataset.agent;
+const markdownComponents = {
+  img: ({src, alt}) => src ? <a href={src}>{alt || "Open image"}</a> : <span>{alt}</span>
+};
+const starters = [
+  {label: "Write something", icon: Feather, color: "jade", prompt: "Help me draft "},
+  {label: "Explore an idea", icon: BookOpen, color: "violet", prompt: "Help me understand "},
+  {label: "Write code", icon: Code2, color: "blue", prompt: "Help me write code that "},
+  {label: "Make a plan", icon: ClipboardList, color: "ochre", prompt: "Help me plan "}
+];
+
+function Mark({large = false}) {
+  return <span aria-hidden="true" className={"mark" + (large ? " large" : "")}>
+    {[0,1,2,3,4,5].map(i => <i key={i} style={{"--angle": i * 60 + "deg"}}/>)}</span>;
+}
+function Sidebar({state, open, close, onNew, onSearch, onChoose, onAccount}) {
+  return <>{open && <button className="sidebar-scrim" aria-label="Close sidebar" onClick={close}/>}
+    <aside className={"sidebar" + (open ? " expanded" : "")} aria-label="Conversation navigation" inert={!open}>
+      <div className="brand"><Mark/><strong id="agentName">{name}</strong>
+        <button className="icon-button" title="Collapse sidebar" aria-label="Collapse sidebar" onClick={close}><PanelLeft size={18}/></button></div>
+      <div className="nav-actions">
+        <button className="new-chat" aria-label="New session" onClick={onNew}><PenLine size={18}/>New chat</button>
+        <button onClick={onSearch}><Search size={18}/>Search chats<kbd>Ctrl K</kbd></button>
+      </div>
+      <nav className="history" aria-label="Chat history"><h2>Conversations</h2>
+        {state.sessions.map(s => <button key={s.id} className={s.id === state.session?.id ? "active" : ""} onClick={() => onChoose(s.id)}>
+          <MessageSquare size={15}/><span>{ws.titleOf(s)}</span></button>)}
+        {!state.sessions.length && <p>{state.connected ? "No conversations yet." : "Connect to see your chats."}</p>}</nav>
+      <button className="account" aria-label={state.connected ? "Workspace connection" : "Connect to service"} onClick={onAccount}>
+        <span className="account-icon"><CircleUserRound size={21}/></span><span><b>Workspace</b><small>
+          <i className={state.connected ? "dot online" : "dot"}/>{state.connected ? "Connected" : "Connect to service"}</small></span><ChevronUp size={15}/></button>
+    </aside></>;
+}
+function Waveform({analyser}) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!analyser) return;
+    const canvas = ref.current, ctx = canvas.getContext("2d");
+    const samples = new Uint8Array(256);
+    let frame;
+    function draw() {
+      analyser.getByteTimeDomainData(samples);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.beginPath();
+      samples.forEach((sample, i) => {
+        const x = i * canvas.width / samples.length, y = sample * canvas.height / 256;
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      });
+      ctx.strokeStyle = "#18705a"; ctx.stroke();
+      frame = requestAnimationFrame(draw);
+    }
+    draw();
+    return () => cancelAnimationFrame(frame);
+  }, [analyser]);
+  return <canvas ref={ref} width={180} height={24} aria-label="Microphone input level"/>;
+}
+function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy, cancel}) {
+  useLayoutEffect(() => {
+    if (input.current) {
+      input.current.style.height = "auto";
+      input.current.style.height = Math.min(input.current.scrollHeight, 160) + "px";
+    }
+  }, [draft, input]);
+  return <form id="compose" className="composer" onSubmit={e => { e.preventDefault(); onSend(); }}>
+    <textarea ref={input} aria-label="Message" rows="1" placeholder={"Message " + name + "…"} value={draft}
+      onChange={e => setDraft(e.target.value)} onKeyDown={e => {
+        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+          e.preventDefault(); onSend();
+        }
+      }}/>
+    {state.recording && <div className="recording" role="status"><i className="dot online"/>Listening
+      <Waveform analyser={state.analyser}/><span>{state.partial}</span></div>}
+    <div className="composer-controls">
+      <button type="button" className="tools-button" onClick={() => onPanel("details")}><Wrench size={15}/>Tools</button>
+      <button type="button" className="icon-button voice-settings" title="Voice settings" aria-label="Voice settings"
+        onClick={() => onPanel("voice")}><Settings2 size={17}/></button>
+      <div className="grow"/>
+      <button type="button" className={"icon-button mic" + (state.recording ? " recording-on" : "")}
+        aria-label={state.recording ? "Stop voice" : "Start voice"} title={state.recording ? "Stop voice" : "Start voice"}
+        onClick={onVoice}>{state.recording ? <AudioLines size={19}/> : <Mic size={18}/>}</button>
+      {cancel && !draft.trim() ? <button className="send" type="button" aria-label="Cancel task" title="Cancel task" onClick={cancel}><Square size={14}/></button> :
+        <button className="send" aria-label="Send" title="Send message" disabled={busy || !draft.trim()}><ArrowUp size={21}/></button>}
+    </div>
+  </form>;
+}
+function Transcript({session, replay, onAction, conversation}) {
+  const stick = useRef(true);
+  const log = useRef(null);
+  useLayoutEffect(() => { stick.current = true; }, [session.id, replay?.index]);
+  useLayoutEffect(() => {
+    if (stick.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [session, replay]);
+  return <div ref={log} className="scroll-log" onScroll={() => {
+    const node = log.current;
+    stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 75;
+  }}><div id="conversation" className="thread" aria-label="Conversation" role="log" aria-live="polite">
+    {conversation.map((m, i) => m.role === "user" ? <article className="user-message" aria-label="You" key={i}>{m.content}</article> :
+      <article className="assistant-message" key={i}><div className="speaker"><Mark/>{name}</div><div className="prose"><Markdown components={markdownComponents}>{m.content}</Markdown></div></article>)}
+    {session.fragment && session.status === "queued" && <div className="prose"><Markdown components={markdownComponents}>{session.fragment}</Markdown></div>}
+    {["failed","uncertain"].includes(session.status) || (session.direct && session.status === "done") ?
+      <div className="result-note">{session.message}</div> : null}
+    {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
+      <ArrowDownToLine size={16}/>Download {a.name}</button>)}
+    {!replay && session.status === "awaiting_approval" && <div className="approval"><h3><ShieldCheck size={18}/>Tool approval</h3>
+      <pre id="proposal">{JSON.stringify({tool: session.pending?.tool, arguments: session.pending?.arguments}, null, 2)}</pre>
+      <div><button className="primary" onClick={() => onAction("approve")}>Approve action</button>
+        <button className="secondary" onClick={() => onAction("cancel")}>Cancel</button></div></div>}
+  </div></div>;
+}
+
+function App() {
+  const state = useSyncExternalStore(ws.subscribe, ws.snapshot);
+  const [sidebar, setSidebar] = useState(() => !matchMedia("(max-width: 760px)").matches);
+  const [panel, setPanel] = useState("");
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false), intent = useRef(""), input = useRef(null);
+  const replay = state.replay;
+  const session = replay?.rows[replay.index]?.state || state.session;
+  const history = (session?.history || []).filter(m => ["assistant","user"].includes(m.role) && typeof m.content === "string" && m.content);
+  const empty = !replay && !history.length && !session?.fragment && !session?.pending && !session?.artifacts?.length &&
+    (!session || (!session.archived && ["ready","listening"].includes(session.status)));
+  const canCompose = !replay && !session?.archived && session?.status !== "ended";
+  const canCancel = ["queued","approved"].includes(session?.status) || (session?.status === "executing" && session?.pending?.policy === "read");
+  function closeMobile() { if (matchMedia("(max-width: 760px)").matches) setSidebar(false); }
+  function open(target) {
+    closeMobile();
+    if (!state.connected) { intent.current = target; setPanel("connect"); }
+    else {
+      setPanel(target);
+      if (target === "search") ws.refreshSessions().catch(ws.warn);
+    }
+  }
+  function choose(id) { setDraft(""); setPanel(""); closeMobile(); ws.choose(id).catch(ws.warn); }
+  async function newChat() {
+    if (!state.connected) { open("new"); return; }
+    if (pending.current) return;
+    pending.current = true;
+    setPanel(""); closeMobile();
+    try { await ws.newChat(); setDraft(""); input.current?.focus(); } catch (e) { ws.warn(e); }
+    finally { pending.current = false; }
+  }
+  useEffect(() => {
+    const resize = e => setSidebar(!e.matches);
+    const mq = matchMedia("(max-width: 760px)");
+    mq.addEventListener("change", resize);
+    const refresh = () => ws.refreshSessions().catch(ws.warn);
+    window.addEventListener("focus", refresh);
+    return () => {
+      mq.removeEventListener("change", resize);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  useEffect(() => {
+    const keydown = e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); open("search"); }
+      if (e.key === "Escape" && !panel) closeMobile();
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [panel, state.connected]);
+  async function login(token) {
+    const target = intent.current;
+    await ws.connect(token, target === "new" || target === "send" || !!draft);
+    if (target === "new") { await ws.newChat(); setDraft(""); }
+    setPanel(["models","details","voice","search"].includes(target) ? target : "");
+    intent.current = "";
+  }
+  async function send() {
+    if (!draft.trim() || pending.current) return;
+    if (!state.connected) { open("send"); return; }
+    const text = draft;
+    pending.current = true; setBusy(true);
+    try {
+      const sid = await ws.send(text);
+      if (sid && ws.snapshot().session?.id === sid) setDraft(value => value === text ? "" : value);
+    } catch (e) { ws.warn(e); }
+    finally { pending.current = false; setBusy(false); }
+  }
+  async function toggleVoice() {
+    if (!state.connected) { open("voice"); return; }
+    try {
+      if (state.recording) ws.voice.stop();
+      else {
+        const target = state.session || await ws.newChat();
+        if (target && ws.snapshot().session?.id === target.id) await ws.voice.start(state.modes);
+      }
+    } catch (e) { ws.warn(e); }
+  }
+  const act = action => ws.act(session, action).catch(ws.warn);
+  const headings = {connect: "Connect to " + name, models: "Runtime configuration", search: "Search chats",
+    details: "Session details", voice: "Voice settings", account: "Workspace connection"};
+  const model = state.profile.model;
+  const composer = <Composer draft={draft} setDraft={setDraft} input={input} onSend={send} onVoice={toggleVoice}
+    onPanel={open} state={state} busy={busy} cancel={canCancel ? () => act("cancel") : null}/>;
+  return <div className={"app-shell" + (sidebar ? " sidebar-open" : "")}>
+    <Sidebar state={state} open={sidebar} close={() => setSidebar(false)} onNew={newChat} onSearch={() => open("search")}
+      onChoose={choose} onAccount={() => open("account")}/>
+    <main><header className="topbar">
+      {!sidebar && <button className="icon-button" aria-label="Open sidebar" title="Open sidebar" onClick={() => setSidebar(true)}><PanelLeft size={19}/></button>}
+      <button className="model-trigger" aria-label="Runtime configuration" title="Choose model" onClick={() => open("models")}>
+        <span>{model || name}</span><ChevronDown size={15}/></button>
+      <span className="grow"/>
+      <button className="activity-trigger" aria-label="Session details" onClick={() => open("details")}><Activity size={16}/><span>Activity</span></button>
+    </header>
+    <div className={"chat-stage" + (empty ? " empty" : "")}>
+      {empty ? <div className="welcome"><div className="hero-mark"><Mark large/></div>
+        <h1>How can I help?</h1>
+        {canCompose && composer}
+        <div className="starters">{starters.map(({label, icon: Icon, color, prompt}) =>
+          <button key={label} onClick={() => { setDraft(prompt); input.current?.focus(); }}><Icon className={color} size={16}/>{label}</button>)}</div>
+      </div> : <><Transcript session={session} replay={replay} onAction={act} conversation={history}/>
+        {canCompose && <div className="composer-dock">{composer}</div>}</>}
+      <footer className="statusbar"><span id="state" role="status">{session ?
+        (replay ? "Replay · " : "") + (session.archived ? "archived · " : "") + session.status + " · revision " + session.revision :
+        state.removed ? "Session removed" : ""}</span>
+        {canCompose && <span className="keyboard-hint"><CornerDownLeft size={12}/> Enter to send <i/> Shift + Enter for a new line</span>}</footer>
+    </div></main>
+    {state.notice && <div className="toast" role="alert">{state.notice}<button className="icon-button" aria-label="Dismiss notice" onClick={() => ws.warn("")}><X size={16}/></button></div>}
+    {panel && <Dialog key={panel} title={headings[panel]} drawer={panel === "details"} onClose={() => { intent.current = ""; setPanel(""); }}>
+      {panel === "connect" && <ConnectForm onConnect={login}/>}
+      {panel === "search" && <SearchChats sessions={state.sessions} onChoose={choose}/>}
+      {panel === "models" && <ModelPanel state={state}/>}
+      {panel === "details" && <Details state={state} session={session} onAction={act}/>}
+      {panel === "voice" && <VoiceSettings modes={state.modes}/>}
+      {panel === "account" && <div className="form-stack"><p>Connected to {location.host}.</p>
+        <button className="secondary" onClick={() => { ws.disconnect(); setDraft(""); setPanel(""); }}>Disconnect</button></div>}
+    </Dialog>}
+  </div>;
+}
+createRoot(mount).render(<App/>);
