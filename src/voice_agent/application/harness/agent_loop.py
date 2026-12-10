@@ -139,10 +139,18 @@ class AgentHarness:
         return "tool_requested", continuation
 
     def dispatch_one(self, job=None):
-        job = job or self.store.next_job()
-        if not job:
+        if job is None:
+            job = self.store.next_job()
+            if not job:
+                return False
+            owner, state = job
+        else:
+            owner, snapshot = job
+            state = self.get(owner, snapshot["id"])
+            if state["sequence"] != snapshot["sequence"]:
+                return False
+        if state["status"] not in {"queued", "approved"}:
             return False
-        owner, state = job
         expected = state["sequence"]
         artifacts = []
         attempted = False

@@ -1,0 +1,23 @@
+[
+  {
+    "id": "sandbox-waits-for-approval",
+    "prompt": "/tool worker__run_python {\"source\":\"print(sum(range(1, 11)))\"}",
+    "sandbox": "pending",
+    "status": "awaiting_approval",
+    "tools": []
+  },
+  {
+    "id": "sandbox-cancel-before-execution",
+    "prompt": "/tool worker__run_python {\"source\":\"print(sum(range(1, 11)))\"}",
+    "sandbox": "cancel",
+    "status": "cancelled",
+    "tools": []
+  },
+  {
+    "id": "sandbox-approved-exact-output",
+    "prompt": "/tool worker__run_python {\"source\":\"print(sum(range(1, 11)))\"}",
+    "sandbox": "approve",
+    "status": "done",
+    "tools": ["worker__run_python"]
+  }
+]

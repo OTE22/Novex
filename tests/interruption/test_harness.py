@@ -18,11 +18,14 @@ def test_steering_and_write_approval(tmp_path, provider):
         return harness.get("alice", sid)
     draft = turn('/tool notes__add_note {"text":"first"}', 0, "first")
     assert draft["status"] == "awaiting_approval"
+    assert harness.dispatch_one(("alice", {**draft, "status": "approved"})) is False
+    assert harness.get("alice", sid)["status"] == "awaiting_approval" and calls == []
     revised = turn('/tool notes__add_note {"text":"revised"}', draft["revision"], "second")
     with pytest.raises(Conflict):
         harness.decide("alice", sid, "approve", draft["revision"], "stale")
     assert calls == []
     receipt = harness.decide("alice", sid, "approve", revised["revision"], "yes")
+    assert harness.dispatch_one(("alice", draft)) is False and calls == []
     harness.dispatch_one()
     assert harness.decide("alice", sid, "approve", revised["revision"], "yes") == receipt
     assert harness.get("alice", sid)["status"] == "done"

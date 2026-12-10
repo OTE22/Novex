@@ -9,6 +9,10 @@ A connected service account in a chat client does not automatically supply crede
 - Run one service process per database. Four concurrent session workers run independent turns. The durable store serializes transitions and uses sequence checks to discard outdated plans and read results. On restart, interrupted reads are eligible for retry. An interrupted confirmed write requires outcome reconciliation. Direct calls and natural-language calls use the same validation, policy and trace.
 - `skills_dir` is relative to the JSON configuration file. Install only operator-reviewed instructions. `delegation` enables bounded read-only child work. `retention_days` purges expired completed or idle session histories and receipts hourly. Linked chat sessions and uncertain writes remain available for reconciliation. Preferences remain until explicitly deleted. Configure backup, trace and external-provider retention separately.
 - `opik_endpoint` accepts the full Opik traces batch URL, for example `http://127.0.0.1:5173/api/v1/private/traces/batch`. Optionally configure `OPIK_API_KEY` and `OPIK_WORKSPACE`. Export includes session IDs, sequence, status and event names. Review identifiers against your retention requirements.
+
+To test a local Docker Opik instance, run `uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --config examples/opik-local.json --baseline evals/regression/baseline.json --output .voice-agent/evaluations/opik-docker-smoke.json`. Check `opik_export_complete` in the report and open the `voice-agent-evaluations` project in Opik. Match the start timestamp and dataset fingerprint for the two evaluation traces. Runtime tool calls appear in the `voice-agent` project with their Novex session ID in metadata.
+
+To repeat the live web tool check in PowerShell, set `$env:HARNESS_TEST_WEB_TOOLS = "1"` and run `uv run --frozen pytest -q tests/integration/test_everyday_tools.py`. It sends a public query and reads the official Python tomllib reference. The same file exercises model-selected search and reading with local fixtures during offline runs.
 - `VOICE_AGENT_DATABASE_URL` selects a dedicated PostgreSQL database. `VOICE_AGENT_REDIS_URL` enables transient event notifications. SSE recovers from Redis interruption by reading committed events. Keep the database private and supply TLS settings appropriate to the deployment.
 - The Compose recipe binds the web service to loopback. Place a configured `agent.json` in `config/` or set `VOICE_AGENT_CONFIG_DIR`. Supply the required environment variables, then run `docker compose up --build`. The generic store schema is created at startup. Back up the state directory or database before upgrading. Restore to an isolated instance and verify session history and pending writes before directing traffic to it.
 
@@ -89,6 +93,25 @@ uv run --frozen python evals/latency/load.py --sessions 100
 
 The tool and conversation datasets expect a dedicated fixture that advertises the read-only tool `work__list_events` and returns a “Design review” event for tomorrow. The integration suite runs them through the model and MCP wire adapters. For a quality comparison on a real model, run the same evaluation command with the relevant dataset and `--config` pointing to a dedicated read-only fixture configuration. A failing case exits with status 1. Opik delivery state is included in exported evaluation reports when configured.
 
+### Verify approval and Python execution
+
+Start the Docker worker in one terminal with a preloaded image. The following PowerShell example uses the same image as the Windows verification script.
+
+```powershell
+$env:VOICE_AGENT_SANDBOX_IMAGE = "python:3.12-slim"
+uv run --frozen python -m voice_agent.infrastructure.sandbox_server --backend docker --port 8766
+```
+
+Run the three gate cases from another terminal. The first leaves the proposal pending, the second cancels it, and the third approves the exact arithmetic probe. Only the third should start a job.
+
+```powershell
+uv run --frozen python -m voice_agent.evaluation evals/regression/sandbox.json --sandbox-check --config examples/sandbox-evaluation.json --baseline evals/regression/sandbox-baseline.json --output .voice-agent/evaluations/sandbox-gate.json
+```
+
+For a model-selected call, copy the evaluation profile, add your configured `model`, and run the same command with `evals/tool_accuracy/sandbox_model.json`. Provide the model credential through its environment variable or use `uv run --env-file .env`. A different proposed program stays pending and fails the case. The opt-in is limited to the loopback `worker__run_python` connector with a confirmation grant and the exact source `print(sum(range(1, 11)))`. Interactive sessions use their normal approval controls.
+
+The execution check follows the same call ID from proposal through approval, dispatch and completion. It requires a finished worker result, exit code 0 and the exact output `55\n`. The report includes the case checks, job counts, session ID and verified output. The evaluation database is disposable. Reports written under `.voice-agent/evaluations` appear under **Activity → Evaluations**. To publish case scores to self-hosted Opik, set `opik_endpoint` in the evaluation profile to the batch trace URL from the Opik example. The report records delivery separately from the case score. CI runs on pushes and pull requests. Chat turns do not automatically launch the regression suite. [Opik example](../../examples/opik-local.json)
+
 For the container with optional provider SDKs, add `-f deploy/compose.providers.yaml` to the Compose invocation. Its build uses the hash-locked dependency export under `deploy/`.
 
 The sandbox worker keeps its last 64 completed job results in a local SQLite journal under `.voice-agent/sandbox`. Select a persistent directory with `--data`. A job that was in flight at process loss is reported as uncertain after restart. Recover its outcome at the worker or provider before submitting it again.
@@ -112,6 +135,8 @@ The two offline regression cases matched the checked-in baseline. The replay cas
 Two 100-session SQLite runs on this development host measured p95 end-to-end headless turn times of 5,921 ms and 594 ms. The first overlapped other verification work. These tests used a deterministic model without speech or external inference. Live first-audio latency, barge-in timing, acoustic accuracy, 100 simultaneous voice sessions and sustained availability still require representative production measurements.
 
 Each MCP server can set `tool_timeout_seconds` (5–300 seconds, default 45). The HTTP read timeout and invocation deadline share this budget. The worker example allows 90 seconds for provisioning, execution and cleanup. If a confirmed dispatch times out, reconcile the outcome before issuing a new command.
+
+The Docker and Podman launchers allow 60 seconds on the host for container startup, execution and output collection. Inside the container, the guest command has a 15-second deadline. The engine removes successful containers automatically. An interrupted or failed launch triggers bounded cleanup by container name.
 
 A signed WhatsApp correction appeared in the existing API session once under repeated delivery. The integrated worker regression confirmed an approved request traversed MCP, executed in Docker and returned 42. An earlier standalone smoke attempt produced an uncertain outcome. Its nested transport cause was unavailable. A fresh run completed successfully. The harness now logs nested exception types without request contents.
 

@@ -203,7 +203,7 @@ To add a client to an existing agent, submit authenticated turns to `POST /sessi
 | Skills and delegation | Set `skills_dir` to an operator-controlled folder of `name/SKILL.md` files. Enable `delegation: true` to run up to three independent read-only research objectives. A child can make one authorized read. |
 | Sandboxes | Run the [separate MCP worker](src/voice_agent/infrastructure/sandbox/server.py) in Docker or Modal mode. Configure its `run_python` tool as `confirm`. Local and remote workers have network restrictions, timeouts, resource limits and cleanup. |
 | Channels | The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |
-| Evaluation | Run `uv run --frozen pytest -q` and `uv run python -m voice_agent.evaluation evals/regression/offline.json`. The evaluator supports versioned read-only datasets and baseline comparisons. Opik export is asynchronous and metadata-only. |
+| Evaluation | Run `uv run --frozen pytest -q` and `uv run python -m voice_agent.evaluation evals/regression/offline.json`. The opt-in Docker evaluation checks pending, cancelled and approved requests and grades the worker’s exit code and stdout. Reports support baseline comparison and metadata-only Opik export. [Run the sandbox evaluation](docs/runbooks/operations.md#verify-approval-and-python-execution) |
 | Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Run one service owner per data directory or database. Use TLS at ingress for remote access. |
 
 ## Design and evidence

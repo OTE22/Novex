@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from voice_agent.application.ports.sandbox import SandboxRunner
 from voice_agent.domain.entities.sandbox_session import execute_job, job_id
@@ -90,26 +91,27 @@ def main():
 
 def create_worker(jobs, port=8766, *, workspace=None):
     service = FastMCP("isolated-worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True)
+    change = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
     if workspace is not None:
         install_workspace(service, workspace)
 
-    @service.tool()
+    @service.tool(annotations=change)
     async def run_python(source: str, outputs: list[str] | None = None) -> dict:
         """Run bounded Python in an isolated worker and return its text output."""
         key = jobs.start(source, outputs or [])
         return await jobs.tasks[key]
 
-    @service.tool()
+    @service.tool(annotations=change)
     async def start_python(source: str, outputs: list[str] | None = None) -> dict:
         """Start isolated Python in the background and return the job handle."""
         return {"job_id":jobs.start(source, outputs or [])}
 
-    @service.tool()
+    @service.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     async def job_status(job_id: str) -> dict:
         """Read a previously started sandbox job's state and bounded output."""
         return jobs.status(job_id)
 
-    @service.tool()
+    @service.tool(annotations=change)
     async def cancel_job(job_id: str) -> dict:
         """Terminate a specific sandbox job and wait for cleanup."""
         return await jobs.cancel(job_id)

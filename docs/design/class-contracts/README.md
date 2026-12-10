@@ -58,7 +58,7 @@ These contracts describe the initial design. Concrete adapters implement the con
 | ModalSandbox | Implements the optional remote sandbox contract | Authorized job → remote handle and result | Cancel and confirm remote cleanup |
 | MessageBus | Delivers commands and worker jobs to their owners | Idempotent command → durable acceptance | Recover redelivery after crash |
 | EventBus | Distributes committed session facts to subscribers | Outbox records → live notifications | Recover gaps using sequence cursor |
-| OpikExporter | Exports redacted spans and evaluation metadata | Trace records → asynchronous export | Exporter outage leaves task responsive |
+| OpikExporter | Exports runtime traces and evaluation metadata | Runtime events enter a bounded queue. The evaluation runner waits for batch acknowledgments. | Runtime stays responsive and reports record evaluation delivery status |
 | EvaluationEngine | Runs versioned fixtures and compares measured outcomes | Dataset and configuration → per-case scores | Detect language-specific regressions |
 
 ## Implemented classes
@@ -95,7 +95,7 @@ These contracts describe the initial design. Concrete adapters implement the con
 | MCPRegistry | Lists allowed MCP tools and invokes their real, advertised names over HTTP. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
 | DiscoveryUnavailable | Identifies complete external catalog unavailability so an agent with local tools can continue serving them. | [registry](../../../src/voice_agent/infrastructure/mcp/registry.py) |
 | EverydayRegistry | Adds read-only arithmetic, time-zone and JSON tools to the profile's MCP grants. Shares the same schema checks, session binding, and audit path as external calls. | [everyday tools](../../../src/voice_agent/infrastructure/everyday_tools.py) |
-| OpikExporter | Sends traces outside the agent loop and counts discarded spans on backpressure. | [opik](../../../src/voice_agent/infrastructure/observability/opik.py) |
+| OpikExporter | Queues agent traces and records ingestion acknowledgments for evaluation batches. | [opik](../../../src/voice_agent/infrastructure/observability/opik.py) |
 | SessionStore | Serializes commands per database and atomically records their resulting snapshots. | [sessions](../../../src/voice_agent/infrastructure/persistence/sessions.py) |
 | PostgresConnection | Adapts the store's static parameterized statements to psycopg's parameter syntax. | [storage](../../../src/voice_agent/infrastructure/persistence/storage.py) |
 | RealtimeVoiceProvider | Bridges native speech to durable harness turns and speaks their committed results. | [native](../../../src/voice_agent/infrastructure/realtime/native.py) |

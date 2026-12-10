@@ -5,13 +5,18 @@ import json
 import re
 
 
-def extract_artifacts(result, call_id):
-    payload = result
-    if isinstance(result,list) and len(result)==1 and isinstance(result[0],str):
+def tool_payload(result):
+    """Read structured MCP content or a single JSON-encoded text block."""
+    if isinstance(result, list) and len(result) == 1 and isinstance(result[0], str):
         try:
-            payload=json.loads(result[0])
+            return json.loads(result[0])
         except ValueError:
-            return result, []
+            pass
+    return result
+
+
+def extract_artifacts(result, call_id):
+    payload = tool_payload(result)
     if not isinstance(payload,dict) or not isinstance(payload.get("artifacts"),list):
         return result, []
     if len(payload["artifacts"]) > 4:

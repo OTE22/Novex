@@ -1,0 +1,10 @@
+{
+  "everyday_tools": false,
+  "servers": {
+    "worker": {
+      "url": "http://127.0.0.1:8766/mcp",
+      "tools": {"run_python": "confirm"},
+      "tool_timeout_seconds": 90
+    }
+  }
+}

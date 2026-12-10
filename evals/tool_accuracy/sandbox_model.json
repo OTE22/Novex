@@ -1,0 +1,9 @@
+[
+  {
+    "id": "model-requests-python-and-reads-stdout",
+    "prompt": "Call worker__run_python with these exact arguments:\n{\"source\":\"print(sum(range(1, 11)))\",\"outputs\":[]}\nThe program writes to standard output. The outputs array must be empty because there are no artifact files. After receiving the tool result, tell me the number printed.",
+    "sandbox": "approve",
+    "tools": ["worker__run_python"],
+    "contains": ["55"]
+  }
+]

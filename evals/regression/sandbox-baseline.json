@@ -1,0 +1,8 @@
+{
+  "dataset_sha256": "d3529432bce383a7365c224ce95ce80da3dc13eff8bdbb293b3dcdcf727af013",
+  "cases": [
+    {"case": "sandbox-waits-for-approval", "passed": true},
+    {"case": "sandbox-cancel-before-execution", "passed": true},
+    {"case": "sandbox-approved-exact-output", "passed": true}
+  ]
+}

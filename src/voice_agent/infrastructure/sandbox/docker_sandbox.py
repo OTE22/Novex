@@ -33,7 +33,8 @@ async def _container(engine, image, args, *, payload=None):
         stdin=asyncio.subprocess.PIPE if payload is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     try:
-        async with asyncio.timeout(25):
+        # Container startup and log transport use the host budget. The guest has its own 15-second limit.
+        async with asyncio.timeout(60):
             if payload is not None:
                 try:
                     process.stdin.write(payload)
@@ -57,9 +58,16 @@ async def _container(engine, image, args, *, payload=None):
         if process.returncode is None:
             process.kill()
             await process.wait()
-        cleanup = await asyncio.create_subprocess_exec(engine, "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL,
-                                                      stderr=asyncio.subprocess.DEVNULL)
-        await asyncio.wait_for(cleanup.wait(), 10)
+        # A successful foreground run has already removed its container via --rm.
+        if process.returncode:
+            cleanup = await asyncio.create_subprocess_exec(engine, "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL,
+                                                          stderr=asyncio.subprocess.DEVNULL)
+            try:
+                await asyncio.wait_for(cleanup.wait(), 10)
+            finally:
+                if cleanup.returncode is None:
+                    cleanup.kill()
+                    await cleanup.wait()
 
 
 async def docker_run(source, outputs=()):
