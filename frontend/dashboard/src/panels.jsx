@@ -1,6 +1,6 @@
 import {useEffect, useId, useRef, useState} from "react";
 import {Activity, Brain, Check, ChevronRight, FlaskConical, Gauge, History, KeyRound, Search, SlidersHorizontal, Wrench, X} from "lucide-react";
-import {MemoryPanel, UsagePanel} from "./agent.jsx";
+import {CheckpointsPanel, MemoryPanel, UsagePanel} from "./agent.jsx";
 import {describeMetrics} from "../../agent-visualizer/metrics.js";
 import * as ws from "./workspace.js";
 
@@ -132,6 +132,7 @@ export function Details({state, session, onAction}) {
         value={replay.index} onChange={e => ws.scrub(Number(e.target.value))}/><small>{event.sequence} · {event.kind}</small></label>}</section>
     <section><h3><Gauge/>Usage and context</h3><UsagePanel state={state} session={session}/></section>
     <section><h3><Brain/>Session memory</h3><MemoryPanel session={session}/></section>
+    <section><h3><History/>File checkpoints</h3><CheckpointsPanel session={session}/></section>
     <section><h3><SlidersHorizontal/>Session metrics</h3><p>{session ? describeMetrics(session) : "Choose a conversation to see metrics."}</p></section>
     <section><h3><Wrench/>Connected tools</h3>{state.tools.length ? state.tools.map(t => <p key={t.name}>{t.name} <small>{t.policy}</small></p>) :
       <p className="subtle">No tools configured.</p>}</section>

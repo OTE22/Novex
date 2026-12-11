@@ -137,12 +137,16 @@ export function ApprovalCard({session, onAction}) {
   else if (typeof args.command === "string") body = <pre className="command"><TerminalSquare size={14}/> {args.command}</pre>;
   else body = <pre>{JSON.stringify(args, null, 2)}</pre>;
   const where = call.tool?.startsWith("repo__") ? "Runs on your computer, in the shared folder." :
-    call.tool?.startsWith("worker__") ? "Runs in the isolated sandbox." : "Acts through an external connector.";
+    call.tool?.startsWith("worker__") ? "Runs in the isolated sandbox." :
+    /^(browser|devtools)__/.test(call.tool || "") ? "Acts in the local test browser, which has its own empty profile." :
+    "Acts through an external connector.";
   const upgrade = call.upgrade;
   return <div className="approval-card" role="group" aria-label="Approval request">
     <h3><ShieldAlert size={17}/>{VERBS[call.tool] || call.tool}<span>{args.path || ""}</span></h3>
     <div id="proposal">{body}</div>
     <p className="subtle">{where}</p>
+    {session.remote_turn && <p className="subtle">This request came through your public address, so Novex asks
+      before every action, whatever the mode.</p>}
     <div className="choices">
       <button className="primary" aria-label="Approve action" disabled={busy} onClick={() => run(() => onAction("approve"))}><Check size={15}/>Yes</button>
       {upgrade && <button className="secondary" disabled={busy} onClick={() => run(() => ws.approveAndSwitch(session, upgrade))}>
@@ -220,6 +224,31 @@ export function UsagePanel({state, session}) {
 }
 
 // What the session carries forward: the compaction summary, project instruction files and saved preferences.
+export function CheckpointsPanel({session}) {
+  const [turns, setTurns] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const key = session ? session.id + ":" + session.revision : "";
+  useEffect(() => {
+    if (!session) return;
+    let live = true;
+    ws.api("/sessions/" + encodeURIComponent(session.id) + "/checkpoints").then(t => live && setTurns(t)).catch(() => live && setTurns([]));
+    return () => { live = false; };
+  }, [key]);
+  if (!session || !turns) return null;
+  if (!turns.length) return <p className="subtle">No file edits to rewind. Shell commands are not tracked; use git for those.</p>;
+  async function rewind(turn) {
+    if (busy || !confirm(`Restore the files to how they were before request ${turn}?`)) return;
+    setBusy(true);
+    try { await ws.rewind(session, turn); } catch (e) { ws.warn(e); } finally { setBusy(false); }
+  }
+  return <div className="checkpoints">{turns.slice().reverse().map(row => <div className="checkpoint" key={row.turn}>
+    <p><b>Request {row.turn}</b><span>{row.prompt}</span></p>
+    <ul>{row.files.map(f => <li key={f.path}><span className="mono">{f.path}</span> <small>{f.change}</small></li>)}</ul>
+    <button className="secondary" disabled={busy || session.status === "executing"} onClick={() => rewind(row.turn)}>
+      Rewind to before request {row.turn}</button>
+  </div>)}</div>;
+}
+
 export function MemoryPanel({session}) {
   const [memory, setMemory] = useState(null);
   const key = session ? session.id + ":" + (session.compaction?.count || 0) + ":" + (session.shared_path?.path || "") : "";

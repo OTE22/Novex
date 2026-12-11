@@ -30,11 +30,22 @@ def client_settings(root):
     return base, token
 
 
-def open_in_browser(request, base, session=None, launch=True):
-    """Open the web workspace signed in through a two-minute, single-use link; never put the token in a URL."""
+def public_url(root):
+    """The operator's public HTTPS origin from the environment or the checkout's .env, or None."""
+    from voice_agent.config import public_origin
+    values = dotenv_values(root / ".env", interpolate=False) if root and (root / ".env").is_file() else {}
+    return public_origin(os.environ.get("VOICE_AGENT_PUBLIC_URL") or values.get("VOICE_AGENT_PUBLIC_URL"))
+
+
+def open_in_browser(request, base, session=None, launch=True, public=None):
+    """Open the web workspace signed in through a two-minute, single-use link; never put the token in a URL.
+
+    The link is minted by the service at ``base``; with a public origin it opens there instead, so a phone or
+    another computer reaches the same service through the operator's domain.
+    """
     import webbrowser
     link = request("/auth/link", {"session": session} if session else {})
-    url = base.rstrip("/") + link["path"]
+    url = (public or base).rstrip("/") + link["path"]
     return url, bool(launch and webbrowser.open(url))
 
 

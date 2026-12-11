@@ -1,6 +1,7 @@
 """Read only the local file or directory explicitly shared with a chat."""
 from contextlib import contextmanager, ExitStack
 import codecs
+import errno
 from hashlib import sha256
 from heapq import nsmallest
 import json
@@ -106,7 +107,13 @@ def open_target(target, directory):
             stack.callback(os.close, fd)
             for index, part in enumerate(target.parts[1:], 1):
                 is_dir = directory or index < len(target.parts) - 1
-                fd = os.open(part, flags | (os.O_DIRECTORY if is_dir else 0), dir_fd=fd)
+                try:
+                    fd = os.open(part, flags | (os.O_DIRECTORY if is_dir else 0), dir_fd=fd)
+                except OSError as exc:
+                    # O_NOFOLLOW reports a link as ELOOP, or ENOTDIR when a directory is expected.
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError("Choose a regular file or directory inside the shared selection.") from None
+                    raise
                 stack.callback(os.close, fd)
             if directory:
                 yield fd
@@ -122,6 +129,8 @@ class ChatFileRegistry:
 
     select = staticmethod(select_path)
     instructions = staticmethod(project_instructions)
+    # A DockerVerifier when the profile configures verify; it adds repo__verify to shared folders.
+    verifier = None
 
     def __init__(self, base, selection):
         self.base = base
@@ -137,6 +146,13 @@ class ChatFileRegistry:
         if self.is_folder:
             self.tools["repo__ls"] = tool("repo__ls", "List files and directories in the user's shared folder. "
                 "Pass next_after from the previous result to continue.", {"after": {"type": "string", "maxLength": 1024}})
+        if self.is_folder and self.verifier:
+            setup = sha256(self.verifier.config.model_dump_json().encode()).hexdigest()[:16]
+            self.tools["repo__verify"] = Tool("repo__verify", "Run a configured check (tests, lint, build) or a shell "
+                "command on a disposable copy of the shared folder inside an isolated container with no network and no "
+                "credentials. Optional edits and files change only the copy, so a fix can be tested before it is "
+                "proposed. The user's files never change. Returns passed, exit code and bounded output.",
+                self.verifier.schema(), "read", f"chat-files-v1:{identity}:repo__verify:{setup}")
 
     def discover(self):
         try:
@@ -165,6 +181,14 @@ class ChatFileRegistry:
     def invoke(self, tool, arguments):
         if tool.name not in self.tools:
             return self.base.invoke(tool, arguments)
+        if tool.name == "repo__verify":
+            from voice_agent.infrastructure.verification import VerifyRefused
+            try:
+                return self.verifier.run(self.root, arguments)
+            except VerifyRefused as exc:
+                return {"error": str(exc), "passed": False}
+            except OSError:
+                return {"error": "Could not copy the shared folder for verification.", "passed": False}
         try:
             return self._read(tool, arguments)
         except ValueError as exc:

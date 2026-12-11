@@ -23,6 +23,21 @@ def validate_endpoint(value):
     return value
 
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def public_origin(value):
+    """Normalize VOICE_AGENT_PUBLIC_URL to an HTTPS origin such as https://novex.example.com, or return None."""
+    if not value or not value.strip():
+        return None
+    url = urlsplit(value.strip())
+    if (url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment
+            or url.path not in {"", "/"} or url.hostname in LOOPBACK_HOSTS):
+        raise ValueError("Set VOICE_AGENT_PUBLIC_URL to an HTTPS origin such as https://novex.example.com, "
+                         "with no path, query or credentials.")
+    return f"https://{url.hostname}" + (f":{url.port}" if url.port and url.port != 443 else "")
+
+
 class MissingCredential(ValueError):
     """A route's credential variable is unset; other routes may still work."""
 
@@ -36,16 +51,87 @@ def bearer_headers(variable):
     return {"Authorization": "Bearer " + token}
 
 
-class ServerConfig(BaseModel):
-    """Defines one trusted MCP endpoint and the tool names this operator permits."""
+class VerifyConfig(BaseModel):
+    """How repo__verify checks a shared folder inside a disposable Docker container.
+
+    The image is built once per base image, setup commands and dependency manifests, with network access.
+    Checks then run on a copy of the folder with the network off, no credentials and bounded resources.
+    """
 
     model_config = ConfigDict(extra="forbid")
-    url: str
+    image: str = Field(min_length=1, max_length=200, pattern=r"^[a-z0-9][a-z0-9._/:@-]*$")
+    setup: list[str] = Field(default_factory=list, max_length=12)
+    setup_files: list[str] = Field(default_factory=list, max_length=24)
+    commands: dict[str, str] = Field(min_length=1, max_length=12)
+    exclude: list[str] = Field(default_factory=list, max_length=32)
+    timeout_seconds: int = Field(default=600, ge=10, le=3600)
+    memory_mb: int = Field(default=2048, ge=256, le=32768)
+    cpus: float = Field(default=2, ge=0.25, le=32)
+    network: bool = False
+
+    @field_validator("setup")
+    @classmethod
+    def setup_commands(cls, value):
+        if any(not command.strip() or len(command) > 2000 or "\n" in command for command in value):
+            raise ValueError("Each setup command must be one line of at most 2000 characters.")
+        return value
+
+    @field_validator("setup_files")
+    @classmethod
+    def manifests(cls, value):
+        for name in value:
+            parts = name.replace("\\", "/").split("/")
+            if not name or name.startswith(("/", "\\")) or ":" in name or any(p in {"", ".", ".."} for p in parts):
+                raise ValueError("setup_files must be relative paths inside the shared folder.")
+        return value
+
+    @field_validator("commands")
+    @classmethod
+    def checks(cls, value):
+        for name, command in value.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name) or not command.strip() or len(command) > 2000:
+                raise ValueError("Name each check in lowercase letters, digits, - or _, with a command of at most 2000 characters.")
+        return value
+
+
+class ServerConfig(BaseModel):
+    """Defines one trusted MCP server, reached by HTTP url or started locally by command, and the tools this operator permits.
+
+    A command server (stdio) runs as a long-lived child process with a minimal environment plus ``env``, so a
+    browser keeps its pages between calls. ``auto_mode`` names confirm tools that the auto permission mode
+    may run without asking; every other confirm tool, and every remote turn, still asks.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    url: str | None = None
+    command: list[str] | None = Field(default=None, min_length=1, max_length=64)
+    env: dict[str, str] = Field(default_factory=dict, max_length=32)
     token_env: str | None = None
     tools: dict[str, Literal["read", "confirm"]]
+    auto_mode: list[str] = Field(default_factory=list, max_length=64)
     tool_timeout_seconds: int = Field(default=45, ge=5, le=300)
     session_workspace: bool = False
-    _url = field_validator("url")(validate_endpoint)
+
+    @field_validator("url")
+    @classmethod
+    def endpoint(cls, value):
+        return value if value is None else validate_endpoint(value)
+
+    @model_validator(mode="after")
+    def transport(self):
+        if (self.url is None) == (self.command is None):
+            raise ValueError("Configure a server with either url or command.")
+        if self.command and (any(not part or len(part) > 1024 or "\0" in part for part in self.command)):
+            raise ValueError("Each command part must be 1 to 1024 characters.")
+        if self.command and self.token_env:
+            raise ValueError("token_env applies to url servers; pass a command server's settings in env.")
+        if any(not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", name) or len(value) > 4096 for name, value in self.env.items()):
+            raise ValueError("Name env variables in upper case; values must be at most 4096 characters.")
+        if any(re.search(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH", name) for name in self.env):
+            raise ValueError("Do not put credentials in env; command servers receive no secrets.")
+        if any(self.tools.get(name) != "confirm" for name in self.auto_mode):
+            raise ValueError("auto_mode may only list this server's confirm tools.")
+        return self
 
 
 class ModelConfig(BaseModel):
@@ -134,6 +220,7 @@ class AgentConfig(BaseModel):
     chat_file_editing: bool = False
     # Folder every new operator session starts with shared; relative paths start at the profile's folder.
     workspace_folder: str | None = Field(default=None, min_length=1, max_length=1024)
+    verify: "VerifyConfig | None" = None
     opik_endpoint: str | None = None
     opik_project: str | None = Field(default=None, min_length=1, max_length=128)
     channels: ChannelConfig | None = None
@@ -153,6 +240,8 @@ class AgentConfig(BaseModel):
             raise ValueError("chat_file_editing requires chat_file_browsing.")
         if self.workspace_folder and not self.chat_file_browsing:
             raise ValueError("workspace_folder requires chat_file_browsing.")
+        if self.verify and not self.chat_file_browsing:
+            raise ValueError("verify requires chat_file_browsing.")
         return self
 
     @field_validator("providers")

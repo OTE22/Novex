@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
-from .local_launch import LOCAL_URL, client_settings, ensure_local_service, installed_checkout, open_in_browser
+from .local_launch import LOCAL_URL, client_settings, ensure_local_service, installed_checkout, open_in_browser, public_url
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -243,8 +243,9 @@ def main(argv=None):
         from voice_agent.main import create_service
 
         app = create_service(args.data, args.config)
+        # A tunnel such as cloudflared connects from loopback; trust only its forwarded scheme and client address.
         uvicorn.run(app, host=args.host, port=args.port, ws_max_size=65536, ws_max_queue=8,
-                    access_log=not args.no_access_log)
+                    access_log=not args.no_access_log, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
         return
     url = urlsplit(base)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}):
@@ -268,11 +269,14 @@ def main(argv=None):
 
     request_json.base = base
     try:
+        # With VOICE_AGENT_PUBLIC_URL, sign-in links open on the operator's domain instead of loopback.
+        request_json.public = public_url(checkout) if base == LOCAL_URL else None
         if args.command == "web":
             if base == LOCAL_URL and checkout:
                 ensure_local_service(checkout)
-            url, opened = open_in_browser(request_json, base, args.session, not args.print)
-            print(f"Opened {base} in your browser; it stays signed in for 30 days." if opened else
+            url, opened = open_in_browser(request_json, base, args.session, not args.print, request_json.public)
+            where = request_json.public or base
+            print(f"Opened {where} in your browser; it stays signed in for 30 days." if opened else
                   f"Open this link within two minutes (it works once):\n{url}")
         elif args.command in {"tui", "resume"}:
             from voice_agent.presentation.cli.terminal import run_terminal
@@ -293,7 +297,13 @@ def main(argv=None):
                        if args.selection else request_json("/configuration"))
             print(json.dumps({"model": profile.get("model"), "fallbacks": profile.get("fallbacks", [])}, indent=2))
         elif args.command == "doctor":
-            print(json.dumps({kind: request_json("/health/" + kind) for kind in ("live", "ready")}, indent=2))
+            report = {kind: request_json("/health/" + kind) for kind in ("live", "ready")}
+            if request_json.public:
+                from .public_checks import check_public
+                report["public"] = {"origin": request_json.public, **check_public(request_json.public)}
+            print(json.dumps(report, indent=2))
+            if request_json.public and not all(item["ok"] for key, item in report["public"].items() if key != "origin"):
+                raise SystemExit(1)
         elif args.command in {"apply", "a"}:
             from .workspace import apply_response
             apply_response(Path.cwd(), request_json("/sessions/" + quote(args.session, safe="")), args.check)

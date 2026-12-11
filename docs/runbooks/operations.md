@@ -32,9 +32,17 @@ uv run python -m voice_agent.infrastructure.sandbox_server --backend docker --po
 
 Configure a server with URL `http://127.0.0.1:8766/mcp` and tool policy `{"run_python":"confirm"}`. For Modal, provision the Modal account and SDK credential on the worker host, then run `uv run --frozen --extra modal python -m voice_agent.infrastructure.sandbox_server --backend modal`. Optional `VOICE_AGENT_MODAL_APP` selects the app. Modal execution creates a remote sandbox only when the approved call runs. No host files or agent credentials are mounted into the guest. For background jobs register start_python and cancel_job with confirmation, and job_status for read access. Cancelling by job handle waits for worker cleanup. Both modes return bounded text. Optionally supply outputs with up to four filenames, each up to 64 KiB, written in the job's working directory. The harness persists validated artifacts and serves them to authorized session clients. The worker binds to loopback and trusts callers on its host. Place an authenticated gateway in front of it for use across machines.
 
+## Sandboxed checks, checkpoints and browser servers
+
+`repo__verify` needs Docker on the service host. The first check for a profile builds `novex-verify:<hash>` with the network on, running the `setup` commands on the `setup_files`; later checks reuse it until those inputs change. Remove old images with `docker image ls novex-verify` and `docker image rm`. Each check copies the shared folder into `<data>/verify/` (at most 20,000 files and 300 MB, without secret files, links, VCS or dependency folders) and deletes the copy afterwards. Containers run with `--network none`, `--cap-drop ALL`, `no-new-privileges`, a 512-process limit and the configured memory and CPUs; a timed-out container is removed with `docker rm -f`. Leave `network` off unless a check really needs it.
+
+File checkpoints live in `<data>/checkpoints/<session>/` and are deleted with the session. Each session keeps the latest 200 edits.
+
+Local MCP servers with `command` start on first use, one process each, in `<data>/mcp/<server>/`, with only a minimal environment plus the server's `env`. A call that times out or fails stops the process; the next call starts a new one. Stopping the service stops them. Pin each package version, as the example does, and download it once with `npx -y PACKAGE@VERSION --version` before the first call so it does not count against `tool_timeout_seconds`.
+
 ## Telegram and WhatsApp
 
-Create a local session first, then configure an explicit private sender for each desired channel. Linking the same session exposes its subsequent replies and approval requests to each configured sender.
+For a step-by-step WhatsApp setup, including Meta developer registration, a public HTTPS address and troubleshooting, see [Connect WhatsApp](../../README.md#connect-whatsapp). Create a local session first, then configure an explicit private sender for each desired channel. Linking the same session exposes its subsequent replies and approval requests to each configured sender.
 
 ```json
 {"channels": {
@@ -79,6 +87,8 @@ On December 6, 2026 the integrated Windows suite passed all 17 tests using headl
 A database-scoped lease guards startup recovery. Run one dispatcher for each database. Additional HTTP replicas can use PostgreSQL and `VOICE_AGENT_API_ONLY=1`. Configure Redis on all replicas for worker notifications. Every client can catch up from the durable sequence cursor. Use `/health/live` for process liveness and `/health/ready` for database and dispatcher readiness. Select primary models per process or restart replicas with a shared configuration.
 
 Browsers sign in once with a 30-day cookie, as described in the [README](../../README.md#web-sign-in). Serve remote access over HTTPS, so the cookie is marked Secure. Forward the original `Host` header so the same-origin check matches the page, for example with `uvicorn --proxy-headers --forwarded-allow-ips=<proxy address>`. To sign out every browser, for example after a lost laptop, rotate `VOICE_AGENT_TOKEN` and restart. Sign-in links are single-use within one process. With several HTTP replicas behind a load balancer, a link could be reused once per replica within its two minutes.
+
+Set `VOICE_AGENT_PUBLIC_URL` to the HTTPS origin of the tunnel or proxy, for example `https://novex.example.com`. The service rejects a value with a path, credentials or a loopback host at startup. With it set, the service accepts only loopback Host names and that host (421 for others), hides `/docs`, `/redoc` and `/openapi.json` from requests through the public host or with forwarding headers, and requires approval for every action on those requests that is not a read, whatever the session's mode. `novex serve` trusts forwarded headers only from `127.0.0.1`, which suits `cloudflared` on the same machine; for a proxy elsewhere, run uvicorn with that proxy's address. Keep the service bound to `127.0.0.1`. After any change at the edge, run `novex doctor`: it exits with status 1 when the public address is unreachable, exposes the API docs, answers the API without sign-in or blocks `/hooks/*` behind Cloudflare Access.
 
 Apply the read-only container profile with `docker compose -f compose.yaml -f deploy/compose.readonly.yaml up --build`. The profile keeps the data volume writable and grants temporary scratch space under `/tmp`. Exercise backup restore and external write reconciliation in staging before accepting traffic.
 

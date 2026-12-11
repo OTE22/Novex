@@ -2,9 +2,10 @@
 import asyncio
 import os
 
-from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
+from voice_agent.application.harness.remote import RemoteHarness
 from voice_agent.domain import Missing
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
@@ -48,13 +49,17 @@ def install_speech(app, harness, authenticate, actor_dep, socket_actor=None):
     if os.environ.get("VOICE_AGENT_REALTIME_MODEL") and os.environ.get("VOICE_AGENT_REALTIME_KEY"):
         native = RealtimeVoiceProvider(os.environ["VOICE_AGENT_REALTIME_KEY"], os.environ["VOICE_AGENT_REALTIME_MODEL"])
 
+    def view(scope):
+        # A connection that arrived through the public address starts remote turns.
+        return RemoteHarness(harness) if scope.get("state", {}).get("remote") else harness
+
     peers = None
     if os.environ.get("VOICE_AGENT_WEBRTC") == "1":
         import aiortc  # Verify the optional dependency at startup.
         peers = PeerService()
 
     @app.post("/sessions/{sid}/speech/offer")
-    async def offer(sid: str, body: PeerOffer, actor: str = actor_dep):
+    async def offer(sid: str, body: PeerOffer, request: Request, actor: str = actor_dep):
         if not peers:
             raise HTTPException(503, "WebRTC is disabled.")
         state = await asyncio.to_thread(harness.get, actor, sid)
@@ -63,7 +68,7 @@ def install_speech(app, harness, authenticate, actor_dep, socket_actor=None):
         if body.mode == "native" and (not native or body.rate != 24000) or body.mode == "pipeline" and not adapter:
             raise HTTPException(422, "Unsupported speech configuration.")
         async def run(transport):
-            await converse(transport, body.model_dump(), harness, actor, sid, adapter, native)
+            await converse(transport, body.model_dump(), view(request.scope), actor, sid, adapter, native)
         try:
             return await peers.answer(body.sdp, run)
         except (ValueError, AssertionError, TimeoutError) as exc:
@@ -83,7 +88,7 @@ def install_speech(app, harness, authenticate, actor_dep, socket_actor=None):
             state = await asyncio.to_thread(harness.get, actor, sid)
             if state["status"] == "ended":
                 raise ValueError("Session has ended.")
-            await converse(websocket, hello, harness, actor, sid, adapter, native)
+            await converse(websocket, hello, view(websocket.scope), actor, sid, adapter, native)
         except WebSocketDisconnect:
             pass
         except (HTTPException, Missing, ValueError):

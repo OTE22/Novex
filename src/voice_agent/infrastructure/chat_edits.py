@@ -91,7 +91,15 @@ def run_command(command, cwd, timeout):
     else:
         args = ["/bin/sh", "-c", command]
         options = {"start_new_session": True}
-    process = subprocess.Popen(args, cwd=cwd, env=command_environment(), stdin=subprocess.DEVNULL,
+    return run_process(args, cwd, command_environment(), timeout, options)
+
+
+def run_process(args, cwd, env, timeout, options=None, on_timeout=None):
+    """Run a process with bounded head and tail output; on timeout kill its tree and call on_timeout."""
+    if options is None:
+        options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                   if os.name == "nt" else {"start_new_session": True})
+    process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
     head, tail, total = bytearray(), deque(), [0]
 
@@ -126,6 +134,8 @@ def run_command(command, cwd, timeout):
         process.wait(timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
+        if on_timeout:
+            on_timeout()
         kill_tree()
         process.wait()
     reader.join(5)

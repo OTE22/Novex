@@ -18,6 +18,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from voice_agent.domain import Conflict, Missing
+from urllib.parse import urlsplit
+from voice_agent.config import public_origin
+from voice_agent.presentation.api.edge import EdgeGuard
 from voice_agent.presentation.api.browser_auth import COOKIE, LINK_SECONDS, SESSION_ID, SESSION_SECONDS, BrowserSessions, same_origin
 from voice_agent.infrastructure.llm.chat import FallbackModel
 from voice_agent.infrastructure.workers.dispatch import dispatch_jobs
@@ -37,6 +40,15 @@ class TurnRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=2000)
+    revision: int = Field(ge=0)
+    command_id: str = Field(min_length=1, max_length=128)
+
+
+class RewindRequest(BaseModel):
+    """Names the request to rewind file edits from, the observed revision and a retry-safe command ID."""
+
+    model_config = ConfigDict(extra="forbid")
+    turn: int = Field(ge=1)
     revision: int = Field(ge=0)
     command_id: str = Field(min_length=1, max_length=128)
 
@@ -64,8 +76,11 @@ class SessionControl(RevisionRequest):
 
 
 
-def create_app(harness, credentials, *, worker=True):
-    """Build an API for a fixed mapping of authenticated actor names to bearer tokens."""
+def create_app(harness, credentials, *, worker=True, public_url=None, restrict_hosts=False):
+    """Build an API for a fixed mapping of authenticated actor names to bearer tokens.
+
+    public_url is the operator's HTTPS origin (VOICE_AGENT_PUBLIC_URL). With restrict_hosts, only loopback
+    names and that origin's host are served; requests through it are remote."""
     if not credentials or len(set(credentials.values())) != len(credentials):
         raise ValueError("Configure distinct credentials for each actor.")
     if any(not token.isascii() or len(token) < 24 for token in credentials.values()):
@@ -95,12 +110,16 @@ def create_app(harness, credentials, *, worker=True):
                 finally:
                     if harness.redis:
                         await harness.redis.aclose()
+                    if getattr(harness, "mcp_stdio", None):
+                        await asyncio.to_thread(harness.mcp_stdio.close)
                     if harness.exporter:
                         harness.exporter.stop.set()
                         await asyncio.to_thread(harness.exporter.thread.join, 4)
                     harness.store.close()
 
     app = FastAPI(title=f"{harness.name} API", lifespan=lifespan)
+    public = public_origin(public_url)
+    app.add_middleware(EdgeGuard, public_host=urlsplit(public).hostname if public else None, restrict_hosts=restrict_hosts)
 
     @app.get("/health/live", include_in_schema=False)
     def live_health():
@@ -401,10 +420,11 @@ def create_app(harness, credentials, *, worker=True):
         return harness.get(actor, sid)
 
     @app.post("/sessions/{sid}/turns")
-    def turn(sid: str, body: TurnRequest, actor: str = actor_dep):
+    def turn(sid: str, body: TurnRequest, request: Request, actor: str = actor_dep):
         if actor != "local" and harness.share_request(body.text) is not None:
             raise HTTPException(403, "Only the local operator may share service files.")
-        return harness.submit(actor, sid, body.text, body.revision, body.command_id)
+        return harness.submit(actor, sid, body.text, body.revision, body.command_id,
+                              remote=bool(getattr(request.state, "remote", False)))
 
     @app.post("/sessions/{sid}/decisions")
     def decide(sid: str, body: DecisionRequest, actor: str = actor_dep):
@@ -418,10 +438,21 @@ def create_app(harness, credentials, *, worker=True):
     def compact(sid: str, body: RevisionRequest, actor: str = actor_dep):
         return harness.compact(actor, sid, body.revision, body.command_id)
 
+    @app.get("/sessions/{sid}/checkpoints")
+    def checkpoints(sid: str, actor: str = actor_dep):
+        return harness.checkpoint_turns(actor, sid)
+
+    @app.post("/sessions/{sid}/rewind")
+    def rewind(sid: str, body: RewindRequest, actor: str = actor_dep):
+        return harness.rewind(actor, sid, body.turn, body.revision, body.command_id)
+
     @app.get("/sessions/{sid}/artifacts/{key}")
     def artifact(sid: str, key: str, actor: str = actor_dep):
         name, encoded = harness.store.artifact(actor, sid, key)
-        return Response(content=base64.b64decode(encoded),media_type="application/octet-stream",
+        # Screenshots keep their image type so the workspace can preview them; everything else downloads.
+        kind = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(
+            name.rsplit(".", 1)[-1].lower(), "application/octet-stream")
+        return Response(content=base64.b64decode(encoded),media_type=kind,
                         headers={"Content-Disposition":f'attachment; filename="{name}"',"Cache-Control":"no-store"})
 
     @app.get("/sessions/{sid}/live")

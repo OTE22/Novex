@@ -41,7 +41,7 @@ def validate_cases(cases, sandbox_check):
 def validate_grants(config, sandbox_check):
     if sandbox_check:
         worker = config.servers.get("worker")
-        if (set(config.servers) != {"worker"} or not loopback_endpoint(worker.url)
+        if (set(config.servers) != {"worker"} or not worker.url or not loopback_endpoint(worker.url)
                 or worker.tools != {"run_python": "confirm"} or config.delegation or config.everyday_tools):
             raise ValueError("Sandbox checks require a dedicated loopback worker with only run_python: confirm.")
     elif any(policy != "read" for server in config.servers.values() for policy in server.tools.values()):

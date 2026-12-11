@@ -39,25 +39,31 @@ def risky_command(command):
     return not isinstance(command, str) or bool(RISKY_COMMAND.search(command))
 
 
-def standing_approval(state, proposal):
-    """Return the mode that approves this proposal, or None when the operator must decide."""
+def standing_approval(state, proposal, local_tools=frozenset()):
+    """Return the mode that approves this proposal, or None when the operator must decide.
+
+    local_tools are confirm tools of operator-configured local servers (a test browser, for example)
+    that auto mode may run like workspace tools."""
     if proposal["policy"] == "read":
         return "read"
+    if state.get("remote_turn"):
+        # A request that arrived over the internet never runs an action unattended, whatever the mode.
+        return None
     mode = state.get("approval_mode", "manual")
     name = proposal["tool"]
     if mode == "accept-edits" and is_edit(name):
         return mode
-    if mode == "auto" and name.startswith(WORKSPACE_PREFIXES):
+    if mode == "auto" and (name.startswith(WORKSPACE_PREFIXES) or name in local_tools):
         if name in LOCAL_COMMAND_TOOLS and risky_command(proposal["arguments"].get("command")):
             return None
         return mode
     return None
 
 
-def upgrade_mode(state, proposal):
+def upgrade_mode(state, proposal, local_tools=frozenset()):
     """The weakest stronger mode that would approve this kind of proposal from now on, or None if only a person can."""
     current = "plan" if state.get("plan_mode") else state.get("approval_mode", "manual")
-    if current in {"plan", "auto"} or proposal.get("policy") == "read":
+    if current in {"plan", "auto"} or proposal.get("policy") == "read" or state.get("remote_turn"):
         return None
     stronger = ("accept-edits", "auto") if current == "manual" else ("auto",)
-    return next((mode for mode in stronger if standing_approval({"approval_mode": mode}, proposal)), None)
+    return next((mode for mode in stronger if standing_approval({"approval_mode": mode}, proposal, local_tools)), None)

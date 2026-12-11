@@ -56,6 +56,27 @@ def failure_types(exc):
     return type(exc).__name__
 
 
+EDIT_CHECKPOINTS = {"repo__write", "repo__edit"}
+
+
+def verify_request(text):
+    """Expand /verify into an instruction; other text is returned unchanged.
+
+    /verify runs the configured checks in the sandbox. /verify URL checks a page in the test browser."""
+    command, _, target = text.strip().partition(" ")
+    if command != "/verify":
+        return text
+    target = target.strip()
+    if not target:
+        return ("Verify the shared project: run each configured check with repo__verify, then report which passed, "
+                "which failed and why, quoting the relevant output. Do not change any files.")
+    return (f"Verify the web page at {target} in the test browser: open it, take an accessibility snapshot and a "
+            "screenshot, then read the console messages and the network requests. Report what works, what is broken "
+            "(errors, failed requests, missing content) and what you would fix. Do not change any files.")
+MAX_CHECKPOINTS = 200
+IDLE_STATES = {"ready", "done", "failed", "cancelled", "uncertain"}
+
+
 class AgentHarness:
     """Coordinates model turns, tool policy, steering, durable approvals and results."""
 
@@ -67,6 +88,12 @@ class AgentHarness:
         self.workspace_folder = workspace_folder
         # Where each session's markdown memory file is written at compaction; None keeps it in the journal only.
         self.session_dir = None
+        # FileCheckpoints keeping file versions around approved edits for /rewind; None when editing is off.
+        self.checkpoints = None
+        # Confirm tools of local MCP servers (servers.*.auto_mode) that auto mode may run without asking.
+        self.auto_tools = frozenset()
+        # Long-lived local MCP server processes, closed at service shutdown.
+        self.mcp_stdio = None
         self.budget = budget or {}
         self.live = LiveProgress()
         self.registry = registry
@@ -227,7 +254,7 @@ class AgentHarness:
             return text
         return None
 
-    def submit(self, owner, sid, text, revision, key):
+    def submit(self, owner, sid, text, revision, key, remote=False):
         """Route typed text from any presentation adapter: /repo selections, else an ordinary turn.
 
         A typed request in an operator session without a grant (one created before workspace_folder was set,
@@ -235,9 +262,10 @@ class AgentHarness:
         value = self.share_request(text)
         if value is not None:
             return self.share_repository(owner, sid, value, revision, key)
+        text = verify_request(text)
         selection = self._default_share(owner)
         adopt = (selection, f"Shared {selection['kind']} for {self._access()}: {selection['name']}.") if selection else None
-        return process_turn(self.store, owner, sid, text, revision, key, adopt)
+        return process_turn(self.store, owner, sid, text, revision, key, adopt, remote)
 
     def end(self, owner, sid, revision, key):
         return end_session(self.store, owner, sid, revision, key)
@@ -262,6 +290,79 @@ class AgentHarness:
                     (self.session_dir / f"{sid}.md").unlink(missing_ok=True)
                 except OSError:
                     logging.getLogger(__name__).warning("Session memory file not removed.")
+                if self.checkpoints:
+                    self.checkpoints.forget(sid)
+
+    def _before_edit(self, owner, state, call):
+        """Keep the file's current version before an approved repo__write or repo__edit runs."""
+        if (not self.checkpoints or owner != "local" or call["tool"] not in EDIT_CHECKPOINTS
+                or not state.get("shared_path")):
+            return None
+        try:
+            target = self.chat_files(None, state["shared_path"])._target(call["arguments"]["path"])
+            return target, self.checkpoints.capture(state["id"], target)
+        except (ValueError, OSError, KeyError):
+            # The edit tool refuses the same path itself; an unreadable file simply has no checkpoint.
+            logging.getLogger(__name__).warning("No checkpoint for this edit.")
+            return None
+
+    def _after_edit(self, state, call, before, result):
+        if not before or not isinstance(result, dict) or "error" in result:
+            return
+        target, digest = before
+        try:
+            after = self.checkpoints.capture(state["id"], target)
+        except (ValueError, OSError):
+            return
+        users = [m for m in state["history"] if m["role"] == "user"]
+        entry = {"turn": len(users), "prompt": str(users[-1]["content"])[:120] if users else "", "call": call["id"],
+                 "path": call["arguments"]["path"], "target": str(target), "before": digest, "after": after}
+        state["checkpoints"] = [*state.get("checkpoints", []), entry][-MAX_CHECKPOINTS:]
+
+    def checkpoint_turns(self, owner, sid):
+        """The requests whose file edits can be rewound, newest last."""
+        turns = {}
+        for entry in self.get(owner, sid).get("checkpoints", []):
+            row = turns.setdefault(entry["turn"], {"turn": entry["turn"], "prompt": entry["prompt"], "files": []})
+            if entry["path"] not in {f["path"] for f in row["files"]}:
+                row["files"].append({"path": entry["path"], "change": "created" if entry["before"] is None else "modified"})
+        return [turns[turn] for turn in sorted(turns)]
+
+    def rewind(self, owner, sid, turn, revision, key):
+        """Restore files edited from request ``turn`` onwards, if nobody changed them since; a revision-bound command.
+
+        The files are restored before the command commits and only when the command ID is new, so a retry
+        never writes twice. A file changed by someone else since Novex's edit stops the whole rewind."""
+        if not self.checkpoints or owner != "local":
+            raise ValueError("File checkpoints need chat_file_editing on the local operator's sessions.")
+        if not self.store.received(owner, key):
+            snapshot = self.get(owner, sid)
+            check_revision(snapshot, revision)
+            if snapshot["status"] not in IDLE_STATES:
+                raise Conflict("Wait for the current task to finish, or stop it, before rewinding.")
+            plan = {}
+            for entry in snapshot.get("checkpoints", []):
+                if entry["turn"] >= turn:
+                    plan.setdefault(entry["target"], [entry["before"], entry["after"], entry["path"]])[1] = entry["after"]
+            if not plan:
+                raise ValueError(f"No file edits to rewind from request {turn}.")
+            changed = [path for target, (before, after, path) in plan.items()
+                       if self.checkpoints.digest(target) not in {before, after}]
+            if changed:
+                raise Conflict("Rewind refused; nothing changed. These files were changed after Novex edited them: "
+                               + ", ".join(changed) + ".")
+            for target, (before, _, _) in plan.items():
+                self.checkpoints.restore(sid, target, before)
+
+        def apply(state):
+            check_revision(state, revision)
+            restored = sorted({e["path"] for e in state.get("checkpoints", []) if e["turn"] >= turn})
+            state["checkpoints"] = [e for e in state.get("checkpoints", []) if e["turn"] < turn]
+            state["history"].append({"role": "assistant", "content":
+                f"Rewound {len(restored)} file(s) to how they were before request {turn}: {', '.join(restored)}."})
+            state["revision"] += 1
+            return state, "files_rewound"
+        return self.store.command(owner, sid, key, ["rewind", sid, turn, revision], apply)
 
     def memory(self, owner, sid):
         """What the model is carrying for a session: its summary, project instruction files and saved preferences."""
@@ -282,8 +383,8 @@ class AgentHarness:
         return ("reading, plus approved edits and commands" if getattr(self.chat_files, "editing", False)
                 else "read-only browsing")
 
-    def turn(self, owner, sid, text, revision, key):
-        return process_turn(self.store, owner, sid, text, revision, key)
+    def turn(self, owner, sid, text, revision, key, remote=False):
+        return process_turn(self.store, owner, sid, text, revision, key, remote=remote)
 
     def decide(self, owner, sid, action, revision, key):
         return decide_action(self.store, owner, sid, action, revision, key)
@@ -417,10 +518,10 @@ class AgentHarness:
         consume_step(state, self.max_tool_steps)
         # The policy stays "confirm" when a mode grants the call, so recovery and failure handling still
         # treat its outcome as an external effect.
-        granted = standing_approval(state, proposal)
+        granted = standing_approval(state, proposal, self.auto_tools)
         if granted and granted != "read":
             proposal["approval"] = granted
-        elif not granted and (upgrade := upgrade_mode(state, proposal)):
+        elif not granted and (upgrade := upgrade_mode(state, proposal, self.auto_tools)):
             # A display hint for clients offering "allow and stop asking"; approval still needs a person.
             proposal["upgrade"] = upgrade
         state["pending"] = proposal
@@ -515,6 +616,7 @@ class AgentHarness:
                 if self.exporter:
                     span = self.exporter.submit(state, "tool_started")
                 attempted = True
+                checkpoint = self._before_edit(owner, state, call)
                 if hasattr(registry, "invoke_with_progress"):
                     reporting = Lock()
                     def progress(child, phase):
@@ -531,6 +633,7 @@ class AgentHarness:
                         result = registry.invoke_with_progress(tool, call["arguments"], progress)
                 else:
                     result = registry.invoke(tool, call["arguments"])
+                self._after_edit(state, call, checkpoint, result)
                 result, artifacts = extract_artifacts(result, call["id"])
                 if artifacts:
                     state.setdefault("artifacts", []).extend(result["artifacts"])

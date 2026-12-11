@@ -48,7 +48,7 @@ def install_telephony(app, harness):
             cmd = request.query_params.get("turn")
             if cmd and form.get("SpeechResult"):
                 revision = int(request.query_params.get("revision", "-1"))
-                await asyncio.to_thread(harness.turn, "local", sid, form["SpeechResult"], revision, "call-" + cmd)
+                await asyncio.to_thread(harness.turn, "local", sid, form["SpeechResult"], revision, "call-" + cmd, True)
                 response.pause(length=1)
                 response.redirect(url + "?poll=1")
             elif query == "poll=1" and state["status"] in {"queued", "approved", "executing"}:

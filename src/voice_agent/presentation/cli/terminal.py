@@ -72,6 +72,9 @@ COMMANDS = {
     "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
     "/cost, /context": "Show tokens, cost, the context gauge, budgets and provider credit.",
     "/web": "Open this session in the web workspace, already signed in.",
+    "/verify [URL]": "Run the configured checks in the sandbox, or check a web page in the test browser.",
+    "/checkpoints": "List the requests whose file edits can be rewound.",
+    "/rewind [N]": "Restore files edited by Novex to how they were before request N (default: the latest).",
     "/memory": "Show what this session remembers: its compaction summary, project instruction files and saved preferences.",
     "/thinking [off | summary | full | last]": "Choose how model thinking is shown, or show the last thought (Ctrl+O).",
     "/budget [raise]": "Show the usage budget, or allow another budget's worth after a pause.",
@@ -551,7 +554,8 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     continue
                 if text == "/web":
                     from .local_launch import LOCAL_URL, open_in_browser
-                    url, opened = open_in_browser(request, getattr(request, "base", LOCAL_URL), state["id"])
+                    url, opened = open_in_browser(request, getattr(request, "base", LOCAL_URL), state["id"],
+                                                  public=getattr(request, "public", None))
                     print("Opened this session in your browser, signed in." if opened else
                           f"Open this link within two minutes (it works once): {url}")
                     continue
@@ -779,6 +783,21 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 if text == "/compact":
                     observe(request(path + "/compact", body), "context_compacted")
                     continue
+                if command in {"/checkpoints", "/rewind"}:
+                    turns = request(path + "/checkpoints")
+                    if command == "/checkpoints" or not turns:
+                        if not turns:
+                            print("No file edits to rewind in this session. Shell commands are not tracked; use git for those.")
+                        for row in turns:
+                            files = ", ".join(f"{f['path']} ({f['change']})" for f in row["files"])
+                            print(f"Request {row['turn']}: {terminal_text(row['prompt'])}\n  {terminal_text(files)}")
+                        if turns:
+                            print("Type /rewind N to restore the files to how they were before request N.")
+                        continue
+                    target = int(arg) if arg.isdigit() else turns[-1]["turn"]
+                    observe(request(path + "/rewind", {**body, "turn": target}), "files_rewound")
+                    print(f"Files restored to how they were before request {target}.")
+                    continue
                 if text == "/end":
                     observe(request(path + "/end", body))
                     break
@@ -801,11 +820,11 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         text = "Review this Git diff and report issues:\n" + diff
                     elif text.startswith("//"):
                         text = text[1:]
-                    elif text.startswith("/") and not text.startswith("/tool ") and command != "/repo":
+                    elif text.startswith("/") and not text.startswith("/tool ") and command not in {"/repo", "/verify"}:
                         print("Unknown command or arguments. Use /help, or // to send a literal slash.", file=sys.stderr)
                         continue
                     sid = path.rsplit("/", 1)[-1]
-                    if command in {"/tool", "/repo"}:
+                    if command in {"/tool", "/repo", "/verify"}:
                         payload = text
                     else:
                         payload = workspace.compose(sid, text)

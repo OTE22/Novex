@@ -101,6 +101,16 @@ function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy
     </div>
   </form>;
 }
+function ArtifactImage({sid, artifact}) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    let live = true;
+    ws.artifactPreview(sid, artifact).then(u => live && setUrl(u)).catch(() => {});
+    return () => { live = false; };
+  }, [sid, artifact.id]);
+  return url ? <figure className="artifact-image"><img src={url} alt={"Screenshot " + artifact.name}/>
+    <figcaption>{artifact.name}</figcaption></figure> : null;
+}
 function Transcript({session, replay, onAction, conversation, progress, thought}) {
   const stick = useRef(true);
   const log = useRef(null);
@@ -121,6 +131,7 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     {!replay && <TurnSummary session={session}/>}
     {["failed","uncertain"].includes(session.status) || (session.direct && session.status === "done") ?
       <div className="result-note">{session.message}</div> : null}
+    {session.artifacts?.filter(ws.isImage).map(a => <ArtifactImage key={"img" + a.id} sid={session.id} artifact={a}/>)}
     {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
       <ArrowDownToLine size={16}/>Download {a.name}</button>)}
     {!replay && session.status === "awaiting_approval" && <ApprovalCard session={session} onAction={onAction}/>}

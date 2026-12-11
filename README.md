@@ -27,6 +27,29 @@ You sign the browser in once, not on every visit:
 
 The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites cannot send it (`SameSite=Strict`), and it is HTTPS-only when the service is reached over HTTPS. Any change sent with the cookie must come from the workspace's own origin. Opening the workspace renews the cookie. **Sign out** in the Workspace panel clears it. Changing `VOICE_AGENT_TOKEN` signs out every browser at once, because cookies are signed with a key derived from that token. A cookie from `VOICE_AGENT_VIEWER_TOKEN` stays read-only and cannot create sign-in links. Scripts and the terminal still send the bearer token in an `Authorization` header.
 
+### Open Novex at your own domain
+
+`novex web` opens `http://127.0.0.1:8765` until you tell Novex its public address. After you set up a tunnel (see [step 5 of Connect WhatsApp](#5-give-novex-a-public-https-address)), add this line to `.env` and restart the service:
+
+```
+VOICE_AGENT_PUBLIC_URL=https://novex.example.com
+```
+
+`novex web` and `/web` then open sign-in links on that address, so the same link works on your phone. The value must be an HTTPS origin with no path. Run `novex doctor` to check the address from outside. It reports whether the site is reachable, whether Cloudflare Access protects it, whether the API docs are hidden and the API requires sign-in, and whether `/hooks/*` bypasses Access so Meta and Telegram can still reach it.
+
+Requests that arrive through the public address are treated as remote:
+
+| | From this PC (`127.0.0.1`) | Through the public address |
+|---|---|---|
+| Host names accepted | loopback names | only the `VOICE_AGENT_PUBLIC_URL` host; others get `421` |
+| `/docs`, `/redoc`, `/openapi.json` | available | `404` |
+| Auto mode and accept-edits | apply as configured | every action that is not a read waits for your approval |
+| Security headers | CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` | the same, plus HSTS |
+
+WhatsApp, Telegram, phone calls and speech through the public address are also remote turns. The service still listens only on `127.0.0.1`; the tunnel is what carries public traffic to it.
+
+### Use the workspace
+
 Open **http://127.0.0.1:8765/** and sign in as above. On a phone, use the sidebar button in the upper left. Choose **New chat** or resume a conversation from the sidebar. **Enter** sends a message and **Shift+Enter** inserts a new line. **Ctrl+K** or **⌘K** searches your chats.
 
 The model menu at the top opens **Runtime configuration**. Choose a provider, enter its API key if required, and select **Use model**. In the composer, the microphone starts voice input and the sliders open voice settings. **Activity** opens session events, replay, tools and evaluation reports. Tool approvals appear directly in the conversation.
@@ -160,6 +183,188 @@ Add an entry under `servers` for each trusted MCP server and grant individual to
 
 The tool name exposed to the model is `server__tool`. For a direct call, enter `/tool work__list_calendars {}` in the TUI, replacing the example arguments with the schema returned by your connector. Approval applies to the exact pending arguments and revision. A correction supersedes a pending proposal. If a confirmed write loses its response, the harness records an uncertain outcome for reconciliation at the provider.
 
+## Connect WhatsApp
+
+Novex can answer you on WhatsApp in the same session you use in the terminal and the web UI. Messages from all three land in one conversation, with one context %. All setup happens in `.env`, in your Novex profile and on Meta's developer website **on a computer**. The WhatsApp app on your phone has no settings for this. It only receives a verification code and sends messages.
+
+```
+WhatsApp ─▶ Meta ─▶ public HTTPS address ─▶ tunnel ─▶ Novex on your PC ─▶ model + tools + your files
+   ▲                                                       │
+   └─────────────────── reply via Meta ◀───────────────────┘
+```
+
+1. Meta sends your message to `https://YOUR-ADDRESS/hooks/whatsapp`.
+2. Novex checks Meta's signature and that the message comes from **your** number. Other senders are ignored.
+3. The agent runs in the linked session and sends its answer back through Meta's API.
+
+### 1. Register as a Meta developer
+
+The **Create App** button appears only after this one-time step.
+
+1. On a computer, open [developers.facebook.com](https://developers.facebook.com) and log in with a Facebook account. Meta requires one for WhatsApp API access.
+2. Click **Get Started** at the top right. Accept the terms, verify the account with the SMS or email code, choose **Developer** and click **Complete registration**.
+
+### 2. Create the app and collect its values
+
+1. Open [developers.facebook.com/apps](https://developers.facebook.com/apps) and click **Create App**.
+2. Choose the **Connect with customers through WhatsApp** use case, or **Other** → **Business**. Create a business portfolio with any name if Meta asks for one.
+3. Open **WhatsApp → API Setup** in the left sidebar. In newer layouts it's under **Use cases** → WhatsApp → **Customize**. Note these values:
+   - the **temporary access token**, which expires after 24 hours;
+   - the **Phone number ID**, which is not the phone number itself;
+   - the **test number** Meta gives you.
+4. Under **To**, add your own WhatsApp number and type in the code WhatsApp sends you. The test number can message only the numbers you add here.
+5. Open **App settings → Basic** and copy the **App secret**.
+
+| Symptom | Fix |
+|---|---|
+| Only documentation and **Get Started** appear | Finish step 1 |
+| The page is on a phone browser | Use a computer or the browser's **Desktop site** mode |
+| Meta says the account can't create apps | Add a phone number to the Facebook account, wait a day and retry |
+
+### 3. Add the values to `.env`
+
+Put them in the Git-ignored `.env` file in the repository root. Never paste them into a chat, a ticket or a commit.
+
+```
+WHATSAPP_TOKEN=<access token>
+WHATSAPP_PHONE_ID=<phone number ID>
+WHATSAPP_APP_SECRET=<app secret>
+WHATSAPP_VERIFY_TOKEN=<a long random string you choose>
+WHATSAPP_GRAPH_VERSION=v23.0
+```
+
+Use the Graph API version shown in the sample request on **API Setup**, including the `v`. If any of the five values is missing, the service refuses to start and its log names the missing one.
+
+### 4. Link your number to a session
+
+Find the session ID with `novex list`, or with `/status` in the terminal. Then add `channels` to your profile, for example `config/novex-local.json`:
+
+```json
+"channels": {
+  "whatsapp": {"sender": "9617XXXXXXX", "session": "SESSION_ID"}
+}
+```
+
+`sender` is **your** WhatsApp number in international format, with no `+` and no spaces. Restart the service:
+
+```powershell
+Get-NetTCPConnection -LocalPort 8765 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
+novex web
+```
+
+Check the verify route locally. It should print `12345`:
+
+```powershell
+$v = (Select-String -Path .env -Pattern '^WHATSAPP_VERIFY_TOKEN=(.*)').Matches.Groups[1].Value
+curl.exe "http://127.0.0.1:8765/hooks/whatsapp?hub.mode=subscribe&hub.verify_token=$v&hub.challenge=12345"
+```
+
+A 404 means the service didn't load `channels`, so restart it. A 403 means the verify token doesn't match `.env`.
+
+### 5. Give Novex a public HTTPS address
+
+Meta must reach the service over HTTPS. A Cloudflare tunnel connects outward from your PC, so your router needs no open ports.
+
+**Quick test, no domain.** Run `winget install Cloudflare.cloudflared`, then `cloudflared tunnel --url http://127.0.0.1:8765`, and keep that window open. It prints a `https://….trycloudflare.com` address. The address changes every time cloudflared restarts, and you then have to save the new one at Meta.
+
+**With your own domain (recommended).** You get a permanent address such as `https://novex.example.com`, the webhook survives reboots, and you can open the web UI from your phone.
+
+1. Add the domain to Cloudflare's free plan and set the two Cloudflare nameservers at your registrar. Wait until the domain shows **Active**.
+2. In Cloudflare **Zero Trust → Networks → Tunnels**, click **Create a tunnel** and choose **Cloudflared**. Run the `cloudflared.exe service install …` command it shows in an Administrator PowerShell, so the tunnel starts with Windows.
+3. Add a **Public hostname**: subdomain `novex`, your domain, service **HTTP** `127.0.0.1:8765`.
+4. Add `VOICE_AGENT_PUBLIC_URL=https://novex.example.com` to `.env` and restart the service, so `novex web` opens that address. See [Open Novex at your own domain](#open-novex-at-your-own-domain).
+5. Open `https://novex.example.com`, sign in once and send a test message. If you see "Cross-origin request refused", the forwarded HTTPS headers aren't reaching Novex. See the [operations guide](docs/runbooks/operations.md#service-deployment).
+
+### 6. Register the webhook at Meta
+
+In **WhatsApp → Configuration → Webhook**:
+
+1. Set **Callback URL** to `https://YOUR-ADDRESS/hooks/whatsapp`.
+2. Set **Verify token** to the same value as `WHATSAPP_VERIFY_TOKEN`.
+3. Click **Verify and save**.
+4. Under **Webhook fields**, **subscribe to `messages`**. Without it, nothing arrives.
+
+### 7. Test it
+
+1. Save the test number as a contact on your phone and send it **hi**. You must write first, because Meta lets a business reply only within 24 hours of your last message.
+2. Novex replies on WhatsApp. `novex web SESSION_ID` opens the same conversation in the browser.
+3. Try `read the README and summarize it`, which uses the shared workspace folder, and `/repo`, which shows the folder.
+4. An action that needs approval arrives as the tool, its arguments and `/approve N or /cancel N`. Reply with one of them. Decisions are accepted only as typed text, never from voice notes.
+5. With `DEEPGRAM_API_KEY` set, voice notes up to 8 MiB become typed turns.
+
+| Symptom | Likely cause |
+|---|---|
+| Meta can't validate the callback URL | The tunnel is down, the URL doesn't end in `/hooks/whatsapp`, or the verify token is different |
+| Nothing reaches Novex | `messages` isn't subscribed, or `sender` has a `+` or the wrong number |
+| Novex receives the message but WhatsApp gets no reply | The 24-hour token expired or the Phone number ID is wrong; `.voice-agent\service.log` shows `Delivery to whatsapp deferred` |
+| The service doesn't start | The log names the missing `WHATSAPP_*` value |
+
+### Keep it safe and running
+
+- A public address makes the whole service reachable from the internet. The API still needs your token, browsers sign in once, and webhooks must carry Meta's signature. Use a long random `VOICE_AGENT_TOKEN` (32 or more characters). Close a quick tunnel when you finish testing.
+- With a domain, you can protect the hostname with Cloudflare **Zero Trust → Access**, for example with an email one-time code. Add a **Bypass** rule for `/hooks/whatsapp` and `/hooks/telegram`, or Meta and Telegram can't reach Novex. `novex doctor` checks both.
+- For lasting use, replace the 24-hour token with a permanent **System User** token from Meta Business settings.
+- If a device is lost, rotate `VOICE_AGENT_TOKEN` and restart to sign out every browser.
+- Novex runs on your PC, so WhatsApp gets no answers while it's off or asleep. For 24/7 service, run Novex on a server and point the same domain at it.
+
+Telegram works the same way with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` and `https://YOUR-ADDRESS/hooks/telegram`. See the [operations guide](docs/runbooks/operations.md#telegram-and-whatsapp).
+
+## Test changes safely
+
+Novex has three tools for checking its own work, like the checks Claude Code and Codex run. [`examples/browser-testing.json`](examples/browser-testing.json) turns all three on for this repository. Copy the parts you need into your agent JSON.
+
+### Run checks in a sandbox: `/verify`
+
+Add a `verify` block to give Novex the `repo__verify` tool:
+
+```json
+"verify": {
+  "image": "python:3.12-slim",
+  "setup": ["pip install --no-cache-dir uv==0.11.19", "uv sync --frozen --no-install-project"],
+  "setup_files": ["pyproject.toml", "uv.lock"],
+  "commands": {"unit": "PYTHONPATH=src uv run --frozen --no-sync python -m pytest -q tests/unit"},
+  "timeout_seconds": 900
+}
+```
+
+Each check copies the shared folder into a fresh Docker container. Novex can also apply its proposed edits to that copy first, to test a change before writing it to your files. Your folder is never touched. The container:
+
+- has no network (`--network none`), drops all Linux capabilities and runs with memory, CPU and process limits;
+- never sees `.env`, keys and certificates, `.git`, `node_modules`, `.venv` or links;
+- is removed when the check finishes or times out.
+
+Checks run from `/work`, a copy of the folder. The example profile also installs git and the project itself, so tests that start the CLI work. `setup` runs once with the network on to build a cached image, `novex-verify:<hash>`. The hash covers the image, the setup commands and the `setup_files`, so the image is rebuilt only when the lock file changes. The first run downloads and installs everything; later runs start in seconds.
+
+Type `/verify` to run every configured check and get a report of what passed and failed. Because the copy is thrown away, `repo__verify` counts as a read and runs in every mode, including plan mode. Docker Desktop must be running; Novex refuses the check rather than running it on your PC.
+
+### Undo file edits: `/checkpoints` and `/rewind`
+
+Before Novex writes or edits a file in the shared folder, it saves the file's previous contents under the data directory. `/checkpoints` lists the requests that changed files. `/rewind` restores every file changed since the latest request, and `/rewind N` goes back to how the files were before request N. A file Novex created is deleted again. The web UI shows the same list under **Activity → File checkpoints**, with a **Rewind** button for each request.
+
+Rewind refuses, and changes nothing, if a file was changed outside Novex after its edit. It also waits while a turn is running. Commands run with `repo__shell` are not tracked; use git for those.
+
+### Test web pages in a browser: `/verify URL`
+
+Two local MCP servers give Novex a headless Chrome:
+
+| Server | What Novex can do |
+|---|---|
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) `@playwright/mcp@0.0.87` | open pages, click, type and fill forms using the accessibility tree; read console messages and network requests; take PNG screenshots |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) `chrome-devtools-mcp@1.16.0` | everything above, plus performance traces and insights, Lighthouse audits, CSS inspection and device emulation |
+
+A server with `command` instead of `url` runs on your PC over stdio. It starts on first use and stays running. Each one runs in its own folder under the data directory, so a screenshot or trace it saves can't land in your project. Screenshots appear as images in the conversation.
+
+Type `/verify http://127.0.0.1:3000` to have Novex open the page, take a snapshot and a screenshot, read the console and network requests, and report what is broken.
+
+Reads such as snapshots, screenshots and console messages always run. Actions such as navigating and clicking wait for approval, unless they are listed in the server's `auto_mode` and you are in auto mode. `browser_evaluate`, which runs JavaScript in the page, always asks. The DevTools server starts with `--no-javascript-evaluation` and `--no-file-navigations`, and both servers use a fresh profile each time (`--isolated`), so they never see your own logins. Through a public address, every action still asks.
+
+Node.js 20 or newer and Chrome must be installed. Download the servers once before the first use, so the first call doesn't time out:
+
+```powershell
+npx -y @playwright/mcp@0.0.87 --version
+npx -y chrome-devtools-mcp@1.16.0 --version
+```
+
 ## Reuse the harness for another agent
 
 Each running service hosts one agent configuration. Its optional `name` field defaults to `Novex` and supplies the name used in conversation, voice, the terminal and the dashboard. The CLI, TUI and web UI submit turns to its session API. Linked chat webhooks and voice adapters submit turns to the same `AgentHarness`. Open the same session ID from a second interface to resume its history and pending approvals.
@@ -280,10 +485,11 @@ To add a client to an existing agent, submit authenticated turns to `POST /sessi
 | Storage and memory | SQLite under `.voice-agent/` by default. Set `VOICE_AGENT_DATABASE_URL` for PostgreSQL and `VOICE_AGENT_REDIS_URL` for Redis. Authenticated `/memory` endpoints manage durable user preferences. Context compaction preserves recent exchanges and keeps tool-call/result pairs together. |
 | Voice | The browser shows the microphone waveform and interim transcript, submits finalized turns and interrupts playback on detected speech. Browser speech support varies. With `DEEPGRAM_API_KEY`, mono PCM streams through an authenticated WebSocket for STT and English synthesized audio streams back over HTTP. Configure `VOICE_AGENT_STT_MODEL` and `VOICE_AGENT_TTS_MODEL` as needed. Browser speech synthesis handles Arabic replies. An optional native speech-to-speech bridge delegates actions to the same harness. |
 | Skills and delegation | Set `skills_dir` to an operator-controlled folder of `name/SKILL.md` files. Enable `delegation: true` to run up to three independent read-only research objectives in parallel. Each assistant can make `delegation_reads` authorized reads (default 1, at most 8), including reads of the shared folder, and then answers without tools. A failed assistant reports its own error while the others still return evidence. Delegation is a read, so it runs in every mode, including plan mode. |
+| Verification | `repo__verify` runs configured checks on a copy of the shared folder in a Docker container with no network; see [Test changes safely](#test-changes-safely). File edits are checkpointed and `/rewind` restores them. Playwright and Chrome DevTools MCP servers give the agent a headless browser for `/verify URL`. |
 | Sandboxes | Run the [separate MCP worker](src/voice_agent/infrastructure/sandbox/server.py) in Docker or Modal mode. Configure its `run_python` tool as `confirm`. Local and remote workers have network restrictions, timeouts, resource limits and cleanup. |
-| Channels | The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |
+| Channels | [Connect WhatsApp](#connect-whatsapp) walks through setup step by step. The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |
 | Evaluation | Run `uv run --frozen pytest -q` and `uv run python -m voice_agent.evaluation evals/regression/offline.json`. The opt-in Docker evaluation checks pending, cancelled and approved requests and grades the worker’s exit code and stdout. Reports support baseline comparison and metadata-only Opik export. [Run the sandbox evaluation](docs/runbooks/operations.md#verify-approval-and-python-execution) |
-| Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Browsers sign in once and keep a 30-day signed HttpOnly cookie; see [Web sign-in](#web-sign-in). Run one service owner per data directory or database. Use TLS at ingress for remote access. |
+| Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Browsers sign in once and keep a 30-day signed HttpOnly cookie; see [Web sign-in](#web-sign-in). `VOICE_AGENT_PUBLIC_URL` names the public HTTPS address; requests through it get a host allowlist, hidden API docs, security headers and approval for every action that is not a read. See [Open Novex at your own domain](#open-novex-at-your-own-domain). Run one service owner per data directory or database. Use TLS at ingress for remote access. |
 
 ## Design and evidence
 

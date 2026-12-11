@@ -230,6 +230,12 @@ export async function act(session, action) {
   apply(result);
   if (ending && state.session?.id === session.id) voice.reset();
 }
+export async function rewind(session, turn) {
+  if (state.session?.id !== session.id || state.session.revision !== session.revision || state.replay) {
+    throw Error("This conversation changed. Check its current state before continuing.");
+  }
+  apply(await command("/sessions/" + session.id + "/rewind", {turn, revision: session.revision}));
+}
 export async function toggleReplay() {
   const session = state.session;
   if (!session) return;
@@ -260,6 +266,18 @@ export async function saveKey(provider, key) {
   const attempt = loginAttempt;
   await api("/configuration/providers/" + encodeURIComponent(provider) + "/key", {key}, "PUT");
   if (attempt === loginAttempt) update({providers: state.providers.map(p => p.id === provider ? {...p, ready: true} : p)});
+}
+const previews = new Map();
+export const isImage = artifact => /\.(png|jpe?g|webp)$/i.test(artifact?.name || "");
+export async function artifactPreview(sid, artifact) {
+  const key = sid + "/" + artifact.id;
+  if (!previews.has(key)) {
+    previews.set(key, fetch("/sessions/" + sid + "/artifacts/" + encodeURIComponent(artifact.id), {headers: auth(), redirect: "error"})
+      .then(r => { if (!r.ok) throw Error("Screenshot unavailable."); return r.blob(); })
+      .then(blob => URL.createObjectURL(blob.type ? blob : new Blob([blob], {type: "image/png"})))
+      .catch(e => { previews.delete(key); throw e; }));
+  }
+  return previews.get(key);
 }
 export async function downloadArtifact(sid, artifact) {
   const response = await fetch("/sessions/" + sid + "/artifacts/" + encodeURIComponent(artifact.id),

@@ -246,3 +246,14 @@ summary { cursor: pointer; }
 .memory-panel .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; text-align: right; }
 .memory-summary { white-space: pre-wrap; font-size: 12.5px; line-height: 1.45; max-height: 320px; overflow: auto;
   background: var(--surface-2, rgba(127,127,127,.08)); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+
+.checkpoints { display: grid; gap: 10px; }
+.checkpoint { border: 1px solid var(--line, #e5e5e5); border-radius: 10px; padding: 10px 12px; }
+.checkpoint p { display: flex; gap: 8px; margin: 0 0 6px; }
+.checkpoint p span { color: var(--muted, #666); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checkpoint ul { margin: 0 0 8px; padding-left: 18px; }
+.checkpoint small { color: var(--muted, #666); }
+
+.artifact-image { margin: 8px 0; }
+.artifact-image img { max-width: 100%; border: 1px solid var(--line, #e5e5e5); border-radius: 10px; display: block; }
+.artifact-image figcaption { font-size: 12px; color: var(--muted, #666); margin-top: 4px; }

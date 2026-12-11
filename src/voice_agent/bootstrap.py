@@ -19,6 +19,7 @@ from voice_agent.infrastructure.persistence.sessions import SessionStore
 def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, credential_dir=None) -> AgentHarness:
     """Create a headless agent with its own store and config-relative skills."""
     registry = EverydayRegistry(config.servers) if config.everyday_tools else MCPRegistry(config.servers)
+    auto_tools, stdio = registry.auto_tools, registry.stdio
     catalog = ProviderCatalog(config.providers, credential_dir)
     selections = [config.model, *config.fallbacks] if config.model is not None else []
     if config.fallbacks and not selections:
@@ -40,10 +41,12 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     if config.workspace_folder:
         # Fail at startup on a missing or unusable folder rather than on each new session.
         workspace = chat_files.select(str((Path(config_dir) / config.workspace_folder).resolve()))["path"]
-    return AgentHarness(SessionStore(database), registry, model, skills, name=config.name,
-                        chat_files=chat_files, workspace_folder=workspace,
-                        max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
-                        budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
+    harness = AgentHarness(SessionStore(database), registry, model, skills, name=config.name,
+                           chat_files=chat_files, workspace_folder=workspace,
+                           max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
+                           budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
+    harness.auto_tools, harness.mcp_stdio = auto_tools, stdio
+    return harness
 
 
 def build_harness(directory, config_path=None):
@@ -55,7 +58,16 @@ def build_harness(directory, config_path=None):
     harness = build_agent(config, database=os.environ.get("VOICE_AGENT_DATABASE_URL") or root / "harness.sqlite3",
                           config_dir=path.parent if path else root, credential_dir=root / "provider-keys")
     harness.report_dir = root / "evaluations"
+    if harness.mcp_stdio:
+        harness.mcp_stdio.workdir = root / "mcp"
     harness.session_dir = root / "sessions"
+    if harness.chat_files and getattr(harness.chat_files, "editing", False):
+        from voice_agent.infrastructure.checkpoints import FileCheckpoints
+        harness.checkpoints = FileCheckpoints(root / "checkpoints")
+    if config.verify:
+        from voice_agent.infrastructure.verification import DockerVerifier
+        harness.chat_files = type("VerifiedChatFiles", (harness.chat_files,),
+                                  {"verifier": DockerVerifier(config.verify, root / "verify")})
     harness.profile = {**harness.model.settings(),
                        "max_tool_steps":config.max_tool_steps,
                        "servers": sorted(config.servers), "delegation":config.delegation,

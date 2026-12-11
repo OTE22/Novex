@@ -1,0 +1,95 @@
+{
+  "name": "Novex",
+  "chat_file_browsing": true,
+  "chat_file_editing": true,
+  "workspace_folder": "..",
+  "verify": {
+    "image": "python:3.12-slim",
+    "setup": [
+      "apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*",
+      "pip install --no-cache-dir uv==0.11.19",
+      "uv sync --frozen --no-install-project",
+      "uv pip install hatchling"
+    ],
+    "setup_files": ["pyproject.toml", "uv.lock"],
+    "commands": {
+      "unit": "uv pip install --offline --no-deps --no-build-isolation --quiet . && uv run --frozen --no-sync python -m pytest -q -p no:cacheprovider tests/unit",
+      "test": "uv pip install --offline --no-deps --no-build-isolation --quiet . && uv run --frozen --no-sync python -m pytest -q -p no:cacheprovider tests"
+    },
+    "timeout_seconds": 900,
+    "memory_mb": 4096,
+    "cpus": 4
+  },
+  "servers": {
+    "browser": {
+      "command": ["npx", "-y", "@playwright/mcp@0.0.87", "--headless", "--isolated", "--browser", "chrome"],
+      "tool_timeout_seconds": 90,
+      "tools": {
+        "browser_snapshot": "read",
+        "browser_take_screenshot": "read",
+        "browser_console_messages": "read",
+        "browser_network_requests": "read",
+        "browser_network_request": "read",
+        "browser_find": "read",
+        "browser_wait_for": "read",
+        "browser_navigate": "confirm",
+        "browser_navigate_back": "confirm",
+        "browser_click": "confirm",
+        "browser_type": "confirm",
+        "browser_fill_form": "confirm",
+        "browser_press_key": "confirm",
+        "browser_select_option": "confirm",
+        "browser_hover": "confirm",
+        "browser_resize": "confirm",
+        "browser_tabs": "confirm",
+        "browser_handle_dialog": "confirm",
+        "browser_close": "confirm",
+        "browser_evaluate": "confirm"
+      },
+      "auto_mode": [
+        "browser_navigate", "browser_navigate_back", "browser_click", "browser_type", "browser_fill_form",
+        "browser_press_key", "browser_select_option", "browser_hover", "browser_resize", "browser_tabs",
+        "browser_handle_dialog", "browser_close"
+      ]
+    },
+    "devtools": {
+      "command": ["npx", "-y", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated", "--no-usage-statistics",
+                  "--no-performance-crux", "--no-page-id-routing", "--no-javascript-evaluation",
+                  "--no-file-navigations", "--screenshotFormat", "jpeg", "--screenshotMaxWidth", "1280"],
+      "tool_timeout_seconds": 180,
+      "tools": {
+        "list_pages": "read",
+        "take_snapshot": "read",
+        "take_screenshot": "read",
+        "list_console_messages": "read",
+        "get_console_message": "read",
+        "list_network_requests": "read",
+        "get_network_request": "read",
+        "get_css_styles": "read",
+        "performance_analyze_insight": "read",
+        "wait_for": "read",
+        "new_page": "confirm",
+        "navigate_page": "confirm",
+        "select_page": "confirm",
+        "close_page": "confirm",
+        "click": "confirm",
+        "fill": "confirm",
+        "fill_form": "confirm",
+        "hover": "confirm",
+        "press_key": "confirm",
+        "type_text": "confirm",
+        "resize_page": "confirm",
+        "emulate": "confirm",
+        "handle_dialog": "confirm",
+        "performance_start_trace": "confirm",
+        "performance_stop_trace": "confirm",
+        "lighthouse_audit": "confirm"
+      },
+      "auto_mode": [
+        "new_page", "navigate_page", "select_page", "close_page", "click", "fill", "fill_form", "hover",
+        "press_key", "type_text", "resize_page", "emulate", "handle_dialog", "performance_start_trace",
+        "performance_stop_trace", "lighthouse_audit"
+      ]
+    }
+  }
+}
