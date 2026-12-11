@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
+from .local_launch import LOCAL_URL, client_settings, ensure_local_service, installed_checkout, open_in_browser
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -22,18 +23,24 @@ class NoRedirect(HTTPRedirectHandler):
 
 def parser():
     prog = "voice-agent" if Path(sys.argv[0]).stem.lower() == "voice-agent" else "novex"
-    root = argparse.ArgumentParser(prog=prog, description=__doc__)
+    root = argparse.ArgumentParser(prog=prog, description=__doc__ + " Run without arguments to open the terminal.")
     sub = root.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="serve the local API and agent worker")
     serve.add_argument("--data", default=".voice-agent")
     serve.add_argument("--config", default=os.environ.get("VOICE_AGENT_CONFIG"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--no-access-log", action="store_true", help="omit routine HTTP requests from the service log")
     tui = sub.add_parser("tui", help="enter the interactive terminal")
     tui.add_argument("--session")
     tui.add_argument("--timezone", default="UTC")
+    tui.add_argument("--no-share", action="store_true",
+                     help="do not share the launch folder for read-only browsing in a new local session")
     resume = sub.add_parser("resume", help="open an existing session in the interactive terminal")
     resume.add_argument("session", help=f"session ID from {prog} list")
+    web = sub.add_parser("web", help="open the web workspace already signed in (single-use link)")
+    web.add_argument("session", nargs="?", help="session ID to open")
+    web.add_argument("--print", action="store_true", help="print the two-minute sign-in link instead of opening it")
     sub.add_parser("tools", help="discover authorized external tools")
     sub.add_parser("skills", help="list the skills loaded by the server")
     models = sub.add_parser("models", help="list providers or discover models and published prices")
@@ -205,7 +212,8 @@ def execute_prompt(request, args):
 
 def main(argv=None):
     root = parser()
-    args = root.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    args = root.parse_args(arguments or ["tui"])
     if args.command == "help":
         if args.topic:
             root.parse_args([args.topic, "--help"])
@@ -224,7 +232,10 @@ def main(argv=None):
             print(f"Register-ArgumentCompleter -Native -CommandName {root.prog} -ScriptBlock {{ param($wordToComplete) "
                   f"'{words}'.Split(' ') | Where-Object {{ $_.StartsWith($wordToComplete) }} }}")
         return
-    token = os.environ.get("VOICE_AGENT_TOKEN", "")
+    checkout = installed_checkout()
+    base, token = client_settings(checkout)
+    if args.command == "serve":
+        token = os.environ.get("VOICE_AGENT_TOKEN")
     if not token:
         sys.exit("Set VOICE_AGENT_TOKEN to a random credential shared by server and client.")
     if args.command == "serve":
@@ -232,9 +243,9 @@ def main(argv=None):
         from voice_agent.main import create_service
 
         app = create_service(args.data, args.config)
-        uvicorn.run(app, host=args.host, port=args.port, ws_max_size=65536, ws_max_queue=8)
+        uvicorn.run(app, host=args.host, port=args.port, ws_max_size=65536, ws_max_queue=8,
+                    access_log=not args.no_access_log)
         return
-    base = os.environ.get("VOICE_AGENT_URL", "http://127.0.0.1:8765").rstrip("/")
     url = urlsplit(base)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}):
         sys.exit("Use HTTPS for a remote server or HTTP on loopback.")
@@ -255,10 +266,23 @@ def main(argv=None):
             hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""
             raise RuntimeError(f"Service unavailable: {exc}.{hint}") from exc
 
+    request_json.base = base
     try:
-        if args.command in {"tui", "resume"}:
+        if args.command == "web":
+            if base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            url, opened = open_in_browser(request_json, base, args.session, not args.print)
+            print(f"Opened {base} in your browser; it stays signed in for 30 days." if opened else
+                  f"Open this link within two minutes (it works once):\n{url}")
+        elif args.command in {"tui", "resume"}:
             from voice_agent.presentation.cli.terminal import run_terminal
-            run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"))
+            if not arguments and base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            # Like a coding assistant, a new local session starts with the launch folder shared read-only.
+            # The service resolves the path on its own computer, so only a loopback service receives it.
+            share = (Path.cwd() if args.command == "tui" and base == LOCAL_URL
+                     and not getattr(args, "no_share", False) else None)
+            run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"), share)
         elif args.command in {"exec", "e", "review", "sandbox"}:
             execute_prompt(request_json, args)
         elif args.command == "models":

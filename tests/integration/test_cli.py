@@ -7,6 +7,7 @@ from time import monotonic
 from tests.conftest import serve
 from voice_agent.bootstrap import build_harness
 from voice_agent.presentation.api import create_app
+from voice_agent.presentation.cli import local_launch
 
 
 def test_cli_reads_external_tool_without_model(tmp_path, provider):
@@ -29,3 +30,39 @@ def test_cli_reads_external_tool_without_model(tmp_path, provider):
                 break
         assert cli("events", sid)[-1]["kind"] == "tool_completed"
     assert calls == [("read", "Monday")]
+
+
+def test_bare_command_from_another_directory(tmp_path):
+    harness = build_harness(tmp_path / "service")
+    token = "n" * 32
+    (tmp_path / ".env").write_text("VOICE_AGENT_TOKEN=wrong\nVOICE_AGENT_URL=http://127.0.0.1:1\n")
+    with serve(create_app(harness, {"local": token}, worker=False)) as base:
+        result = subprocess.run([sys.executable, "-I", "-m", "voice_agent.cli"], cwd=tmp_path,
+                                env={**os.environ, "VOICE_AGENT_URL": base, "VOICE_AGENT_TOKEN": token, "PYTHONIOENCODING": "utf-8"},
+                                input="\ufeff/exit\n".encode("utf-8"), capture_output=True, timeout=20, check=True)
+        assert b"Novex" in result.stdout and b"Type / for commands" in result.stdout
+        sessions = harness.sessions("local")
+        assert len(sessions) == 1 and sessions[0]["status"] == "ready"
+
+
+def test_launcher_credentials_stay_bound_to_configured_service(tmp_path, monkeypatch):
+    monkeypatch.delenv("VOICE_AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("VOICE_AGENT_URL", raising=False)
+    token = "n" * 32
+    (tmp_path / ".env").write_text("VOICE_AGENT_TOKEN=" + token)
+    assert local_launch.client_settings(tmp_path) == (local_launch.LOCAL_URL, token)
+    monkeypatch.setenv("VOICE_AGENT_URL", "https://remote.example")
+    assert local_launch.client_settings(tmp_path) == ("https://remote.example", None)
+
+
+def test_bare_launch_starts_once_after_loopback_probe_times_out(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+    connect = Mock(side_effect=[TimeoutError(), ConnectionRefusedError(), MagicMock(), MagicMock()])
+    monkeypatch.setattr(local_launch.socket, "create_connection", connect)
+    start = Mock()
+    monkeypatch.setattr(local_launch.subprocess, "Popen", start)
+    local_launch.ensure_local_service(tmp_path)
+    local_launch.ensure_local_service(tmp_path)
+    start.assert_called_once()
+    assert start.call_args.args[0][-2:] == ["serve", "--no-access-log"]
+    assert start.call_args.kwargs["cwd"] == tmp_path

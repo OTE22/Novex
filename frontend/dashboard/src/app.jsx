@@ -3,8 +3,9 @@ import {createRoot} from "react-dom/client";
 import Markdown from "react-markdown";
 import {Activity, ArrowDownToLine, ArrowUp, AudioLines, BookOpen, ChevronDown, ChevronUp,
   CircleUserRound, ClipboardList, Code2, CornerDownLeft, Feather, MessageSquare, Mic, PanelLeft,
-  PenLine, Search, Settings2, ShieldCheck, Square, Wrench, X} from "lucide-react";
+  PenLine, Search, Settings2, Square, Wrench, X} from "lucide-react";
 import {ConnectForm, Details, Dialog, ModelPanel, SearchChats, VoiceSettings} from "./panels.jsx";
+import {ApprovalCard, ModePicker, Thinking, ToolStep, TurnSummary, UsageFooter, Working, timeline} from "./agent.jsx";
 import * as ws from "./workspace.js";
 
 const mount = document.getElementById("root");
@@ -64,7 +65,7 @@ function Waveform({analyser}) {
   }, [analyser]);
   return <canvas ref={ref} width={180} height={24} aria-label="Microphone input level"/>;
 }
-function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy, cancel}) {
+function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy, cancel, session}) {
   useLayoutEffect(() => {
     if (input.current) {
       input.current.style.height = "auto";
@@ -77,10 +78,17 @@ function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
           e.preventDefault(); onSend();
         }
+        if (e.key === "Tab" && e.shiftKey && session) {
+          e.preventDefault();
+          const next = ws.MODES[(ws.MODES.indexOf(ws.modeOf(session)) + 1) % ws.MODES.length];
+          ws.setMode(session, next).catch(ws.warn);
+        }
+        if (e.key === "Escape" && cancel && !draft) { e.preventDefault(); cancel(); }
       }}/>
     {state.recording && <div className="recording" role="status"><i className="dot online"/>Listening
       <Waveform analyser={state.analyser}/><span>{state.partial}</span></div>}
     <div className="composer-controls">
+      <ModePicker session={session}/>
       <button type="button" className="tools-button" onClick={() => onPanel("details")}><Wrench size={15}/>Tools</button>
       <button type="button" className="icon-button voice-settings" title="Voice settings" aria-label="Voice settings"
         onClick={() => onPanel("voice")}><Settings2 size={17}/></button>
@@ -93,7 +101,7 @@ function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy
     </div>
   </form>;
 }
-function Transcript({session, replay, onAction, conversation}) {
+function Transcript({session, replay, onAction, conversation, progress, thought}) {
   const stick = useRef(true);
   const log = useRef(null);
   useLayoutEffect(() => { stick.current = true; }, [session.id, replay?.index]);
@@ -104,17 +112,18 @@ function Transcript({session, replay, onAction, conversation}) {
     const node = log.current;
     stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 75;
   }}><div id="conversation" className="thread" aria-label="Conversation" role="log" aria-live="polite">
-    {conversation.map((m, i) => m.role === "user" ? <article className="user-message" aria-label="You" key={i}>{m.content}</article> :
-      <article className="assistant-message" key={i}><div className="speaker"><Mark/>{name}</div><div className="prose"><Markdown components={markdownComponents}>{m.content}</Markdown></div></article>)}
+    {conversation.map((m, i) => m.type === "user" ? <article className="user-message" aria-label="You" key={i}>{m.text}</article> :
+      m.type === "tool" ? <ToolStep row={m} key={m.id || i}/> :
+      <article className="assistant-message" key={i}><div className="speaker"><Mark/>{name}</div><div className="prose"><Markdown components={markdownComponents}>{m.text}</Markdown></div></article>)}
+    {!replay && <Thinking progress={progress} thought={thought} live={!!progress?.active}/>}
     {session.fragment && session.status === "queued" && <div className="prose"><Markdown components={markdownComponents}>{session.fragment}</Markdown></div>}
+    {!replay && <Working session={session} progress={progress}/>}
+    {!replay && <TurnSummary session={session}/>}
     {["failed","uncertain"].includes(session.status) || (session.direct && session.status === "done") ?
       <div className="result-note">{session.message}</div> : null}
     {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
       <ArrowDownToLine size={16}/>Download {a.name}</button>)}
-    {!replay && session.status === "awaiting_approval" && <div className="approval"><h3><ShieldCheck size={18}/>Tool approval</h3>
-      <pre id="proposal">{JSON.stringify({tool: session.pending?.tool, arguments: session.pending?.arguments}, null, 2)}</pre>
-      <div><button className="primary" onClick={() => onAction("approve")}>Approve action</button>
-        <button className="secondary" onClick={() => onAction("cancel")}>Cancel</button></div></div>}
+    {!replay && session.status === "awaiting_approval" && <ApprovalCard session={session} onAction={onAction}/>}
   </div></div>;
 }
 
@@ -127,10 +136,13 @@ function App() {
   const pending = useRef(false), intent = useRef(""), input = useRef(null);
   const replay = state.replay;
   const session = replay?.rows[replay.index]?.state || state.session;
-  const history = (session?.history || []).filter(m => ["assistant","user"].includes(m.role) && typeof m.content === "string" && m.content);
+  const history = timeline(session?.history);
   const empty = !replay && !history.length && !session?.fragment && !session?.pending && !session?.artifacts?.length &&
     (!session || (!session.archived && ["ready","listening"].includes(session.status)));
   const canCompose = !replay && !session?.archived && session?.status !== "ended";
+  useEffect(() => {
+    if (panel === "details" && state.connected) ws.refreshTools().catch(ws.warn);
+  }, [panel, state.connected, state.session?.id, state.session?.shared_path?.path]);
   const canCancel = ["queued","approved"].includes(session?.status) || (session?.status === "executing" && session?.pending?.policy === "read");
   function closeMobile() { if (matchMedia("(max-width: 760px)").matches) setSidebar(false); }
   function open(target) {
@@ -150,6 +162,15 @@ function App() {
     try { await ws.newChat(); setDraft(""); input.current?.focus(); } catch (e) { ws.warn(e); }
     finally { pending.current = false; }
   }
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (url.searchParams.get("signin") === "expired") {
+      url.searchParams.delete("signin");
+      window.history.replaceState(null, "", url);
+      ws.warn(Error("That sign-in link has expired or was already used. Run novex web for a new one."));
+    }
+    ws.restore().catch(ws.warn);
+  }, []);
   useEffect(() => {
     const resize = e => setSidebar(!e.matches);
     const mq = matchMedia("(max-width: 760px)");
@@ -202,7 +223,7 @@ function App() {
     details: "Session details", voice: "Voice settings", account: "Workspace connection"};
   const model = state.profile.model;
   const composer = <Composer draft={draft} setDraft={setDraft} input={input} onSend={send} onVoice={toggleVoice}
-    onPanel={open} state={state} busy={busy} cancel={canCancel ? () => act("cancel") : null}/>;
+    onPanel={open} state={state} busy={busy} cancel={canCancel ? () => act("cancel") : null} session={session}/>;
   return <div className={"app-shell" + (sidebar ? " sidebar-open" : "")}>
     <Sidebar state={state} open={sidebar} close={() => setSidebar(false)} onNew={newChat} onSearch={() => open("search")}
       onChoose={choose} onAccount={() => open("account")}/>
@@ -219,12 +240,14 @@ function App() {
         {canCompose && composer}
         <div className="starters">{starters.map(({label, icon: Icon, color, prompt}) =>
           <button key={label} onClick={() => { setDraft(prompt); input.current?.focus(); }}><Icon className={color} size={16}/>{label}</button>)}</div>
-      </div> : <><Transcript session={session} replay={replay} onAction={act} conversation={history}/>
+      </div> : <><Transcript session={session} replay={replay} onAction={act} conversation={history}
+          progress={state.progress} thought={state.thought}/>
         {canCompose && <div className="composer-dock">{composer}</div>}</>}
       <footer className="statusbar"><span id="state" role="status">{session ?
         (replay ? "Replay · " : "") + (session.archived ? "archived · " : "") + session.status + " · revision " + session.revision :
         state.removed ? "Session removed" : ""}</span>
-        {canCompose && <span className="keyboard-hint"><CornerDownLeft size={12}/> Enter to send <i/> Shift + Enter for a new line</span>}</footer>
+        {session && !replay && <UsageFooter session={session} profile={state.profile}/>}
+        {canCompose && <span className="keyboard-hint"><CornerDownLeft size={12}/> Enter to send <i/> Shift+Tab mode <i/> Esc stop</span>}</footer>
     </div></main>
     {state.notice && <div className="toast" role="alert">{state.notice}<button className="icon-button" aria-label="Dismiss notice" onClick={() => ws.warn("")}><X size={16}/></button></div>}
     {panel && <Dialog key={panel} title={headings[panel]} drawer={panel === "details"} onClose={() => { intent.current = ""; setPanel(""); }}>
@@ -234,7 +257,7 @@ function App() {
       {panel === "details" && <Details state={state} session={session} onAction={act}/>}
       {panel === "voice" && <VoiceSettings modes={state.modes}/>}
       {panel === "account" && <div className="form-stack"><p>Connected to {location.host}.</p>
-        <button className="secondary" onClick={() => { ws.disconnect(); setDraft(""); setPanel(""); }}>Disconnect</button></div>}
+        <button className="secondary" onClick={() => { ws.disconnect(); setDraft(""); setPanel(""); }}>Sign out</button></div>}
     </Dialog>}
   </div>;
 }

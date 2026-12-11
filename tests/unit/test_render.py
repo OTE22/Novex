@@ -1,0 +1,88 @@
+"""The interactive renderer shows reviewable diffs and stays plain where color or symbols are unavailable."""
+import io
+
+from voice_agent.presentation.cli.render import Renderer
+
+
+class Stream(io.StringIO):
+    def __init__(self, encoding, tty):
+        super().__init__()
+        self._encoding, self._tty = encoding, tty
+
+    @property
+    def encoding(self):
+        return self._encoding
+
+    def isatty(self):
+        return self._tty
+
+
+def test_edit_card_shows_removed_and_added_lines_without_color_off_a_terminal():
+    renderer = Renderer(Stream("utf-8", tty=False))
+    card = renderer.approval_card({"tool": "repo__edit", "arguments": {
+        "path": "README.md", "old_text": "# Novex", "new_text": "# Novex\nCreated by OTE22"}})
+    assert "Edit README.md" in card and "- # Novex" in card and "+ Created by OTE22" in card
+    assert "\033[" not in card and "y yes" in card and "n no" in card
+
+
+def test_shell_card_names_where_the_command_runs():
+    renderer = Renderer(Stream("utf-8", tty=False))
+    local = renderer.approval_card({"tool": "repo__shell", "arguments": {"command": "git status"}})
+    sandbox = renderer.approval_card({"tool": "worker__bash", "arguments": {"command": "ls"}})
+    assert "$ git status" in local and "your computer" in local and "isolated sandbox" in sandbox
+
+
+def test_ascii_terminals_get_ascii_symbols():
+    renderer = Renderer(Stream("ascii", tty=False))
+    text = renderer.tool_line("repo__read", {"path": "a.py"}) + renderer.approval_card(
+        {"tool": "repo__write", "arguments": {"path": "a.py", "text": "x"}})
+    text.encode("ascii")
+    assert renderer.prompt == "> "
+
+
+def test_hostile_text_cannot_emit_terminal_controls():
+    renderer = Renderer(Stream("utf-8", tty=False))
+    output = renderer.answer("# Title\n- item\n```py\nprint(1)\n```\nbad \x1b[2J end")
+    assert "\x1b" not in output and "Title" in output and "print(1)" in output and "• item" in output
+
+
+def test_cards_offer_a_mode_switch_only_when_one_applies_and_badges_name_the_mode():
+    renderer = Renderer(io.StringIO(), "plain")
+    edit = {"tool": "repo__edit", "arguments": {"path": "a.py", "old_text": "a", "new_text": "b"}}
+    assert "a yes, and accept edits from now on" in renderer.approval_card(edit, "accept-edits")
+    assert "a yes, and switch to auto mode" in renderer.approval_card(edit, "auto")
+    plain = renderer.approval_card(edit)
+    assert " a " not in plain.splitlines()[-1] and "/approve" not in plain
+    assert renderer.mode_badge("manual") == ""
+    assert "auto mode on" in renderer.mode_badge("auto") and "plan mode on" in renderer.mode_badge("plan")
+    assert "accept edits on" in renderer.mode_badge("accept-edits")
+
+
+def test_context_bar_colors_follow_the_compaction_threshold_and_fall_back_to_ascii():
+    from voice_agent.presentation.cli.render import money, tokens
+    colored = Renderer(Stream("utf-8", True), "dark")
+    colored.color = True
+    assert "\033[32m" in colored.context_bar(0.3) and "\033[33m" in colored.context_bar(0.7)
+    assert "\033[31m" in colored.context_bar(0.9) and colored.context_bar(1.4).count("█") == 10
+    plain = Renderer(Stream("ascii", False), "plain")
+    assert plain.context_bar(0.5) == "#####....."
+    state = {"usage": {"total_tokens": 51300, "cost": 0.0123}, "context": {"used": 0.72},
+             "last_call": {"model": "openrouter/x:free", "free": True}}
+    footer = plain.footer(state, {})
+    assert "x:free (free)" in footer and "72% context" in footer and "51.3k tokens" in footer and "$0.0123" in footer
+    footer.encode("ascii")
+    assert (tokens(950), tokens(12400), tokens(1_200_000), money(None), money(0), money(2.5)) == (
+        "950", "12.4k", "1.2M", "?", "$0", "$2.50")
+
+
+def test_working_line_thought_summary_and_turn_summary():
+    renderer = Renderer(Stream("utf-8", False), "plain")
+    line = renderer.working("Thinking", 12.3, {"estimated_output_tokens": 1400, "attempt": 1, "model": "nvidia/glm"})
+    assert "Thinking…" in line and "↓ 1.4k tokens" in line and "fallback glm" in line and "esc to interrupt" in line
+    assert "Thought for 8.2s" in renderer.thought({"thinking_ms": 8200, "thinking_chars": 4800})
+    assert renderer.turn_summary({"turn_usage": {}}) == ""
+    summary = renderer.turn_summary({"turn_usage": {"calls": 1, "input": 10, "output": 2, "ms": 500}})
+    assert "1 model call ·" in summary and "$" not in summary
+    banner = renderer.banner("Novex", {"id": "abc"}, {"model": "p/m", "model_info": {"context": 8192}}, "auto")
+    assert "Welcome to Novex" in banner and "8.2k tokens" in banner and "auto" in banner
+    assert "\x1b" not in "".join(renderer.thinking_lines("evil \x1b[2J text"))

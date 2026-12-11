@@ -1,6 +1,7 @@
 """Exercise the React chat workspace with Chrome and isolated service fixtures."""
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from playwright.sync_api import sync_playwright, expect
@@ -8,6 +9,37 @@ from playwright.sync_api import sync_playwright, expect
 from tests.conftest import serve
 from voice_agent.bootstrap import build_harness
 from voice_agent.presentation.api import create_app
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_chat_shares_one_file_and_shows_its_read_tool(tmp_path):
+    config = tmp_path / "profile.json"
+    config.write_text('{"chat_file_browsing":true}')
+    source = tmp_path / "source file.py"
+    source.write_text("example_value = 37")
+    token = "chat-file-browser-fixture" * 2
+    harness = build_harness(tmp_path, config)
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill(f'/repo "{source}"')
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            expect(page.locator("#conversation")).to_contain_text("Shared file for read-only browsing")
+            page.get_by_role("button", name="Session details", exact=True).click()
+            expect(page.get_by_role("dialog")).to_contain_text("repo__read")
+            page.get_by_role("button", name="Close", exact=True).click()
+            draft.fill("/tool repo__read {}")
+            draft.press("Enter")
+            expect(page.locator("#conversation")).to_contain_text("example_value = 37")
+        finally:
+            browser.close()
 
 
 @pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
@@ -168,5 +200,115 @@ def test_browser_webrtc_microphone_reaches_shared_session(tmp_path, monkeypatch)
             page.get_by_role("button", name="Start voice").click()
             expect(page.locator("#conversation")).to_contain_text("Browser microphone received", timeout=25000)
             assert harness.get("local", sid)["history"][0]["content"] == "Browser microphone received"
+        finally:
+            browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_agent_transcript_thinking_usage_and_mode_switch(tmp_path):
+    """Live thinking, tool steps, the context meter and "yes, and accept edits" work end to end in the browser."""
+    from time import sleep as pause
+    from uuid import uuid4
+    config = tmp_path / "config.json"
+    config.write_text('{"chat_file_browsing":true,"chat_file_editing":true}')
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("value = 'old'\n")
+    harness = build_harness(tmp_path / "data", config)
+    script = [("repo__read", {"path": "app.py"}), ("repo__edit", {"path": "app.py", "old_text": "old", "new_text": "new"}),
+              ("repo__edit", {"path": "app.py", "old_text": "new", "new_text": "newer"})]
+
+    class Model:
+        def respond(self, messages, tools, on_text=None, on_progress=None):
+            if on_progress:
+                for chunk in ("Reading the file first.\n", "Then the value changes.\n"):
+                    on_progress({"thinking": chunk})
+                    pause(0.6)
+            usage = {"prompt_tokens": 1200, "completion_tokens": 80, "cost": 0.0003}
+            if not script:
+                return {"content": "Changed the value.", "usage": usage}
+            name, arguments = script.pop(0)
+            return {"tool_calls": [{"id": uuid4().hex, "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps(arguments)}}], "usage": usage}
+
+    harness.model = Model()
+    token = "browser-test-credential-" * 2
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"], headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1200, "height": 900})
+            page.goto(base)
+            page.get_by_role("button", name="Connect to service").click()
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            page.get_by_role("button", name="New session", exact=True).click()
+            expect(page.locator("#state")).to_contain_text("ready")
+            page.get_by_label("Message", exact=True).fill(f'/repo "{project}"')
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(page.locator("#state")).to_contain_text("done")
+            page.get_by_label("Message", exact=True).fill("change the value")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(page.locator(".thinking.active")).to_contain_text("Thinking", timeout=10000)
+            expect(page.locator(".working")).to_contain_text("esc to interrupt")
+            page.screenshot(path=str(tmp_path / "thinking.png"))
+            expect(page.locator("#proposal")).to_contain_text("new", timeout=15000)
+            expect(page.locator(".tool-step").first).to_contain_text("Read")
+            expect(page.locator(".context-meter").first).to_be_visible()
+            page.screenshot(path=str(tmp_path / "approval.png"))
+            page.get_by_role("button", name="Yes, and accept edits from now on").click()
+            expect(page.locator("#state")).to_contain_text("done", timeout=20000)
+            expect(page.get_by_label("Permission mode")).to_have_value("accept-edits")
+            expect(page.locator(".turn-summary")).to_contain_text("model calls")
+            expect(page.locator(".usage-footer")).to_contain_text("tokens")
+            page.screenshot(path=str(tmp_path / "done.png"))
+            assert (project / "app.py").read_text() == "value = 'newer'\n"
+            page.get_by_label("Permission mode").select_option("plan")
+            expect(page.get_by_label("Permission mode")).to_have_value("plan")
+            page.get_by_role("button", name="Session details", exact=True).click()
+            memory = page.locator(".memory-panel")
+            expect(memory).to_contain_text("Compactions")
+            expect(memory).to_contain_text("Saved preferences")
+        finally:
+            browser.close()
+    if target := os.environ.get("NOVEX_SCREENSHOTS"):
+        import shutil
+        for name in ("thinking.png", "approval.png", "done.png"):
+            shutil.copy(tmp_path / name, Path(target) / name)
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_the_browser_stays_signed_in_across_reloads_and_opens_terminal_links(tmp_path):
+    import httpx
+    token = "browser-sign-in-credential" * 2
+    harness = build_harness(tmp_path)
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            page.get_by_role("button", name="Connect to service").click()
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            account = page.get_by_role("button", name="Workspace connection")
+            expect(account).to_be_visible()
+            # The page keeps no token; a reload is signed in by the HttpOnly cookie alone.
+            assert token not in page.evaluate("JSON.stringify(localStorage) + JSON.stringify(sessionStorage) + document.cookie")
+            page.reload()
+            expect(account).to_be_visible()
+            account.click()
+            page.get_by_role("button", name="Sign out", exact=True).click()
+            page.reload()
+            expect(page.get_by_role("button", name="Connect to service")).to_be_visible()
+            # A terminal link signs the browser in once and opens the requested chat.
+            headers = {"Authorization": "Bearer " + token}
+            sid = httpx.post(base + "/sessions", json={"command_id": "s", "timezone": "UTC"}, headers=headers).json()["id"]
+            link = httpx.post(base + "/auth/link", json={"session": sid}, headers=headers).json()["path"]
+            page.goto(base + link)
+            expect(account).to_be_visible()
+            assert page.url.endswith("/?session=" + sid)
+            fresh = browser.new_page()
+            fresh.goto(base + link)
+            expect(fresh.get_by_role("alert")).to_contain_text("expired")
         finally:
             browser.close()

@@ -1,0 +1,74 @@
+"""Connect a terminal to its installed checkout without reading the caller's local files."""
+from contextlib import closing
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+from time import monotonic, sleep
+
+from dotenv import dotenv_values
+
+
+LOCAL_URL = "http://127.0.0.1:8765"
+
+
+def installed_checkout():
+    source = Path(__file__).resolve()
+    for root in source.parents:
+        if (root / "src/voice_agent/presentation/cli/local_launch.py") == source and (root / "pyproject.toml").is_file():
+            return root
+    return None
+
+
+def client_settings(root):
+    values = dotenv_values(root / ".env", interpolate=False) if root and (root / ".env").is_file() else {}
+    saved_url = (values.get("VOICE_AGENT_URL") or LOCAL_URL).rstrip("/")
+    base = (os.environ.get("VOICE_AGENT_URL") or saved_url).rstrip("/")
+    token = os.environ.get("VOICE_AGENT_TOKEN") or (values.get("VOICE_AGENT_TOKEN") if base == saved_url else None)
+    return base, token
+
+
+def open_in_browser(request, base, session=None, launch=True):
+    """Open the web workspace signed in through a two-minute, single-use link; never put the token in a URL."""
+    import webbrowser
+    link = request("/auth/link", {"session": session} if session else {})
+    url = base.rstrip("/") + link["path"]
+    return url, bool(launch and webbrowser.open(url))
+
+
+def _listening():
+    try:
+        with socket.create_connection(("127.0.0.1", 8765), timeout=1):
+            return True
+    except (ConnectionRefusedError, TimeoutError):
+        return False
+
+
+def ensure_local_service(root):
+    """Reuse the shared service or start one detached worker under the installed checkout."""
+    if _listening():
+        return
+    data = root / ".voice-agent"
+    data.mkdir(exist_ok=True)
+    log = data / "service.log"
+    with closing(sqlite3.connect(data / "launch.sqlite3", timeout=40)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        if _listening():
+            return
+        env = {key: value for key, value in dotenv_values(root / ".env", interpolate=False).items() if value is not None}
+        env.update(os.environ)
+        kwargs = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True})
+        with log.open("ab") as output:
+            process = subprocess.Popen([sys.executable, "-I", "-m", "voice_agent.cli", "serve", "--no-access-log"],
+                                       cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.STDOUT, **kwargs)
+        deadline = monotonic() + 30
+        while monotonic() < deadline:
+            if _listening():
+                return
+            if process.poll() is not None:
+                break
+            sleep(0.2)
+    raise RuntimeError(f"Local service did not start. See {log}.")

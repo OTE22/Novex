@@ -1,14 +1,20 @@
 """Interactive terminal client with cross-channel updates and revision-bound commands."""
 import json
+import os
 import sys
 from subprocess import SubprocessError
 from threading import Event, Lock, Thread
+from time import monotonic
 from uuid import uuid4
 
+from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.patch_stdout import patch_stdout
 from voice_agent import DEFAULT_AGENT_NAME
+from voice_agent.application.harness.permission_modes import MODES, NEXT_MODE, upgrade_mode
 
 from .inspection import HELP as INSPECTION_HELP, inspect_command
+from .activity import activity_lines, describe_call, replay_steps
+from .render import Renderer, money, tokens
 from .editor import editor_command, make_editor
 from .model_picker import select_model
 from .preferences import settings
@@ -36,6 +42,7 @@ COMMANDS = {
     "/resume [ID]": "List your sessions or switch to one by ID.",
     "/status": "Show the session status and any pending action.",
     "/history": "Show the recorded conversation and tool calls.",
+    "/steps": "Replay tool requests, approvals, execution and results in this session.",
     "/usage, /stats": "Show session turns, context size and usage reported for the main agent.",
     "/model [NAME]": "Show the primary model or select provider/model-id. Browse with /models.",
     "/agents [ID]": "List or switch between conversations served by this agent.",
@@ -43,7 +50,8 @@ COMMANDS = {
     "/archive, /unarchive": "Hide or restore an idle session. Use /sessions archived to list it.",
     "/delete": "Permanently erase this idle session after confirming its ID.",
     "/fork, /side, /btw": "Branch the current transcript and switch to the new session.",
-    "/plan [PROMPT | on | off]": "Plan with tools disabled, or restore normal execution.",
+    "/mode [manual | accept-edits | plan | auto]": "Show or set the permission mode. Shift+Tab cycles through the modes.",
+    "/plan [PROMPT | on | off]": "Research read-only and plan without changing anything, or leave plan mode.",
     "/goal [TEXT | pause | resume | clear]": "Inspect or change the persistent session objective.",
     "/permissions [configured | read-only]": "Inspect or restrict this session's tool grants.",
     "/raw": "Toggle plain answer output for this terminal.",
@@ -58,11 +66,16 @@ COMMANDS = {
     "/stop JOB_ID, /clean JOB_ID": "Propose cancellation of a recorded job for approval.",
     **INSPECTION_HELP,
     "/tools": "List available tools and their approval policies.",
+    "/repo [PATH | --clear]": "Share a file or folder for read-only browsing in this chat. New local chats share the launch folder.",
     "/tool NAME [JSON]": "Submit an explicit tool call through the harness.",
     "/skills": "List loaded skills.",
-    "/compact": "Compact completed exchanges for future prompts.",
-    "/approve": "Approve the proposal at the observed revision.",
-    "/cancel": "Cancel the current task if its state permits.",
+    "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
+    "/cost, /context": "Show tokens, cost, the context gauge, budgets and provider credit.",
+    "/web": "Open this session in the web workspace, already signed in.",
+    "/memory": "Show what this session remembers: its compaction summary, project instruction files and saved preferences.",
+    "/thinking [off | summary | full | last]": "Choose how model thinking is shown, or show the last thought (Ctrl+O).",
+    "/budget [raise]": "Show the usage budget, or allow another budget's worth after a pause.",
+    "y, a, n": "Answer an approval card: yes, yes and stop asking for this kind of action, or no. Ctrl+C stops a task.",
     "/end": "End the session and leave the terminal.",
     "/exit, /quit": "Leave the terminal. The session stays available.",
 }
@@ -71,6 +84,25 @@ COMMANDS = {
 def terminal_text(value):
     """Render remote text without letting control characters act on the terminal."""
     return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in str(value))
+
+
+def friendly_error(exc):
+    """Turn transport and API errors into one readable line while keeping the HTTP status."""
+    text = str(exc)
+    if text.startswith("Service unavailable"):
+        return "The Novex service is not reachable. Run novex again to start it, or check VOICE_AGENT_URL."
+    if text.startswith("HTTP "):
+        code, _, body = text[5:].partition(": ")
+        try:
+            detail = json.loads(body).get("detail", body)
+        except (ValueError, AttributeError):
+            detail = body
+        if isinstance(detail, list):
+            detail = "; ".join(str(item.get("msg", item)) if isinstance(item, dict) else str(item) for item in detail)
+        if code == "409":
+            return f"{detail} Nothing was changed; check the latest state and try again. (HTTP 409)"
+        return f"{detail} (HTTP {code})"
+    return text
 
 
 def session_path(session_id):
@@ -88,21 +120,122 @@ def print_history(state):
             print("  tool call", json.dumps(call["function"], ensure_ascii=True))
 
 
-def run_terminal(request, session_id, timezone):
+def submit_chat_text(request, path, body):
+    """Bind new text at submission and retry a worker revision race once with the same command ID."""
+    latest = request(path)
+    try:
+        return request(path + "/turns", {**body, "revision": latest["revision"]})
+    except RuntimeError as exc:
+        if not (str(exc).startswith("HTTP 409:") and "Session changed." in str(exc)):
+            raise
+        fresh = request(path)
+        if ([m for m in fresh["history"] if m["role"] == "user"] !=
+                [m for m in latest["history"] if m["role"] == "user"]):
+            raise
+        return request(path + "/turns", {**body, "revision": fresh["revision"]})
+
+
+def share_launch_folder(request, state, folder):
+    """Share the launch folder through the explicit /repo session command, unless the session already starts with it."""
+    current = (state.get("shared_path") or {}).get("path")
+    if current and os.path.normcase(os.path.realpath(current)) == os.path.normcase(os.path.realpath(folder)):
+        return state
+    try:
+        return request(session_path(state["id"]) + "/turns",
+                       {"command_id": uuid4().hex, "revision": state["revision"], "text": f'/repo "{folder}"'})
+    except RuntimeError as exc:
+        print(terminal_text(f"Launch folder not shared ({exc}). Use /repo PATH to share one."), file=sys.stderr)
+        return state
+
+
+MODE_NOTES = {
+    "manual": "Manual: every change and command waits for your approval.",
+    "accept-edits": "Accept edits: file edits in the shared folder and sandbox run without asking; commands still ask.",
+    "plan": "Plan: read-only research, then a plan. Nothing is changed.",
+    "auto": "Auto: workspace edits and safe commands run without asking; risky commands and connectors still ask.",
+}
+
+
+def mode_of(state):
+    """The permission mode a session snapshot is in."""
+    return "plan" if state.get("plan_mode") else state.get("approval_mode") or "manual"
+
+
+def upgrade_for(state, pending):
+    """The mode that would approve this kind of proposal from now on, or None when only a person can."""
+    return upgrade_mode(state, pending) if pending else None
+
+
+def run_terminal(request, session_id, timezone, share_folder=None):
     def new_session(zone):
         return request("/sessions", {"timezone": zone, "command_id": uuid4().hex})
 
-    name = terminal_text(request("/configuration").get("name") or DEFAULT_AGENT_NAME)
+    profile = request("/configuration")
+    name = terminal_text(profile.get("name") or DEFAULT_AGENT_NAME)
     state = request(session_path(session_id)) if session_id else new_session(timezone)
-    print(name, "· Session", state["id"], "  Type / for commands")
+    if share_folder and not session_id:
+        state = share_launch_folder(request, state, share_folder)
+    journal_cursor = state["sequence"]
     stopped = Event()
     lock = Lock()
     workspace = TerminalWorkspace()
     raw = False
     prefs = settings("display")
     tty = sys.stdout.isatty()
+    renderer = Renderer(theme=prefs.get("theme"))
+    phase_since = monotonic()
+    # The proposal most recently rendered for review. Approval binds to it, not to the state when typing began.
+    shown = {}
+    last_interrupt = 0.0
+    # A mode chosen while a tool runs; applied by the reader once the call finishes.
+    deferred = {}
+    # The model call in flight as last polled, and what of its thinking has been printed.
+    live = {}
+    thought = {"call": None, "printed": 0, "closed": None, "text": ""}
+    if tty:
+        print(renderer.banner(name, state, profile, mode_of(state)))
+    else:
+        print(name, "· Session", state["id"], "  Type / for commands")
+
+    def fancy():
+        return tty and not raw
+
+    def toolbar():
+        with lock:
+            status = state["status"]
+            pending = state.get("pending") or {}
+            badge = renderer.mode_badge(deferred.get("mode") or mode_of(state))
+            footer = "\n" + renderer.footer(state, profile, badge)
+            current_live = dict(live)
+            step = state.get("steps", 0)
+            elapsed = monotonic() - phase_since
+            pet = {"cat": "(=^.^=) ", "dog": "U^o^U "}.get(prefs.get("pet"), "")
+            if status in {"queued", "approved", "executing"}:
+                phase = current_live.get("phase") if current_live.get("active") else None
+                label = {"queued": "Thinking", "approved": "Starting", "executing": "Running"}[status]
+                label = {"thinking": "Thinking", "responding": "Responding", "calling": "Planning the next step",
+                         "waiting": "Waiting for the model"}.get(phase, label)
+                if state.get("finalize_reason"):
+                    label = "Writing the answer"
+                detail = ""
+                if status == "executing" and pending:
+                    detail = "  " + terminal_text(describe_call(pending["tool"], pending["arguments"]))[:70]
+                elif phase == "thinking" and thought_mode() != "off":
+                    tail = " ".join(current_live.get("thinking", "").split())[-70:]
+                    detail = "  " + renderer.paint(terminal_text(tail), "gray", "italic") if tail else ""
+                elif state.get("fragment") and status == "queued":
+                    detail = "  " + terminal_text(" ".join(state["fragment"].split())[-70:])
+                line = renderer.working(label, elapsed if not current_live.get("active") else
+                                        current_live.get("elapsed_ms", 0) / 1000, current_live, detail)
+                return ANSI(f" {pet}{line}  {renderer.paint('step ' + str(step), 'gray')}{footer}")
+            if status == "awaiting_approval":
+                return ANSI(f" {pet}{renderer.paint('Waiting for your approval', 'yellow', 'bold')}  ·  y yes  ·  a always  ·  n no{footer}")
+            shared = state.get("shared_path") or {}
+            folder = f"{terminal_text(shared.get('name', ''))}  ·  " if shared else ""
+            return ANSI(f" {pet}{renderer.paint(folder + '/ for commands  ·  shift+tab mode  ·  ctrl+o last thought', 'gray')}{footer}")
+
     def configured_editor():
-        return make_editor(prefs, COMMANDS) if tty and sys.stdin.isatty() else None
+        return make_editor(prefs, COMMANDS, toolbar) if tty and sys.stdin.isatty() else None
 
     editor = configured_editor()
     fullscreen = tty and prefs.get("tui") == "fullscreen"
@@ -112,7 +245,16 @@ def run_terminal(request, session_id, timezone):
     def output(value):
         print(terminal_text(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)))
 
+    def remember_review(current):
+        pending = current.get("pending") or {}
+        if current["status"] == "awaiting_approval" and pending:
+            shown.update(id=pending.get("id"), revision=current["revision"])
+
     def display(current):
+        remember_review(current)
+        if fancy():
+            show(current)
+            return
         fields = {"status": f"[{current['status']}]", "revision": f"revision {current['revision']}", "session": current["id"]}
         prefix = "" if raw else " ".join(fields[f] for f in prefs.get("statusline", "status revision").split() if f in fields) + "   "
         if not raw:
@@ -124,32 +266,162 @@ def run_terminal(request, session_id, timezone):
         if current["pending"]:
             print(json.dumps(current["pending"], ensure_ascii=True, indent=2), flush=True)
 
-    def observe(current, kind=None):
-        nonlocal state
+    def show(current):
+        """Render one snapshot for an interactive terminal."""
+        status, message = current["status"], current.get("message") or ""
+        pending = current.get("pending")
+        if status == "awaiting_approval" and pending:
+            print("\n" + renderer.approval_card(pending, upgrade_for(current, pending)), flush=True)
+        elif status == "done":
+            print("\n" + renderer.answer(message), flush=True)
+            summary = renderer.turn_summary(current)
+            print((summary + "\n") if summary else "", flush=True)
+            if current.get("plan_mode"):
+                print(renderer.notice("info", "Plan mode is on, so nothing was changed. Press Shift+Tab or type "
+                                      "/mode accept-edits or /mode auto to carry out the plan."), flush=True)
+        elif status == "failed":
+            print(renderer.notice("error", message), flush=True)
+        elif status == "uncertain":
+            print(renderer.notice("warn", message), flush=True)
+        elif status == "cancelled":
+            print(renderer.notice("info", "Stopped."), flush=True)
+        elif status == "deleted":
+            print(renderer.notice("warn", message), flush=True)
+        elif status in {"queued", "approved", "executing"}:
+            if not editor:
+                print(renderer.notice("info", message), flush=True)
+        else:
+            print(renderer.notice("info", message), flush=True)
+
+    def interactive_lines(kind, current):
+        """Agent-style lines for journal events; an empty list lets the snapshot itself be shown."""
+        pending = current.get("pending")
+        if kind == "tool_requested" and pending and current["status"] == "approved":
+            return [renderer.tool_line(pending["tool"], pending.get("arguments") or {})]
+        if kind == "approved" and pending:
+            return [renderer.tool_line(pending["tool"], pending.get("arguments") or {})]
+        if kind == "tool_started":
+            return [""]
+        if kind == "tool_completed":
+            return renderer.result_lines(current)
+        if kind == "tool_rejected":
+            return renderer.rejected_lines(current)
+        if kind and kind.startswith("subagent_"):
+            return ["  " + renderer.paint(f"{renderer.branch}  subagent {kind.removeprefix('subagent_')}", "gray")]
+        return []
+
+    def observe(current, kind=None, *, from_journal=False):
+        nonlocal state, journal_cursor, phase_since
         with lock:
-            if current["id"] == state["id"] and current["sequence"] > state["sequence"]:
+            if current["id"] != state["id"]:
+                return
+            if from_journal:
+                if current["sequence"] <= journal_cursor:
+                    return
+                journal_cursor = current["sequence"]
+            if from_journal and fancy():
+                lines = interactive_lines(kind, current)
+                printable = [line for line in lines if line]
+                if printable:
+                    print("\n".join(printable), flush=True)
+            else:
+                lines = activity_lines(kind, current) if from_journal and not raw else []
+                if lines:
+                    remember_review(current)
+                    in_toolbar = editor and (kind == "tool_started" or kind == "tool_requested" and current["status"] == "approved")
+                    if not in_toolbar:
+                        print(terminal_text("\n".join(lines)), flush=True)
+            if lines and current.get("direct") and kind == "tool_completed":
+                output(current["message"])
+            if current["sequence"] > state["sequence"]:
+                if (current.get("compaction") or {}).get("auto") and (current.get("compaction") or {}).get("through", 0) > \
+                        (state.get("compaction") or {}).get("through", 0) and fancy():
+                    print(renderer.notice("info", "Context reached 85%, so earlier exchanges were compacted. "
+                                          "Your current request is kept whole."), flush=True)
                 if kind == "context_compacted":
                     count = current["compaction"]["through"]
                     if count > state.get("compaction", {}).get("through", 0):
                         print(f"Context compacted through message {count}.", flush=True)
                     else:
                         print("No further compaction needed for completed turns.", flush=True)
-                else:
+                elif not lines and kind != "speech_segment":
                     display(current)
+                if (current["status"], current.get("steps")) != (state["status"], state.get("steps")):
+                    phase_since = monotonic()
                 state = current
+
+    def thought_mode():
+        return prefs.get("thinking", "summary")
+
+    def track_progress(path):
+        """Poll the in-flight model call; print thinking as configured and a collapsed line when it ends."""
+        nonlocal live
+        try:
+            current = request(path + "/progress")
+        except RuntimeError:
+            return
+        if not isinstance(current, dict) or "version" not in current:
+            return
+        with lock:
+            live = current
+        call = current.get("started_at")
+        if call is None or not fancy():
+            return
+        mode = thought_mode()
+        if thought["call"] != call:
+            thought.update(call=call, printed=0, closed=None, text="")
+        total = current.get("thinking_chars", 0)
+        text = current.get("thinking", "")
+        if total:
+            # The tail holds the newest characters; earlier ones may have scrolled out of it.
+            unseen = text[-(total - thought["printed"]):] if total > thought["printed"] else ""
+            thought["text"] = text
+            if mode == "full" and unseen:
+                complete = unseen.rfind("\n")
+                if complete >= 0 or not current.get("active") or current.get("phase") != "thinking":
+                    chunk = unseen if complete < 0 or not current.get("active") else unseen[:complete + 1]
+                    if thought["printed"] == 0:
+                        print(renderer.paint("∴ Thinking…" if renderer.unicode else ":. Thinking...", "gray", "italic"), flush=True)
+                    print("\n".join(renderer.thinking_lines(chunk.rstrip("\n"))), flush=True)
+                    thought["printed"] += len(chunk)
+        finished = total and (not current.get("active") or current.get("phase") in {"responding", "calling"})
+        if finished and thought["closed"] != call and mode in {"summary", "full"}:
+            thought["closed"] = call
+            print(renderer.thought(current), flush=True)
 
     def follow():
         nonlocal state
+        offline = False
         while not stopped.wait(0.4):
             with lock:
                 if state["status"] == "deleted":
                     continue
                 path = session_path(state["id"])
-                cursor = state["sequence"]
+                cursor = journal_cursor
             try:
                 for event in request(path + f"/events?after={cursor}"):
-                    observe(event["state"], event["kind"])
+                    observe(event["state"], event["kind"], from_journal=True)
+                with lock:
+                    busy = state["status"] in {"queued", "approved", "executing"}
+                if busy or live.get("active"):
+                    track_progress(path)
+                with lock:
+                    ready = deferred.get("mode") and state["status"] != "executing" and state["id"] == deferred["session"]
+                if ready:
+                    try:
+                        set_mode(deferred["mode"], path)
+                    except (RuntimeError, ValueError) as exc:
+                        deferred.clear()
+                        print(renderer.notice("error", friendly_error(exc)), file=sys.stderr, flush=True)
+                if offline:
+                    offline = False
+                    if fancy():
+                        print(renderer.notice("ok", "Reconnected to the Novex service."), flush=True)
             except RuntimeError as exc:
+                if str(exc).startswith("Service unavailable") and not offline:
+                    offline = True
+                    if fancy():
+                        print(renderer.notice("warn", "Lost the Novex service. Reconnecting…"), flush=True)
                 if str(exc).startswith("HTTP 404:"):
                     with lock:
                         if path == session_path(state["id"]):
@@ -160,25 +432,190 @@ def run_terminal(request, session_id, timezone):
                 # Retry the same cursor after a brief service outage.
                 stopped.wait(1)
 
-    display(state)
+    def set_mode(value, path):
+        """Change the permission mode at the latest revision; while a tool runs, apply it when the call ends."""
+        nonlocal state
+        for attempt in range(3):
+            with lock:
+                current = state
+                if current["status"] == "executing":
+                    deferred.update(mode=value, session=current["id"])
+                    return None
+            try:
+                updated = request(path + "/manage", {"command_id": uuid4().hex, "revision": current["revision"],
+                                                     "action": "mode", "value": value})
+            except RuntimeError as exc:
+                if not str(exc).startswith("HTTP 409:") or attempt == 2:
+                    deferred.clear()
+                    raise
+                fresh = request(path)
+                with lock:
+                    if fresh["id"] == state["id"] and fresh["sequence"] >= state["sequence"]:
+                        state = fresh
+                continue
+            with lock:
+                deferred.clear()
+                if updated["id"] == state["id"] and updated["sequence"] >= state["sequence"]:
+                    state = updated
+            print(renderer.notice("ok", MODE_NOTES[value]) if fancy() else f"Mode: {value}", flush=True)
+            return updated
+        return None
+
+    def decide(action, path):
+        """Send an approval or cancellation bound to the snapshot the operator is looking at."""
+        nonlocal state
+        with lock:
+            current = state
+            pending = current.get("pending") or {}
+            if action == "approve":
+                if current["status"] != "awaiting_approval":
+                    raise ValueError("Nothing is waiting for approval.")
+                if pending and shown.get("id") != pending.get("id"):
+                    display(current)
+                    raise ValueError("Review the proposal above, then approve it.")
+            revision = current["revision"]
+        try:
+            observe(request(path + "/decisions", {"command_id": uuid4().hex, "revision": revision, "action": action}))
+        except RuntimeError as exc:
+            if not str(exc).startswith("HTTP 409:"):
+                raise
+            fresh = request(path)
+            with lock:
+                if fresh["id"] == state["id"] and fresh["sequence"] >= state["sequence"]:
+                    state = fresh
+                display(fresh)
+            raise ValueError("The session changed before your decision arrived. Check the current state above"
+                             + (" and approve again if it is still what you want." if action == "approve" else "."))
+
+    def interrupt(path):
+        """Stop the running task on Ctrl+C; a second press on an idle session leaves the terminal."""
+        nonlocal last_interrupt
+        with lock:
+            busy = state["status"] in {"queued", "approved", "executing", "awaiting_approval"}
+        if busy:
+            try:
+                decide("cancel", path)
+                print(renderer.notice("warn", "Interrupted. Tell me what to do differently."), flush=True)
+            except (RuntimeError, ValueError) as exc:
+                print(renderer.notice("error", str(exc)), file=sys.stderr, flush=True)
+            return False
+        if monotonic() - last_interrupt < 2:
+            return True
+        last_interrupt = monotonic()
+        print(renderer.notice("info", "Press Ctrl+C again to exit, or type /exit."), flush=True)
+        return False
+
+    if fancy() and state["status"] in {"ready", "done"} and not state.get("pending") and (
+            state["status"] == "ready" or str(state.get("message", "")).startswith("Shared ")):
+        print(renderer.notice("ok", state["message"]), flush=True)
+    else:
+        display(state)
     reader = Thread(target=follow, daemon=True)
     reader.start()
     try:
         while True:
-            # Bind typed approvals to the proposal visible when input began.
             with lock:
                 revision = state["revision"]
                 path = session_path(state["id"])
                 zone = state["timezone"]
+                awaiting = state["status"] == "awaiting_approval"
             try:
                 if editor:
-                    with patch_stdout():
-                        text = editor.prompt("> ").strip()
+                    marker = ANSI(renderer.paint(renderer.prompt, "magenta", "bold") if fancy() else "> ")
+                    with patch_stdout(raw=True):
+                        text = editor.prompt(marker).strip()
                 else:
-                    text = input("> ").strip()
+                    text = input("> ").removeprefix("\ufeff").strip()
                 parts = text.split(maxsplit=1)
                 command = parts[0] if parts else ""
                 arg = parts[1].strip() if len(parts) > 1 else ""
+                with lock:
+                    awaiting = state["status"] == "awaiting_approval"
+                if awaiting and text.lower() in {"y", "yes"}:
+                    text = command = "/approve"
+                elif awaiting and text.lower() in {"n", "no"}:
+                    text = command = "/cancel"
+                elif awaiting and text.lower() in {"a", "always"}:
+                    with lock:
+                        pending = state.get("pending") or {}
+                        upgrade = upgrade_for(state, pending) if shown.get("id") == pending.get("id") else None
+                    if not upgrade:
+                        raise ValueError("No mode approves this kind of action automatically. Answer y or n.")
+                    set_mode(upgrade, path)
+                    text = command = "/approve"
+                if text == "/interrupt":
+                    with lock:
+                        running = state["status"] in {"queued", "approved", "executing", "awaiting_approval"}
+                    if running:
+                        interrupt(path)
+                    continue
+                if text == "/web":
+                    from .local_launch import LOCAL_URL, open_in_browser
+                    url, opened = open_in_browser(request, getattr(request, "base", LOCAL_URL), state["id"])
+                    print("Opened this session in your browser, signed in." if opened else
+                          f"Open this link within two minutes (it works once): {url}")
+                    continue
+                if command == "/memory":
+                    memory = request(path + "/memory")
+                    print(terminal_text(memory["markdown"]).rstrip())
+                    files = ", ".join(memory["instructions"]) or "none (add AGENTS.md to the shared folder)"
+                    print(f"Project instructions: {files}")
+                    print(f"Saved preferences: {len(memory['preferences'])} (manage with /memories)")
+                    if memory.get("file"):
+                        print(f"Memory file: {memory['file']}")
+                    continue
+                if command in {"/cost", "/context"}:
+                    snapshot = request(path)
+                    try:
+                        accounts = request("/configuration/account")
+                    except RuntimeError:
+                        accounts = {}
+                    print("\n".join(renderer.cost_report(snapshot, profile, accounts)))
+                    continue
+                if command == "/thinking":
+                    if arg == "last":
+                        if thought["text"]:
+                            print("\n".join(renderer.thinking_lines(thought["text"])))
+                        else:
+                            print(renderer.notice("info", "No thinking has been shown in this terminal yet."))
+                        continue
+                    if arg:
+                        if arg not in {"off", "summary", "full"}:
+                            raise ValueError("Choose off, summary, full or last.")
+                        prefs = settings("display", "thinking", arg)
+                    print("Thinking display:", prefs.get("thinking", "summary"), "(off, summary, full)")
+                    continue
+                if command == "/budget":
+                    if arg:
+                        # Bind to the state as it is now, not as it was when the prompt opened.
+                        latest = request(path)
+                        updated = request(path + "/manage", {"command_id": uuid4().hex, "revision": latest["revision"],
+                                                             "action": "budget", "value": arg})
+                        observe(updated)
+                        print(renderer.notice("ok", "Budget raised for this session. Ask Novex to continue."))
+                    else:
+                        snap = request(path)
+                        print("\n".join(line for line in renderer.cost_report(snap, profile)
+                                        if "Budget" in line or "Cost" in line or "Session" in line))
+                        if not profile.get("budget"):
+                            print(renderer.notice("info", "No budget is configured. Add \"budget\" to the profile, "
+                                                  "for example {\"session_usd\": 1.0, \"turn_tokens\": 200000}."))
+                    continue
+                if command == "/mode":
+                    with lock:
+                        current_mode = deferred.get("mode") or mode_of(state)
+                    if not arg:
+                        for mode in MODES:
+                            mark = "*" if mode == current_mode else " "
+                            print(f" {mark} {mode:13} {MODE_NOTES[mode]}")
+                        continue
+                    value = NEXT_MODE[current_mode] if arg == "next" else arg
+                    if value not in MODES:
+                        raise ValueError("Choose manual, accept-edits, plan or auto.")
+                    if set_mode(value, path) is None and deferred:
+                        print(renderer.notice("info", f"A tool is running. Switching to {value} when it finishes."),
+                              flush=True)
+                    continue
                 if text in {"/exit", "/quit"}:
                     break
                 if text in {"/", "/help", "/help codex"}:
@@ -212,6 +649,7 @@ def run_terminal(request, session_id, timezone):
                     with lock:
                         if selected["id"] != state["id"] or selected["sequence"] >= state["sequence"]:
                             state = selected
+                            journal_cursor = selected["sequence"]
                         print("Session", state["id"])
                         display(state)
                     if command in {"/side", "/btw"} and arg:
@@ -226,7 +664,7 @@ def run_terminal(request, session_id, timezone):
                             output(snap.get("goal") or "No goal set.")
                         else:
                             output({"mode": "read-only" if snap.get("read_only") else "configured",
-                                    "plan_mode": bool(snap.get("plan_mode"))})
+                                    "plan_mode": bool(snap.get("plan_mode")), "approval_mode": mode_of(snap)})
                     elif action == "delete":
                         if arg or input(f"Type {state['id']} to delete this session: ").strip() != state["id"]:
                             print("Deletion cancelled.")
@@ -266,6 +704,7 @@ def run_terminal(request, session_id, timezone):
                         if not all(v in choices for v in values):
                             raise ValueError("Available choices: " + ", ".join(choices))
                         prefs = settings("display", setting, " ".join(values))
+                        renderer = Renderer(theme=prefs.get("theme"))
                     output(prefs.get(setting, "status revision" if setting == "statusline" else choices[0]))
                     continue
                 if command == "/title" and arg:
@@ -307,8 +746,11 @@ def run_terminal(request, session_id, timezone):
                         display(state)
                     continue
                 if text == "/tools":
-                    for tool in request("/tools"):
+                    for tool in request("/tools?session=" + state["id"]):
                         print(tool["name"], tool["policy"], terminal_text(tool["description"]))
+                    continue
+                if text == "/steps":
+                    replay_steps(request, path, output)
                     continue
                 if text == "/skills":
                     names = request("/skills")
@@ -322,7 +764,12 @@ def run_terminal(request, session_id, timezone):
                         print("User turns:", sum(m["role"] == "user" for m in snapshot["history"]))
                         print("Last model context (characters):", snapshot.get("context_characters", "unreported"))
                         usage = snapshot.get("usage")
-                        print("Reported usage:", json.dumps(usage) if usage else "unreported")
+                        if usage:
+                            cost = f" · {money(usage['cost'])}" if usage.get("cost") is not None else ""
+                            print(f"Reported usage: {usage.get('total_tokens', 0)} tokens ({tokens(usage.get('input', 0))} in, "
+                                  f"{tokens(usage.get('output', 0))} out, {tokens(usage.get('reasoning', 0))} thinking){cost}")
+                        else:
+                            print("Reported usage: unreported")
                     continue
                 if command == "/model":
                     profile = request("/configuration/model", {"model": arg}) if arg else request("/configuration")
@@ -336,7 +783,7 @@ def run_terminal(request, session_id, timezone):
                     observe(request(path + "/end", body))
                     break
                 if text in {"/approve", "/cancel"}:
-                    observe(request(path + "/decisions", {**body, "action": text[1:]}))
+                    decide(text[1:], path)
                 else:
                     if command in {"/ps", "/stop", "/clean"}:
                         jobs = recorded_jobs(request(path))
@@ -354,19 +801,30 @@ def run_terminal(request, session_id, timezone):
                         text = "Review this Git diff and report issues:\n" + diff
                     elif text.startswith("//"):
                         text = text[1:]
-                    elif text.startswith("/") and not text.startswith("/tool "):
+                    elif text.startswith("/") and not text.startswith("/tool ") and command != "/repo":
                         print("Unknown command or arguments. Use /help, or // to send a literal slash.", file=sys.stderr)
                         continue
                     sid = path.rsplit("/", 1)[-1]
-                    if command == "/tool":
+                    if command in {"/tool", "/repo"}:
                         payload = text
                     else:
                         payload = workspace.compose(sid, text)
-                    observe(request(path + "/turns", {**body, "text": payload}))
-                    if command != "/tool":
+                    body["text"] = payload
+                    if not command.startswith("/") or command.startswith("//"):
+                        receipt = submit_chat_text(request, path, body)
+                    else:
+                        receipt = request(path + "/turns", body)
+                    observe(receipt)
+                    if command not in {"/tool", "/repo"}:
                         workspace.mentions.pop(sid, None)
+            except KeyboardInterrupt:
+                if not editor or interrupt(path):
+                    break
             except (RuntimeError, OSError, ValueError, SubprocessError) as exc:
-                print(terminal_text(exc), file=sys.stderr)
+                if fancy():
+                    print(renderer.notice("error", friendly_error(exc)), file=sys.stderr, flush=True)
+                else:
+                    print(terminal_text(exc), file=sys.stderr)
     except (EOFError, KeyboardInterrupt):
         pass
     finally:

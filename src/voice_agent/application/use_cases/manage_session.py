@@ -1,7 +1,28 @@
 """Apply operator session controls in the same transaction as their command receipts."""
+from voice_agent.application.harness.permission_modes import MODES
 from voice_agent.application.harness.steering_queue import enqueue
 from voice_agent.domain import Conflict
 from voice_agent.domain.entities.voice_session import VoiceSession
+
+
+def change_mode(state, value):
+    """Set the standing approval mode; it applies to proposals made after this command commits."""
+    if value not in MODES:
+        raise ValueError("Choose manual, accept-edits, plan or auto.")
+    if state.get("archived"):
+        raise Conflict("Unarchive this session first.")
+    if state["status"] == "ended":
+        raise Conflict("Session has ended.")
+    # A command during execution would fence the worker's result and strand the in-flight call.
+    if state["status"] == "executing":
+        raise Conflict("A tool is running. Change the mode after it finishes.")
+    state["plan_mode"] = value == "plan"
+    if value == "plan":
+        state.setdefault("approval_mode", "manual")
+    else:
+        state["approval_mode"] = value
+    state["revision"] += 1
+    return state, "mode_changed"
 
 
 def manage_session(store, owner, sid, action, value, revision, key):
@@ -14,13 +35,15 @@ def manage_session(store, owner, sid, action, value, revision, key):
     def apply(state):
         if state["revision"] != revision:
             raise Conflict("Session changed. Review the current revision.")
+        if action == "mode":
+            return change_mode(state, value)
         if state["status"] not in {"ready", "done", "failed", "cancelled", "ended"}:
             raise Conflict("Finish or resolve the current operation before changing this session.")
         if state.get("archived") and action not in {"unarchive", "fork"}:
             raise Conflict("Unarchive this session first.")
         if action == "fork":
             branch = VoiceSession(state["timezone"]).snapshot()
-            for field in ("history", "compaction", "goal", "plan_mode", "read_only"):
+            for field in ("history", "compaction", "goal", "plan_mode", "read_only", "approval_mode"):
                 if field in state:
                     branch[field] = state[field]
             branch["forked_from"] = sid
@@ -42,6 +65,11 @@ def manage_session(store, owner, sid, action, value, revision, key):
             state["plan_mode"] = value != "off"
             if value not in {"on", "off", ""}:
                 return enqueue(state, value)
+        elif action == "budget":
+            if value != "raise":
+                raise ValueError("Use /budget raise to allow another budget's worth of model use.")
+            state["budget_raises"] = state.get("budget_raises", 0) + 1
+            state.pop("budget_paused", None)
         elif action == "goal":
             if value == "clear":
                 state.pop("goal", None)

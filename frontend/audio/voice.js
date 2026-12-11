@@ -79,7 +79,7 @@ export function createVoice({current, api, token, submit, update, warn}) {
     playback = ctx;
     try {
       const res = await fetch("/sessions/" + event.state.id + "/audio/" + event.sequence,
-        {signal, headers: {Authorization: "Bearer " + token()}});
+        {signal, headers: token() ? {Authorization: "Bearer " + token()} : {}});
       if (!res.ok) throw Error("Speech synthesis failed.");
       const reader = res.body.getReader();
       let next = ctx.currentTime, tail = new Uint8Array();

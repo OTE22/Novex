@@ -135,6 +135,8 @@ def select_model(request, output):
                     label += "   " + inline(model["name"])
                 if model.get("tools"):
                     label += "   tools"
+                if model.get("free"):
+                    label += "   free"
                 rows.append((model["id"], label))
             choice = choose(inline(name) + " · models", rows)
             if choice is not None:

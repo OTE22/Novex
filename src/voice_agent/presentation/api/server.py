@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from voice_agent.domain import Conflict, Missing
+from voice_agent.presentation.api.browser_auth import COOKIE, LINK_SECONDS, SESSION_ID, SESSION_SECONDS, BrowserSessions, same_origin
 from voice_agent.infrastructure.llm.chat import FallbackModel
 from voice_agent.infrastructure.workers.dispatch import dispatch_jobs
 from voice_agent.infrastructure.workers.lease import dispatcher_lease
@@ -58,7 +59,7 @@ class DecisionRequest(RevisionRequest):
 class SessionControl(RevisionRequest):
     """Binds an explicit session-management action to its observed revision and retry key."""
 
-    action: Literal["rename", "archive", "unarchive", "fork", "delete", "permissions", "plan", "goal"]
+    action: Literal["rename", "archive", "unarchive", "fork", "delete", "permissions", "plan", "goal", "mode", "budget"]
     value: str = Field(default="", max_length=2000)
 
 
@@ -132,14 +133,30 @@ def create_app(harness, credentials, *, worker=True):
         raise ValueError("Configure a distinct read-only token for the local service.")
     buckets = {}
     bucket_lock = Lock()
+    browser = BrowserSessions(credentials, viewer)
+    failures = {"left": 10.0, "at": monotonic()}
+
+    def from_cookie(request):
+        """Resolve the browser session cookie; changes must come from the page's own origin."""
+        checked = browser.verify(request.cookies.get(COOKIE))
+        if not checked:
+            raise HTTPException(401, "Sign in required.", headers={"WWW-Authenticate": "Bearer"})
+        if request.method not in {"GET", "HEAD"} and not same_origin(request.headers, request.base_url):
+            raise HTTPException(403, "Cross-origin request refused.")
+        return checked[0], checked[1]
 
     def authorize(request: Request, authorization: Annotated[str | None, Header()] = None):
         supplied = (authorization or "").split(" ", 1)
-        readonly = bool(viewer and len(supplied) == 2 and supplied[0].lower() == "bearer"
-                        and supplied[1].isascii() and hmac.compare_digest(supplied[1], viewer))
+        if authorization is None and COOKIE in request.cookies:
+            actor, readonly = from_cookie(request)
+        else:
+            readonly = bool(viewer and len(supplied) == 2 and supplied[0].lower() == "bearer"
+                            and supplied[1].isascii() and hmac.compare_digest(supplied[1], viewer))
+            actor = "local" if readonly else authenticate(authorization)
         if readonly and request.method != "GET":
             raise HTTPException(403, "Read-only access.")
-        actor = "local" if readonly else authenticate(authorization)
+        # Thinking text is shown only to the session owner, never to the read-only viewer.
+        request.state.readonly = readonly
         with bucket_lock:
             now = monotonic()
             remaining, then = buckets.get((actor, readonly), (240, now))
@@ -150,6 +167,69 @@ def create_app(harness, credentials, *, worker=True):
         return actor
 
     actor_dep = Depends(authorize)
+
+    def signed_in(response, request, actor, readonly):
+        response.set_cookie(COOKIE, browser.issue(actor, readonly), max_age=SESSION_SECONDS, path="/",
+                            httponly=True, samesite="strict", secure=request.url.scheme == "https")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/auth/login", include_in_schema=False)
+    def browser_login(request: Request, body: dict):
+        """Exchange a pasted token for a session cookie once; the page never keeps the token."""
+        if not same_origin(request.headers, request.base_url):
+            raise HTTPException(403, "Cross-origin request refused.")
+        with bucket_lock:
+            now = monotonic()
+            failures["left"] = min(10.0, failures["left"] + (now - failures["at"]) / 6)
+            failures["at"] = now
+            if failures["left"] < 1:
+                raise HTTPException(429, "Too many sign-in attempts. Wait a minute.")
+        token = body.get("token")
+        match = browser.match(token) if isinstance(token, str) else None
+        if not match:
+            with bucket_lock:
+                failures["left"] -= 1
+            raise HTTPException(401, "That token is not valid for this service.")
+        return signed_in(JSONResponse({"actor": match[0], "readonly": match[1]}), request, *match)
+
+    @app.get("/auth/session", include_in_schema=False)
+    def browser_session(request: Request):
+        """Report and renew the browser session, so an active browser stays signed in."""
+        actor, readonly = from_cookie(request)
+        return signed_in(JSONResponse({"actor": actor, "readonly": readonly}), request, actor, readonly)
+
+    @app.post("/auth/link")
+    def browser_link(body: dict, request: Request, authorization: Annotated[str | None, Header()] = None):
+        """Mint a two-minute, single-use sign-in link for a terminal holding the operator token."""
+        actor = authenticate(authorization)
+        session = body.get("session")
+        if session is not None and not (isinstance(session, str) and SESSION_ID.fullmatch(session)):
+            raise HTTPException(422, "Invalid session ID.")
+        query = "code=" + browser.issue(actor, False, "link", LINK_SECONDS) + ("&session=" + session if session else "")
+        return {"path": "/auth/open?" + query, "expires_in": LINK_SECONDS}
+
+    @app.get("/auth/open", include_in_schema=False)
+    def browser_open(request: Request, code: str = Query("", max_length=2048), session: str = Query("", max_length=64)):
+        from fastapi.responses import RedirectResponse
+        match = browser.redeem(code)
+        target = "/?session=" + session if session and SESSION_ID.fullmatch(session) else "/"
+        if not match:
+            response = RedirectResponse("/?signin=expired", status_code=303)
+        else:
+            response = signed_in(RedirectResponse(target, status_code=303), request, *match)
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/auth/logout", include_in_schema=False)
+    def browser_logout(request: Request):
+        if not same_origin(request.headers, request.base_url):
+            raise HTTPException(403, "Cross-origin request refused.")
+        response = JSONResponse({"signed_out": True})
+        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict", secure=request.url.scheme == "https")
+        return response
+
     assets = Path(__file__).resolve().parents[2] / "_frontend"
     if not assets.is_dir():
         assets = Path(__file__).resolve().parents[4] / "frontend"
@@ -184,7 +264,15 @@ def create_app(harness, credentials, *, worker=True):
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
     from voice_agent.presentation.websocket.speech import install_speech
-    peers = install_speech(app, harness, authenticate, actor_dep)
+    def socket_actor(websocket):
+        """Accept a browser cookie on the speech socket only from the page's own origin, never read-only."""
+        checked = browser.verify(websocket.cookies.get(COOKIE))
+        page = str(websocket.base_url).replace("ws", "http", 1)
+        if not checked or checked[1] or not same_origin(websocket.headers, page):
+            raise HTTPException(401, "Sign in required.")
+        return checked[0]
+
+    peers = install_speech(app, harness, authenticate, actor_dep, socket_actor)
     from voice_agent.infrastructure.telephony.twilio_voice import install_telephony
     install_telephony(app, harness)
 
@@ -200,7 +288,20 @@ def create_app(harness, credentials, *, worker=True):
     @app.get("/configuration")
     def configuration(actor: str = actor_dep):
         settings = harness.model.settings() if isinstance(harness.model, FallbackModel) else {}
-        return {"name": harness.name, **harness.profile, **settings}
+        facts = {}
+        if settings.get("model"):
+            facts["model_info"] = harness.model.info(settings["model"]) or {}
+        return {"name": harness.name, **harness.profile, **settings, **facts,
+                "context_characters": harness.context_characters, "budget": harness.budget}
+
+    @app.get("/configuration/account")
+    def account(actor: str = actor_dep):
+        if actor != "local":
+            raise HTTPException(403, "Account details require the service operator.")
+        if not isinstance(harness.model, FallbackModel) or harness.model.catalog is None:
+            return {}
+        from voice_agent.infrastructure.llm.accounts import provider_accounts
+        return provider_accounts(harness.model)
 
     @app.get("/models")
     def model_providers(actor: str = actor_dep):
@@ -272,8 +373,8 @@ def create_app(harness, credentials, *, worker=True):
         return harness.store.notes(actor)
 
     @app.get("/tools")
-    def tools(actor: str = actor_dep):
-        return harness.tools()
+    def tools(actor: str = actor_dep, session: str | None = None):
+        return harness.tools(actor, session)
 
     @app.get("/skills")
     def skills(actor: str = actor_dep):
@@ -291,13 +392,19 @@ def create_app(harness, credentials, *, worker=True):
     def manage(sid: str, body: SessionControl, actor: str = actor_dep):
         return harness.manage(actor, sid, body.action, body.value, body.revision, body.command_id)
 
+    @app.get("/sessions/{sid}/memory")
+    def session_memory(sid: str, actor: str = actor_dep):
+        return harness.memory(actor, sid)
+
     @app.get("/sessions/{sid}")
     def session(sid: str, actor: str = actor_dep):
         return harness.get(actor, sid)
 
     @app.post("/sessions/{sid}/turns")
     def turn(sid: str, body: TurnRequest, actor: str = actor_dep):
-        return harness.turn(actor, sid, body.text, body.revision, body.command_id)
+        if actor != "local" and harness.share_request(body.text) is not None:
+            raise HTTPException(403, "Only the local operator may share service files.")
+        return harness.submit(actor, sid, body.text, body.revision, body.command_id)
 
     @app.post("/sessions/{sid}/decisions")
     def decide(sid: str, body: DecisionRequest, actor: str = actor_dep):
@@ -320,7 +427,12 @@ def create_app(harness, credentials, *, worker=True):
     @app.get("/sessions/{sid}/live")
     def live(sid: str, request: Request, after: Annotated[int, Query(ge=0)] = 0, actor: str = actor_dep):
         from voice_agent.presentation.api.live import live_stream
-        return live_stream(harness, actor, sid, after, request)
+        return live_stream(harness, actor, sid, after, request, include_thinking=not request.state.readonly)
+
+    @app.get("/sessions/{sid}/progress")
+    def progress(sid: str, request: Request, actor: str = actor_dep):
+        harness.get(actor, sid)
+        return harness.live.get(actor, sid, include_thinking=not request.state.readonly)
 
     @app.get("/sessions/{sid}/events")
     def events(sid: str, after: Annotated[int, Query(ge=0)] = 0, actor: str = actor_dep):

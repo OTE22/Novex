@@ -1,0 +1,440 @@
+"""Render agent activity, approvals and answers for an interactive terminal without changing session data."""
+import json
+import os
+import re
+import shutil
+import sys
+
+from voice_agent.application.tool_activity import completed_tool, result_metrics
+
+
+VERBS = {
+    "repo__ls": "List", "repo__read": "Read", "repo__write": "Write", "repo__edit": "Edit", "repo__shell": "Shell",
+    "worker__ls": "List (sandbox)", "worker__read": "Read (sandbox)", "worker__write": "Write (sandbox)",
+    "worker__edit": "Edit (sandbox)", "worker__bash": "Bash (sandbox)", "worker__run_python": "Python (sandbox)",
+    "worker__start_python": "Python job (sandbox)", "worker__cd": "Change folder (sandbox)",
+    "worker__pwd": "Folder (sandbox)", "worker__diagnostics": "Diagnostics (sandbox)",
+    "utility__calculate": "Calculate", "utility__date_time": "Time", "utility__json_lookup": "JSON lookup",
+    "delegate_research": "Delegate research",
+}
+SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+ASCII_SPINNER = ("-", "\\", "|", "/")
+CODES = {"bold": "1", "dim": "2", "italic": "3", "red": "31", "green": "32", "yellow": "33", "blue": "34",
+         "magenta": "35", "cyan": "36", "gray": "90", "orange": "38;5;209"}
+
+
+def tokens(count):
+    """Compact token counts: 950, 12.4k, 1.2M."""
+    count = count or 0
+    if count < 1000:
+        return str(int(count))
+    if count < 1_000_000:
+        return f"{count / 1000:.1f}k".replace(".0k", "k")
+    return f"{count / 1_000_000:.1f}M".replace(".0M", "M")
+
+
+def money(value):
+    """Dollar amounts with enough precision for small model calls."""
+    if value is None:
+        return "?"
+    if value == 0:
+        return "$0"
+    return f"${value:.4f}" if value < 1 else f"${value:.2f}"
+
+
+def seconds(ms):
+    value = (ms or 0) / 1000
+    return f"{value:.1f}s" if value < 10 else f"{int(value)}s" if value < 60 else f"{int(value // 60)}m {int(value % 60)}s"
+
+
+def enable_windows_ansi():
+    """Turn on virtual terminal processing for a Windows console; report whether ANSI output is safe."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        handle = kernel.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(mode.value & 0x0004 or kernel.SetConsoleMode(handle, mode.value | 0x0004))
+    except (AttributeError, OSError):
+        return False
+
+
+def clean(value):
+    """Render remote text without letting control characters act on the terminal."""
+    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in str(value))
+
+
+class Renderer:
+    """Formats harness snapshots as compact agent-style terminal output with safe color and symbol fallbacks."""
+
+    def __init__(self, stream=None, theme=None):
+        stream = stream or sys.stdout
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        self.encoding = encoding
+        try:
+            "●⎿✓✗╭─╮│╰╯❯⠋".encode(encoding)
+            self.unicode = True
+        except (UnicodeEncodeError, LookupError):
+            self.unicode = False
+        self.color = (theme != "plain" and not os.environ.get("NO_COLOR")
+                      and getattr(stream, "isatty", lambda: False)() and enable_windows_ansi())
+        self.bullet = "●" if self.unicode else "*"
+        self.branch = "⎿" if self.unicode else "`-"
+        self.ok = "✓" if self.unicode else "+"
+        self.fail = "✗" if self.unicode else "x"
+        self.prompt = "❯ " if self.unicode else "> "
+
+    def fit(self, text):
+        """Replace symbols, then any character, that the output encoding cannot show."""
+        if self.unicode:
+            return text
+        for symbol, plain in (("·", "-"), ("…", "..."), ("•", "-"), ("✻", "*")):
+            text = text.replace(symbol, plain)
+        return text.encode(self.encoding, "replace").decode(self.encoding)
+
+    def paint(self, text, *styles):
+        if not self.color or not styles:
+            return text
+        return "\033[" + ";".join(CODES[s] for s in styles) + "m" + text + "\033[0m"
+
+    @staticmethod
+    def width():
+        return max(40, min(shutil.get_terminal_size((100, 24)).columns, 120))
+
+    def spinner(self, elapsed):
+        frames = SPINNER if self.unicode else ASCII_SPINNER
+        return frames[int(elapsed * 8) % len(frames)]
+
+    # Header and status ---------------------------------------------------------------------------------------
+
+    def box(self, rows, color="orange"):
+        """Draw rows of (plain text, painted text) inside a rounded frame sized to the widest row."""
+        width = min(max(len(plain) for plain, _ in rows) + 4, self.width() - 2)
+        h, v = ("─", "│") if self.unicode else ("-", "|")
+        tl, tr, bl, br = ("╭", "╮", "╰", "╯") if self.unicode else ("+", "+", "+", "+")
+        out = [self.paint(tl + h * (width - 2) + tr, color)]
+        for plain, painted in rows:
+            if len(plain) > width - 4:
+                cut = width - 5
+                plain, painted = plain[:cut] + "…", clean(plain[:cut]) + "…"
+            out.append(self.paint(v, color) + " " + painted + " " * (width - 3 - len(plain)) + self.paint(v, color))
+        out.append(self.paint(bl + h * (width - 2) + br, color))
+        return out
+
+    def tier(self, profile, model=None):
+        """"free", a price per million tokens, or "" when the catalog has not said."""
+        info = profile.get("model_info") or {}
+        model = model or profile.get("model") or ""
+        if info.get("free") or model.endswith((":free", "-free")):
+            return "free"
+        rates = info.get("usd_per_token") or {}
+        try:
+            return f"${float(rates['prompt']) * 1e6:.2f}/${float(rates['completion']) * 1e6:.2f} per M"
+        except (KeyError, TypeError, ValueError):
+            return ""
+
+    def banner(self, name, state, profile, mode="manual"):
+        star = "✻ " if self.unicode else "* "
+        model = clean(profile.get("model") or "no model configured")
+        tier = self.tier(profile)
+        rows = [(star + "Welcome to " + clean(name), self.paint(star, "orange") + self.paint("Welcome to " + clean(name), "bold")),
+                ("", "")]
+        facts = [("model", model + (f"  ({tier})" if tier else "")), ("mode", mode)]
+        window = (profile.get("model_info") or {}).get("context")
+        if window:
+            facts.append(("context", f"{tokens(window)} tokens"))
+        shared = state.get("shared_path")
+        if shared:
+            facts.append(("folder", clean(shared.get("path", shared.get("name", "")))))
+        facts.append(("session", state["id"][:12]))
+        for label, value in facts:
+            rows.append((f"  {label:<9} {value}", self.paint(f"  {label:<9} ", "gray") + value))
+        lines = self.box(rows)
+        lines.append(self.paint("  / commands · shift+tab mode · esc interrupt · ctrl+o last thought · /cost usage", "gray"))
+        return self.fit("\n".join(lines))
+
+    # Live status, context and usage ---------------------------------------------------------------------------
+
+    def context_bar(self, used, width=10):
+        """A colored gauge of context use: green, then yellow from 60%, red from the 85% auto-compact point."""
+        used = max(0.0, min(float(used or 0), 1.0))
+        filled = round(used * width)
+        full, empty = ("█", "░") if self.unicode else ("#", ".")
+        color = "green" if used < 0.6 else "yellow" if used < 0.85 else "red"
+        return self.paint(full * filled, color) + self.paint(empty * (width - filled), "gray")
+
+    def working(self, label, elapsed, live=None, extra=""):
+        """The live working line: spinner, verb, time, streamed tokens and the interrupt hint."""
+        live = live or {}
+        parts = [seconds(elapsed * 1000)]
+        estimate = live.get("estimated_output_tokens")
+        if estimate:
+            parts.append(("↓ " if self.unicode else "out ") + tokens(estimate) + " tokens")
+        if live.get("attempt"):
+            parts.append("fallback " + clean(str(live.get("model") or "")).split("/")[-1])
+        parts.append("esc to interrupt")
+        star = self.paint(self.spinner(elapsed), "orange")
+        return self.fit(f"{star} {self.paint(label + '…', 'orange', 'bold')} {self.paint('(' + ' · '.join(parts) + ')', 'gray')}{extra}")
+
+    def footer(self, state, profile, badge=""):
+        """Bottom status: mode, model and tier, the context gauge, and session tokens and cost."""
+        usage = state.get("usage") or {}
+        call = state.get("last_call") or {}
+        model = clean(call.get("model") or profile.get("model") or "no model").split("/")[-1]
+        tier = "free" if call.get("free") else self.tier(profile, call.get("model"))
+        context = state.get("context") or {}
+        used = context.get("used", 0)
+        sep = self.paint(" · ", "gray")
+        pieces = [badge] if badge else []
+        pieces.append(self.paint(model, "bold") + (self.paint(f" ({tier})", "gray") if tier else ""))
+        pieces.append(self.context_bar(used) + " " + self.paint(f"{round(used * 100)}% context", "gray"))
+        spent = tokens(usage.get("total_tokens") or usage.get("input", 0) + usage.get("output", 0))
+        cost = usage.get("cost")
+        pieces.append(self.paint(f"{spent} tokens", "gray") + (sep + self.paint(money(cost), "gray") if cost is not None else ""))
+        return self.fit(" " + sep.join(pieces))
+
+    def thought(self, live):
+        """The collapsed record of a finished thinking phase."""
+        mark = "∴" if self.unicode else ":."
+        size = tokens(live.get("thinking_chars", 0) // 4)
+        return self.fit(self.paint(f"{mark} Thought for {seconds(live.get('thinking_ms'))}", "gray", "italic")
+                        + self.paint(f" · ~{size} tokens · ctrl+o to show", "gray"))
+
+    def thinking_lines(self, text):
+        """Thinking text, dim and indented, wrapped to the terminal."""
+        out = []
+        width = self.width() - 4
+        for line in clean(text).splitlines():
+            while len(line) > width:
+                out.append(self.paint("  " + line[:width], "gray", "italic"))
+                line = line[width:]
+            out.append(self.paint("  " + line, "gray", "italic"))
+        return [self.fit(line) for line in out]
+
+    def turn_summary(self, state):
+        """One dim line after an answer: steps, tokens in and out, thinking, cost and time."""
+        turn = state.get("turn_usage") or {}
+        if not turn.get("calls"):
+            return ""
+        parts = [f"{turn['calls']} model call{'s' if turn['calls'] != 1 else ''}",
+                 f"{tokens(turn.get('input'))} in", f"{tokens(turn.get('output'))} out"]
+        if turn.get("reasoning"):
+            parts.append(f"{tokens(turn['reasoning'])} thinking")
+        if "cost" in turn:
+            parts.append(money(turn["cost"]))
+        parts.append(seconds(turn.get("ms")))
+        return self.fit(self.paint("  " + self.branch + "  " + " · ".join(parts), "gray"))
+
+    def cost_report(self, state, profile, accounts=None):
+        """The /cost view: session totals, the last call, the context gauge, budgets and provider credit."""
+        usage, call, context = state.get("usage") or {}, state.get("last_call") or {}, state.get("context") or {}
+        rows = [("Session", f"{tokens(usage.get('input', usage.get('prompt_tokens', 0)))} in · "
+                            f"{tokens(usage.get('output', usage.get('completion_tokens', 0)))} out · "
+                            f"{tokens(usage.get('reasoning', 0))} thinking · {tokens(usage.get('cached', 0))} cached"),
+                ("Cost", money(usage.get("cost")) + (f" ({usage['unpriced_calls']} calls without a price)"
+                                                     if usage.get("unpriced_calls") else "")),
+                ("Model calls", str(usage.get("calls", 0)))]
+        if call:
+            rows.append(("Last call", f"{clean(call.get('model'))} · {tokens(call.get('input'))} in · "
+                                      f"{tokens(call.get('output'))} out · {money(call.get('cost'))} · {seconds(call.get('ms'))}"
+                                      + ("" if call.get("reported") else " · provider sent no usage")))
+        if context:
+            window = context.get("window_tokens")
+            rows.append(("Context", f"{self.context_bar(context.get('used', 0), 20)} {round(context.get('used', 0) * 100)}%"
+                                    + (f" of {tokens(window)} tokens" if window else
+                                       f" of {tokens(context.get('budget_characters', 0))} characters")
+                                    + " · compacts at 85%"))
+        budget = profile.get("budget") or {}
+        if budget:
+            rows.append(("Budget", ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in budget.items())
+                         + (f" · raised {state['budget_raises']}x" if state.get("budget_raises") else "")))
+        for account in (accounts or {}).get("accounts", []):
+            if account.get("error"):
+                rows.append((account["provider"], account["error"]))
+            else:
+                limit = account.get("limit_usd")
+                rows.append((account["provider"], ("free tier" if account.get("free_tier") else "paid tier")
+                             + f" · {money(account.get('usage_usd'))} used"
+                             + (f" of {money(limit)} · {money(account.get('remaining_usd'))} left" if limit else "")))
+        return [self.fit(self.paint(f"  {label:<12}", "gray") + value) for label, value in rows]
+
+    def title(self, name, arguments):
+        verb = VERBS.get(name, name)
+        detail = next((arguments[k] for k in ("command", "path", "query", "source", "expression")
+                       if isinstance(arguments.get(k), str)), None)
+        if detail is None and name.endswith(("__ls", "__pwd")):
+            detail = "."
+        if name == "delegate_research" and isinstance(arguments.get("objectives"), list):
+            detail = f"{len(arguments['objectives'])} objectives"
+        if detail is None:
+            return self.paint(verb, "bold")
+        detail = " ".join(clean(detail).split())
+        limit = self.width() - len(verb) - 8
+        if len(detail) > limit:
+            detail = detail[:max(limit - 1, 10)] + "…"
+        return self.paint(verb, "bold") + self.paint("(", "gray") + detail + self.paint(")", "gray")
+
+    def tool_line(self, name, arguments):
+        return self.fit(self.paint(self.bullet, "cyan") + " " + self.title(name, arguments))
+
+    def result_lines(self, state):
+        fn, result = completed_tool(state)
+        name = fn.get("name", "")
+        metrics = result_metrics(result)
+        duration = state.get("last_step_ms")
+        timing = f" · {duration / 1000:.1f}s" if isinstance(duration, (int, float)) else ""
+        lead = "  " + self.paint(self.branch, "gray") + "  "
+        if isinstance(result, dict) and result.get("error"):
+            return [self.fit(lead + self.paint("Error: " + clean(result["error"])[:300], "red"))]
+        if "exit_code" in metrics:
+            code = metrics["exit_code"]
+            status = self.paint(f"exit {code}", "green" if code == 0 else "red")
+            if isinstance(result, dict) and result.get("timed_out"):
+                status += self.paint(" · timed out", "red")
+            lines = [lead + status + self.paint(timing, "gray")]
+            output = result.get("output") if isinstance(result, dict) else None
+            if isinstance(output, str) and output.strip():
+                shown = output.rstrip().splitlines()
+                for line in shown[:6]:
+                    lines.append("     " + self.paint(clean(line)[:self.width() - 6], "gray"))
+                if len(shown) > 6:
+                    lines.append("     " + self.paint(f"… {len(shown) - 6} more lines", "gray"))
+            return [self.fit(line) for line in lines]
+        if isinstance(result, dict) and isinstance(result.get("entries"), list):
+            summary = f"{len(result['entries'])} entries"
+        elif isinstance(result, dict) and isinstance(result.get("text"), str):
+            summary = f"{result['text'].count(chr(10)) + 1} lines"
+            if result.get("next_offset"):
+                summary += " (more available)"
+        elif isinstance(result, dict) and result.get("edited"):
+            count = result.get("replacements", 1)
+            summary = f"Edited · {count} replacement{'s' if count != 1 else ''}"
+        elif isinstance(result, dict) and result.get("written"):
+            summary = f"Wrote {result.get('bytes', 0)} bytes"
+        elif name == "delegate_research":
+            summary = "Research complete"
+        else:
+            summary = "Done"
+        return [self.fit(lead + summary + self.paint(timing, "gray"))]
+
+    def rejected_lines(self, state):
+        fn, result = completed_tool(state)
+        error = result.get("error", "") if isinstance(result, dict) else ""
+        arguments = {}
+        try:
+            arguments = json.loads(fn.get("arguments", "{}"))
+        except ValueError:
+            pass
+        title = self.title(fn.get("name", "tool"), arguments if isinstance(arguments, dict) else {})
+        return [self.fit(self.paint(self.bullet, "yellow") + " " + title),
+                self.fit("  " + self.paint(self.branch, "gray") + "  " + self.paint("Invalid call, asking the model to fix it: ", "yellow")
+                         + self.paint(clean(error)[:240], "gray"))]
+
+    # Approval ------------------------------------------------------------------------------------------------
+
+    def approval_card(self, call, always=None):
+        """Show a proposal for review. ``always`` names the mode that answer ``a`` switches to, if any helps."""
+        name, arguments = call["tool"], call.get("arguments") or {}
+        width = self.width() - 2
+        top = "╭─ " if self.unicode else "+- "
+        side = "│ " if self.unicode else "| "
+        bottom = "╰" if self.unicode else "+"
+        rule = "─" if self.unicode else "-"
+        heading = clean(VERBS.get(name, name))
+        if isinstance(arguments.get("path"), str):
+            heading += " " + clean(arguments["path"])
+        lines = [self.paint(top + heading + " " + rule * max(width - len(heading) - 4, 2), "yellow")]
+        def row(text="", *styles):
+            text = clean(text).replace("\t", "    ")
+            if len(text) > width - 2:
+                text = text[:width - 3] + "…"
+            lines.append(self.paint(side, "yellow") + self.paint(text, *styles))
+        if name.endswith("__edit"):
+            old = str(arguments.get("old_text", "")).splitlines() or [""]
+            new = str(arguments.get("new_text", "")).splitlines() or [""]
+            for line in old[:20]:
+                row("- " + line, "red")
+            if len(old) > 20:
+                row(f"  … {len(old) - 20} more removed lines", "gray")
+            for line in new[:20]:
+                row("+ " + line, "green")
+            if len(new) > 20:
+                row(f"  … {len(new) - 20} more added lines", "gray")
+            if arguments.get("replace_all"):
+                row("Replaces every match.", "yellow")
+        elif name.endswith("__write"):
+            text = str(arguments.get("text", "")).splitlines()
+            row(("Overwrites the existing file." if arguments.get("overwrite") else "Creates a new file.")
+                + f" {len(text)} lines.", "gray")
+            for line in text[:15]:
+                row("+ " + line, "green")
+            if len(text) > 15:
+                row(f"  … {len(text) - 15} more lines", "gray")
+        elif isinstance(arguments.get("command"), str):
+            for index, line in enumerate(arguments["command"].splitlines()[:15]):
+                row(("$ " if index == 0 else "  ") + line, "bold")
+            where = "your computer, in the shared folder" if name.startswith("repo__") else "the isolated sandbox"
+            row(f"Runs on {where}.", "gray")
+        elif isinstance(arguments.get("source"), str):
+            for line in arguments["source"].splitlines()[:15]:
+                row(line)
+            row("Runs in the isolated sandbox.", "gray")
+        else:
+            for line in json.dumps(arguments, ensure_ascii=False, indent=2).splitlines()[:20]:
+                row(line)
+        lines.append(self.paint(bottom + rule * (width - 1), "yellow"))
+        choices = "  " + self.paint("Allow this action?", "bold") + "  " + self.paint("y", "green", "bold") + " yes  "
+        if always:
+            label = "yes, and accept edits from now on" if always == "accept-edits" else "yes, and switch to auto mode"
+            choices += self.paint("a", "cyan", "bold") + f" {label}  "
+        lines.append(choices + self.paint("n", "red", "bold") + " no")
+        return self.fit("\n".join(lines))
+
+    # Answers and notices -------------------------------------------------------------------------------------
+
+    def mode_badge(self, mode):
+        """Toolbar text for a permission mode; manual mode shows nothing, like other coding agents."""
+        arrows = "⏵⏵ " if self.unicode else ">> "
+        text = {"accept-edits": (arrows + "accept edits on", "magenta"), "auto": (arrows + "auto mode on", "yellow"),
+                "plan": ("‖ plan mode on" if self.unicode else "|| plan mode on", "cyan")}.get(mode)
+        if not text:
+            return ""
+        return self.fit(self.paint(text[0], text[1], "bold") + self.paint(" (shift+tab to cycle)", "gray"))
+
+    def answer(self, text):
+        out, fenced = [], False
+        for line in clean(text).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                fenced = not fenced
+                label = stripped[3:].strip()
+                if fenced and label:
+                    out.append(self.paint("  " + label, "gray"))
+                continue
+            if fenced:
+                out.append(self.paint("  │ " if self.unicode else "  | ", "gray") + self.paint(line, "cyan"))
+                continue
+            heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+            if heading:
+                out.append(self.paint(heading.group(2), "bold"))
+                continue
+            bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+            if bullet:
+                line = bullet.group(1) + ("• " if self.unicode else "- ") + bullet.group(2)
+            out.append(self.inline(line))
+        return self.fit("\n".join(out))
+
+    def inline(self, line):
+        if not self.color:
+            return line
+        line = re.sub(r"\*\*(.+?)\*\*", lambda m: self.paint(m.group(1), "bold"), line)
+        return re.sub(r"`([^`]+)`", lambda m: self.paint(m.group(1), "cyan"), line)
+
+    def notice(self, kind, text):
+        styles = {"ok": ("green",), "error": ("red",), "warn": ("yellow",), "info": ("gray",)}[kind]
+        mark = {"ok": self.ok, "error": self.fail, "warn": "!", "info": self.branch}[kind]
+        return self.fit(self.paint(mark, *styles) + " " + self.paint(clean(text), *(styles if kind != "ok" else ())))

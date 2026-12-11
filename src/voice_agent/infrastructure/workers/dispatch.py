@@ -25,7 +25,8 @@ async def dispatch_jobs(harness, stop, check_lease):
                 await asyncio.to_thread(check_lease)
                 next_lease_check = now + 1
             if harness.retention_days and now >= next_expiry:
-                await asyncio.to_thread(harness.store.expire, harness.retention_days)
+                expired = await asyncio.to_thread(harness.store.expire, harness.retention_days)
+                harness.forget_memory(expired or ())
                 next_expiry = now + 3600
             for sid, task in list(active.items()):
                 if task.done():

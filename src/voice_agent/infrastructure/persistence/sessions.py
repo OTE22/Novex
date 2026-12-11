@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from threading import Lock
 import json
+import logging
 import time
 import sqlite3
 import weakref
@@ -16,6 +17,7 @@ class SessionStore:
 
     def __init__(self, path):
         self.path = path
+        self.on_command_committed = None
         self._writer = Lock()
         self._sqlite = None
         if not str(path).startswith(("postgres://", "postgresql://")):
@@ -104,7 +106,12 @@ class SessionStore:
                 db.execute("""INSERT INTO model_continuations(session,id,content)
                     SELECT ?,id,content FROM model_continuations WHERE session=?""", (state["id"], session_id))
             db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, json.dumps(state)))
-            return state
+        if self.on_command_committed:
+            try:
+                self.on_command_committed(state, kind)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Command telemetry failed (%s)", type(exc).__name__)
+        return state
 
     def get(self, owner, sid):
         with self._connection() as db:
@@ -241,6 +248,7 @@ class SessionStore:
                 for table in ("deliveries", "events", "activity", "artifacts", "model_continuations"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+        return expired
 
     def artifact(self, owner, sid, key):
         with self._connection() as db:

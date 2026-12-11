@@ -10,6 +10,7 @@ def end_session(store: MessageBus, owner, sid, revision, key):
         if state["status"] == "uncertain":
             raise Conflict("Reconcile the external outcome before closing this session.")
         state.pop("fragment", None)
+        state.pop("tool_batch", None)
         state.update(status="ended", revision=revision + 1, pending=None, streamed=False, message="Session ended.")
         return state, "session_ended"
     return store.command(owner, sid, key, ["end", sid, revision], apply)

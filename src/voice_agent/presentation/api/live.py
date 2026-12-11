@@ -7,11 +7,12 @@ from voice_agent.application.ports.event_bus import session_channel
 from voice_agent.domain import Missing
 
 
-def live_stream(harness, owner, sid, after, request):
+def live_stream(harness, owner, sid, after, request, include_thinking=True):
     harness.get(owner, sid)
 
     async def generate():
         cursor = after
+        shown = None
         broker = harness.redis
         sub = None
         try:
@@ -34,6 +35,14 @@ def live_stream(harness, owner, sid, after, request):
                     yield f"id: {cursor}\ndata: {json.dumps(row)}\n\n"
                 if rows:
                     continue
+                # In-flight thinking and token estimates travel as unsequenced progress frames.
+                live = harness.live.get(owner, sid, include_thinking)
+                if live["version"] != shown and (live["active"] or shown is not None):
+                    shown = live["version"]
+                    yield f"event: progress\ndata: {json.dumps({'kind': 'progress', 'progress': live})}\n\n"
+                    if live["active"]:
+                        await asyncio.sleep(0.25)
+                        continue
                 yield ": heartbeat\n\n"
                 if sub:
                     try:

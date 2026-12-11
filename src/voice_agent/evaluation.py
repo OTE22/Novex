@@ -189,7 +189,7 @@ def main():
         report["regressions"] = [entry["case"] for entry in scores if not entry["passed"] and entry["case"] in passed_before]
     if config.opik_endpoint:
         from voice_agent.infrastructure.observability.opik import OpikExporter
-        exporter = OpikExporter(config.opik_endpoint)
+        exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name)
         report["opik_export_complete"] = exporter.evaluation(report)
     result = json.dumps(report, indent=2, ensure_ascii=False)
     if args.output:

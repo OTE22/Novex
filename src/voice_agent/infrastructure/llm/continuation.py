@@ -8,12 +8,10 @@ def continuation_for(message, origin):
         return None
     fields = {key: message[key] for key in ("content", "reasoning_content", "reasoning_details")
               if message.get(key)}
-    extra = calls[0].get("extra_content")
-    if not calls[0].get("id") and not fields and not extra:
+    bindings = [{k: c[k] for k in ("id", "extra_content") if c.get(k)} for c in calls]
+    if not fields and not any(bindings):
         return None
-    result = {"origin": origin, "id": calls[0].get("id"), "fields": fields}
-    if isinstance(extra, dict):
-        result["extra_content"] = extra
+    result = {"origin": origin, "calls": bindings, "fields": fields}
     if len(json.dumps(result)) > 256_000:
         raise ValueError("Model tool continuation exceeded the size limit.")
     return result
@@ -26,14 +24,18 @@ def wire_messages(messages, origin):
         msg = dict(message)
         state = msg.pop("_novex_continuation", None)
         if state and state["origin"] == origin and msg.get("tool_calls"):
-            call = msg["tool_calls"][0]
-            restored = dict(call)
-            if state["id"]:
-                ids[call["id"]] = state["id"]
-                restored["id"] = state["id"]
-            if "extra_content" in state:
-                restored["extra_content"] = state["extra_content"]
-            msg["tool_calls"] = [restored]
+            # Older persisted continuations store a single binding on the record itself.
+            bindings = state.get("calls", [state])
+            restored = []
+            for index, call in enumerate(msg["tool_calls"]):
+                item = dict(call)
+                binding = bindings[index] if index < len(bindings) else {}
+                if binding.get("id"):
+                    ids[call["id"]] = item["id"] = binding["id"]
+                if "extra_content" in binding:
+                    item["extra_content"] = binding["extra_content"]
+                restored.append(item)
+            msg["tool_calls"] = restored
             msg.update(state["fields"])
         if msg.get("role") == "tool" and msg.get("tool_call_id") in ids:
             msg["tool_call_id"] = ids[msg["tool_call_id"]]

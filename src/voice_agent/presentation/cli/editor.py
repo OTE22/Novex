@@ -52,7 +52,40 @@ def editor_command(command, arg):
     raise ValueError("Use /keymap bind KEY /help|/sessions|/status|/usage|/history or /keymap unbind KEY.")
 
 
-def make_editor(prefs, commands):
+def mode_bindings():
+    """Shift+Tab cycles permission modes, Ctrl+O shows the last thought, and Esc on an empty prompt interrupts."""
+    from prompt_toolkit.application import get_app
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.filters import Condition, vi_mode
+    from prompt_toolkit.key_binding import KeyBindings
+    bindings = KeyBindings()
+
+    def submit(event, text):
+        event.current_buffer.document = Document(text, cursor_position=len(text))
+        event.current_buffer.validate_and_handle()
+
+    @bindings.add("s-tab")
+    def cycle(event):
+        submit(event, "/mode next")
+
+    @bindings.add("c-o")
+    def last_thought(event):
+        submit(event, "/thinking last")
+
+    # Esc on an empty prompt interrupts the running task; with text it keeps its usual editing meaning.
+    # Vim mode keeps Esc for leaving insert mode.
+    @bindings.add("escape", filter=Condition(lambda: not get_app().current_buffer.text) & ~vi_mode, eager=True)
+    def interrupt(event):
+        submit(event, "/interrupt")
+    return bindings
+
+
+def make_editor(prefs, commands, toolbar=None):
     from prompt_toolkit import PromptSession
-    return PromptSession(vi_mode=prefs.get("vim") == "on", key_bindings=bindings_for(settings("keys")),
-                         completer=SlashCompleter(commands), complete_while_typing=True, reserve_space_for_menu=12)
+    from prompt_toolkit.key_binding import merge_key_bindings
+    from prompt_toolkit.styles import Style
+    keys = merge_key_bindings([mode_bindings(), bindings_for(settings("keys"))])
+    return PromptSession(vi_mode=prefs.get("vim") == "on", key_bindings=keys,
+                         completer=SlashCompleter(commands), complete_while_typing=True, reserve_space_for_menu=6,
+                         bottom_toolbar=toolbar, refresh_interval=0.15 if toolbar else None,
+                         style=Style.from_dict({"bottom-toolbar": "noreverse bg:default", "bottom-toolbar.text": ""}))

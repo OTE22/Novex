@@ -1,5 +1,6 @@
 import {useEffect, useId, useRef, useState} from "react";
-import {Activity, Check, ChevronRight, FlaskConical, History, KeyRound, Search, SlidersHorizontal, Wrench, X} from "lucide-react";
+import {Activity, Brain, Check, ChevronRight, FlaskConical, Gauge, History, KeyRound, Search, SlidersHorizontal, Wrench, X} from "lucide-react";
+import {MemoryPanel, UsagePanel} from "./agent.jsx";
 import {describeMetrics} from "../../agent-visualizer/metrics.js";
 import * as ws from "./workspace.js";
 
@@ -33,7 +34,8 @@ export function ConnectForm({onConnect}) {
     catch (err) { setError(err.message); setBusy(false); }
   }
   return <form className="form-stack" onSubmit={submit}>
-    <p>Enter the service token from your Novex server to open your conversations.</p>
+    <p>Run <code>novex web</code> in a terminal to open a signed-in browser, or paste the service token once.
+      This browser then stays signed in for 30 days.</p>
     <label>Service token<input name="token" autoFocus type="password" autoComplete="off" required placeholder="Paste service token"/></label>
     {error && <p className="error" role="alert">{error}</p>}
     <button className="primary" disabled={busy}>{busy ? "Connecting…" : "Connect"}</button>
@@ -128,6 +130,8 @@ export function Details({state, session, onAction}) {
         {replay ? "Return to live" : "Replay session"}</button>}
       {replay && !!replay.rows.length && <label className="scrubber">Event <input type="range" id="scrub" min="0" max={replay.rows.length-1}
         value={replay.index} onChange={e => ws.scrub(Number(e.target.value))}/><small>{event.sequence} · {event.kind}</small></label>}</section>
+    <section><h3><Gauge/>Usage and context</h3><UsagePanel state={state} session={session}/></section>
+    <section><h3><Brain/>Session memory</h3><MemoryPanel session={session}/></section>
     <section><h3><SlidersHorizontal/>Session metrics</h3><p>{session ? describeMetrics(session) : "Choose a conversation to see metrics."}</p></section>
     <section><h3><Wrench/>Connected tools</h3>{state.tools.length ? state.tools.map(t => <p key={t.name}>{t.name} <small>{t.policy}</small></p>) :
       <p className="subtle">No tools configured.</p>}</section>

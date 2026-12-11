@@ -38,7 +38,7 @@ class PeerOffer(BaseModel):
     language: Literal["en", "ar"] = "en"
 
 
-def install_speech(app, harness, authenticate, actor_dep):
+def install_speech(app, harness, authenticate, actor_dep, socket_actor=None):
     token = os.environ.get("DEEPGRAM_API_KEY")
     adapter = DeepgramSpeech(token, os.environ.get("VOICE_AGENT_STT_MODEL", "nova-3"),
                              os.environ.get("VOICE_AGENT_TTS_MODEL", "aura-2-thalia-en")) if token else None
@@ -78,7 +78,8 @@ def install_speech(app, harness, authenticate, actor_dep):
         await websocket.accept()
         try:
             hello = await asyncio.wait_for(websocket.receive_json(), 5)
-            actor = authenticate("Bearer " + str(hello.get("token", "")))
+            token = str(hello.get("token") or "")
+            actor = authenticate("Bearer " + token) if token or not socket_actor else socket_actor(websocket)
             state = await asyncio.to_thread(harness.get, actor, sid)
             if state["status"] == "ended":
                 raise ValueError("Session has ended.")

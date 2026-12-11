@@ -35,7 +35,7 @@ def test_controls_replay_fork_archive_and_purge(tmp_path):
         harness.model.respond.return_value = {"content": "First, gather notes."}
         assert harness.dispatch_one()
         messages, tools, _ = harness.model.respond.call_args.args
-        assert tools == {} and "without executing" in messages[0]["content"]
+        assert tools == {} and "Do not change anything" in messages[0]["content"]
         assert any("Write concise notes" in m["content"] for m in messages)
         assert control("archive", "stale", 0).status_code == 409
         rev = plan["revision"]

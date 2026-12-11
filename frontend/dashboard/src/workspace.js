@@ -6,8 +6,11 @@ export const titleOf = session => session?.name ||
 
 const initial = {
   connected: false, sessions: [], session: null, events: [], replay: null, removed: false,
-  profile: {}, providers: [], tools: [], reports: [], modes: {}, recording: false, partial: "", analyser: null, notice: ""
+  profile: {}, providers: [], tools: [], reports: [], modes: {}, recording: false, partial: "", analyser: null, notice: "",
+  progress: null, thought: null, account: null
 };
+export const MODES = ["manual", "accept-edits", "plan", "auto"];
+export const modeOf = session => session?.plan_mode ? "plan" : session?.approval_mode || "manual";
 let state = initial, credential = "", generation = 0, stream, retry, loginAttempt = 0;
 const listeners = new Set();
 const receipts = new Map();
@@ -19,8 +22,11 @@ function update(changes) {
 }
 export const warn = err => update({notice: err?.message || String(err || "")});
 
+// The browser signs in once through /auth/login or a terminal link; the service then keeps an
+// HttpOnly cookie, so the page never stores the token. A bearer token is sent only if one was set.
+const auth = (token = credential) => token ? {Authorization: "Bearer " + token} : {};
 async function request(path, {body, method, signal, token = credential} = {}) {
-  const headers = {Authorization: "Bearer " + token};
+  const headers = auth(token);
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(path, {method: method || (body === undefined ? "GET" : "POST"),
     headers, signal, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error"});
@@ -80,7 +86,7 @@ function link(id) {
 }
 function activate(session, g) {
   if (g !== generation) return;
-  update({session, events: [], replay: null, removed: false});
+  update({session, events: [], replay: null, removed: false, progress: null, thought: null});
   link(session.id);
   follow(g, session.id, session.sequence, 0);
 }
@@ -98,13 +104,28 @@ export async function newChat() {
   activate(session, g);
   return session;
 }
+export async function signIn(token) {
+  const res = await fetch("/auth/login", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({token}), redirect: "error"});
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw Error(typeof data.detail === "string" ? data.detail : "Sign-in failed (" + res.status + ").");
+  }
+}
+export async function restore() {
+  const res = await fetch("/auth/session", {redirect: "error"}).catch(() => null);
+  if (!res?.ok) return false;
+  await connect();
+  return true;
+}
 export async function connect(token, fresh = false) {
+  if (token) await signIn(token);
   const attempt = ++loginAttempt;
-  const get = path => request(path, {token});
+  const get = path => request(path, {token: ""});
   const [sessions, profile, modes, providers, tools, reports] = await Promise.all(
     ["/sessions", "/configuration", "/speech", "/models", "/tools", "/evaluations"].map(get));
   if (attempt !== loginAttempt) return;
-  credential = token;
+  credential = "";
   update({connected: true, sessions, profile, modes, providers, tools, reports, notice: ""});
   const requested = new URLSearchParams(location.search).get("session");
   if (requested && !sessions.some(s => s.id === requested)) {
@@ -118,6 +139,7 @@ export function disconnect() {
   credential = "";
   link(null);
   update(initial);
+  fetch("/auth/logout", {method: "POST", redirect: "error"}).catch(() => {});
 }
 async function follow(g, id, initialSequence, after) {
   if (g !== generation) return;
@@ -129,7 +151,7 @@ async function follow(g, id, initialSequence, after) {
   }
   try {
     const res = await fetch("/sessions/" + id + "/live?after=" + after,
-      {headers: {Authorization: "Bearer " + credential}, signal: stream.signal, redirect: "error"});
+      {headers: auth(), signal: stream.signal, redirect: "error"});
     if (g !== generation) return;
     if (res.status === 404) { await removed(); return; }
     if (!res.ok) throw Error("Conversation stream unavailable.");
@@ -145,6 +167,7 @@ async function follow(g, id, initialSequence, after) {
         buffer = buffer.slice(end + 2);
         if (!event) continue;
         if (event.kind === "session_removed") { await removed(); return; }
+        if (event.kind === "progress") { showProgress(event.progress); continue; }
         if (event.sequence <= after) continue;
         after = event.sequence;
         update({events: [...state.events.slice(-249), {sequence: after, kind: event.kind}]});
@@ -155,14 +178,47 @@ async function follow(g, id, initialSequence, after) {
   } catch (err) { if (g === generation && err.name !== "AbortError") warn(err); }
   if (g === generation) retry = setTimeout(() => follow(g, id, initialSequence, after), 500);
 }
+function showProgress(progress) {
+  if (!progress || state.replay) return;
+  // Keep the finished call's thinking so the transcript can show "Thought for Ns" after it ends.
+  const thought = progress.thinking_chars ? progress : state.thought;
+  update({progress, thought});
+}
+export async function setMode(session, mode) {
+  if (!MODES.includes(mode)) throw Error("Unknown mode.");
+  const result = await command("/sessions/" + session.id + "/manage", {action: "mode", value: mode, revision: session.revision});
+  apply(result);
+  return result;
+}
+export async function raiseBudget(session) {
+  apply(await command("/sessions/" + session.id + "/manage", {action: "budget", value: "raise", revision: session.revision}));
+}
+export async function approveAndSwitch(session, mode) {
+  const updated = await setMode(session, mode);
+  apply(await command("/sessions/" + session.id + "/decisions", {action: "approve", revision: updated.revision}));
+}
+export async function refreshAccount() {
+  const account = await api("/configuration/account").catch(() => null);
+  update({account});
+}
+export async function compact(session) {
+  apply(await command("/sessions/" + session.id + "/compact", {revision: session.revision}));
+}
 export async function send(text) {
   if (!text.trim() || !state.connected || state.replay) return;
   const session = state.session || await newChat();
   if (!session || state.session?.id !== session.id) return;
   voice.interrupt();
   const result = await command("/sessions/" + session.id + "/turns", {text, revision: session.revision});
+  update({thought: null});
   apply(result);
   return session.id;
+}
+export async function refreshTools() {
+  const id = state.session?.id;
+  const selection = state.session?.shared_path?.path;
+  const tools = await api(id ? "/tools?session=" + encodeURIComponent(id) : "/tools");
+  if (id === state.session?.id && selection === state.session?.shared_path?.path) update({tools});
 }
 export async function act(session, action) {
   if (state.session?.id !== session.id || state.session.revision !== session.revision || state.replay) {
@@ -207,7 +263,7 @@ export async function saveKey(provider, key) {
 }
 export async function downloadArtifact(sid, artifact) {
   const response = await fetch("/sessions/" + sid + "/artifacts/" + encodeURIComponent(artifact.id),
-    {headers: {Authorization: "Bearer " + credential}, redirect: "error"});
+    {headers: auth(), redirect: "error"});
   if (!response.ok) throw Error("Artifact unavailable.");
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");

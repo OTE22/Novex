@@ -1,0 +1,243 @@
+// Agent-style transcript pieces: tool steps, thinking, approvals, the mode picker and the usage footer.
+import {useEffect, useState} from "react";
+import {Brain, Check, ChevronRight, Gauge, ShieldAlert, Sparkles, TerminalSquare, X} from "lucide-react";
+import * as ws from "./workspace.js";
+
+const VERBS = {
+  repo__ls: "List", repo__read: "Read", repo__write: "Write", repo__edit: "Update", repo__shell: "Bash",
+  worker__ls: "List", worker__read: "Read", worker__write: "Write", worker__edit: "Update", worker__bash: "Bash",
+  worker__run_python: "Python", delegate_research: "Task", web__web_search_exa: "Web search", web__web_fetch_exa: "Fetch"
+};
+export const MODE_LABELS = {manual: "Ask before edits", "accept-edits": "Accept edits", plan: "Plan mode", auto: "Auto"};
+
+export function tokens(n) {
+  n = n || 0;
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1e6) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+}
+export function money(v) {
+  if (v === null || v === undefined) return "?";
+  if (v === 0) return "$0";
+  return v < 1 ? "$" + v.toFixed(4) : "$" + v.toFixed(2);
+}
+export function seconds(ms) {
+  const s = (ms || 0) / 1000;
+  return s < 10 ? s.toFixed(1) + "s" : s < 60 ? Math.round(s) + "s" : Math.floor(s / 60) + "m " + Math.round(s % 60) + "s";
+}
+function parse(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+function detail(name, args) {
+  if (!args || typeof args !== "object") return "";
+  for (const key of ["command", "path", "query", "url", "source", "expression"]) {
+    if (typeof args[key] === "string") return args[key];
+  }
+  if (Array.isArray(args.objectives)) return args.objectives.length + " objectives";
+  if (name.endsWith("__ls")) return ".";
+  return "";
+}
+function summary(result) {
+  if (!result) return "";
+  if (result.error) return "Error: " + result.error;
+  if (Array.isArray(result)) return result.length + " results";
+  if (typeof result.exit_code === "number") return "exit " + result.exit_code + (result.timed_out ? " · timed out" : "");
+  if (Array.isArray(result.entries)) return result.entries.length + " entries";
+  if (typeof result.text === "string") return result.text.split("\n").length + " lines";
+  if (result.edited) return "Updated · " + (result.replacements || 1) + " replacement" + (result.replacements === 1 ? "" : "s");
+  if (result.written) return "Wrote " + (result.bytes || 0) + " bytes";
+  return "Done";
+}
+
+// Turn the stored history into rows: messages, and tool calls joined with their results.
+export function timeline(history) {
+  const rows = [], calls = new Map();
+  for (const m of history || []) {
+    if (m.role === "user" && typeof m.content === "string" && m.content) rows.push({type: "user", text: m.content});
+    else if (m.role === "assistant") {
+      if (typeof m.content === "string" && m.content) rows.push({type: "assistant", text: m.content});
+      for (const call of m.tool_calls || []) {
+        const row = {type: "tool", id: call.id, name: call.function?.name || "tool", args: parse(call.function?.arguments || "{}")};
+        calls.set(call.id, row);
+        rows.push(row);
+      }
+    } else if (m.role === "tool" && calls.has(m.tool_call_id)) {
+      const row = calls.get(m.tool_call_id);
+      row.raw = m.content;
+      row.result = parse(m.content);
+    }
+  }
+  return rows;
+}
+
+export function ToolStep({row}) {
+  const [open, setOpen] = useState(false);
+  const failed = row.result?.error || (typeof row.result?.exit_code === "number" && row.result.exit_code !== 0);
+  const done = row.raw !== undefined;
+  const output = typeof row.result?.output === "string" ? row.result.output : typeof row.result?.text === "string" ?
+    row.result.text : row.raw;
+  return <div className={"tool-step" + (failed ? " failed" : done ? " done" : " running")}>
+    <button className="tool-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <i className="step-dot"/><b>{VERBS[row.name] || row.name}</b>
+      <span className="tool-detail">{detail(row.name, row.args)}</span>
+      <ChevronRight size={14} className={open ? "chev open" : "chev"}/></button>
+    {done && <div className="tool-result"><span className="branch">⎿</span>{summary(row.result)}</div>}
+    {open && <pre className="tool-output">{(row.name.endsWith("__edit") && row.args ?
+      diffText(row.args) : "") + (output ? String(output).slice(0, 6000) : JSON.stringify(row.args, null, 2))}</pre>}
+  </div>;
+}
+function diffText(args) {
+  const old = String(args.old_text || "").split("\n").map(l => "- " + l);
+  const next = String(args.new_text || "").split("\n").map(l => "+ " + l);
+  return [...old, ...next].join("\n") + "\n\n";
+}
+
+export function Thinking({progress, thought, live}) {
+  const [open, setOpen] = useState(false);
+  const source = live ? progress : thought;
+  if (!source || !source.thinking_chars) return null;
+  const active = live && progress.active && progress.phase === "thinking";
+  const text = source.thinking || "";
+  return <div className={"thinking" + (active ? " active" : "")}>
+    <button onClick={() => setOpen(!open)} aria-expanded={open}>
+      <Brain size={15}/>{active ? "Thinking…" : "Thought for " + seconds(source.thinking_ms)}
+      <small>~{tokens(source.thinking_chars / 4)} tokens</small><ChevronRight size={13} className={open ? "chev open" : "chev"}/></button>
+    {(open || active) && text && <div className={"thinking-text" + (open ? "" : " peek")}>{open ? text : text.slice(-320)}</div>}
+  </div>;
+}
+
+export function Working({session, progress}) {
+  const [, tick] = useState(0);
+  useEffect(() => { const t = setInterval(() => tick(n => n + 1), 250); return () => clearInterval(t); }, []);
+  const busy = ["queued", "approved", "executing"].includes(session.status);
+  if (!busy) return null;
+  const live = progress?.active ? progress : null;
+  const label = session.status === "executing" ? "Running " + (VERBS[session.pending?.tool] || session.pending?.tool || "tool") :
+    {thinking: "Thinking", responding: "Responding", calling: "Planning the next step", waiting: "Waiting for the model"}[live?.phase] ||
+    (session.finalize_reason ? "Writing the answer" : "Thinking");
+  const parts = [];
+  if (live) parts.push(seconds(live.elapsed_ms));
+  if (live?.estimated_output_tokens) parts.push("↓ " + tokens(live.estimated_output_tokens) + " tokens");
+  if (live?.attempt) parts.push("fallback " + String(live.model || "").split("/").pop());
+  parts.push("esc to interrupt");
+  return <div className="working" role="status"><Sparkles size={15} className="spin"/><b>{label}…</b><small>({parts.join(" · ")})</small></div>;
+}
+
+export function ApprovalCard({session, onAction}) {
+  const call = session.pending || {};
+  const args = call.arguments || {};
+  const [busy, setBusy] = useState(false);
+  const run = async fn => { if (busy) return; setBusy(true); try { await fn(); } catch (e) { ws.warn(e); } finally { setBusy(false); } };
+  let body;
+  if (call.tool?.endsWith("__edit")) body = <pre className="diff">{String(args.old_text || "").split("\n").map((l, i) =>
+    <span key={"o" + i} className="del">- {l}{"\n"}</span>)}{String(args.new_text || "").split("\n").map((l, i) =>
+    <span key={"n" + i} className="add">+ {l}{"\n"}</span>)}</pre>;
+  else if (call.tool?.endsWith("__write")) body = <pre className="diff">{String(args.text || "").split("\n").slice(0, 40).map((l, i) =>
+    <span key={i} className="add">+ {l}{"\n"}</span>)}</pre>;
+  else if (typeof args.command === "string") body = <pre className="command"><TerminalSquare size={14}/> {args.command}</pre>;
+  else body = <pre>{JSON.stringify(args, null, 2)}</pre>;
+  const where = call.tool?.startsWith("repo__") ? "Runs on your computer, in the shared folder." :
+    call.tool?.startsWith("worker__") ? "Runs in the isolated sandbox." : "Acts through an external connector.";
+  const upgrade = call.upgrade;
+  return <div className="approval-card" role="group" aria-label="Approval request">
+    <h3><ShieldAlert size={17}/>{VERBS[call.tool] || call.tool}<span>{args.path || ""}</span></h3>
+    <div id="proposal">{body}</div>
+    <p className="subtle">{where}</p>
+    <div className="choices">
+      <button className="primary" aria-label="Approve action" disabled={busy} onClick={() => run(() => onAction("approve"))}><Check size={15}/>Yes</button>
+      {upgrade && <button className="secondary" disabled={busy} onClick={() => run(() => ws.approveAndSwitch(session, upgrade))}>
+        Yes, and {upgrade === "accept-edits" ? "accept edits from now on" : "switch to auto mode"}</button>}
+      <button className="secondary" disabled={busy} onClick={() => run(() => onAction("cancel"))}><X size={15}/>No, tell Novex what to do</button>
+    </div>
+  </div>;
+}
+
+export function ModePicker({session, disabled}) {
+  const mode = ws.modeOf(session);
+  const change = value => ws.setMode(session, value).catch(ws.warn);
+  return <label className={"mode-picker mode-" + mode} title="Permission mode (Shift+Tab cycles)">
+    <select aria-label="Permission mode" value={mode} disabled={disabled || !session} onChange={e => change(e.target.value)}>
+      {ws.MODES.map(m => <option key={m} value={m}>{MODE_LABELS[m]}</option>)}</select></label>;
+}
+
+export function ContextMeter({session, compact = false}) {
+  const used = Math.max(0, Math.min(session?.context?.used || 0, 1));
+  const level = used < 0.6 ? "ok" : used < 0.85 ? "warn" : "full";
+  const window = session?.context?.window_tokens;
+  const title = Math.round(used * 100) + "% of the context used" + (window ? " (" + tokens(window) + " token window)" : "") +
+    ". Novex compacts earlier exchanges automatically at 85%.";
+  return <span className={"context-meter " + level} title={title}>
+    <span className="bar"><i style={{width: Math.max(used * 100, used ? 3 : 0) + "%"}}/><em/></span>
+    {!compact && <small>{Math.round(used * 100)}% context</small>}</span>;
+}
+
+export function TurnSummary({session}) {
+  const turn = session?.turn_usage;
+  if (!turn?.calls || !["done", "failed", "cancelled", "uncertain"].includes(session.status)) return null;
+  const parts = [turn.calls + " model call" + (turn.calls === 1 ? "" : "s"), tokens(turn.input) + " in", tokens(turn.output) + " out"];
+  if (turn.reasoning) parts.push(tokens(turn.reasoning) + " thinking");
+  if (turn.cost !== undefined) parts.push(money(turn.cost));
+  parts.push(seconds(turn.ms));
+  return <div className="turn-summary"><span className="branch">⎿</span>{parts.join(" · ")}</div>;
+}
+
+export function UsageFooter({session, profile}) {
+  if (!session) return null;
+  const usage = session.usage || {}, call = session.last_call || {};
+  const model = (call.model || profile.model || "").split("/").pop();
+  const info = profile.model_info || {};
+  const free = call.free || info.free || /(:free|-free)$/.test(call.model || profile.model || "");
+  const total = usage.total_tokens || (usage.input || 0) + (usage.output || 0);
+  return <span className="usage-footer">
+    <span className={"tier " + (free ? "free" : "paid")}>{model}{free ? " · free" : ""}</span>
+    <ContextMeter session={session}/>
+    <span><Gauge size={12}/> {tokens(total)} tokens{usage.cost !== undefined ? " · " + money(usage.cost) : ""}</span>
+  </span>;
+}
+
+export function UsagePanel({state, session}) {
+  useEffect(() => { ws.refreshAccount(); }, [session?.id]);
+  if (!session) return <p className="subtle">Choose a conversation to see usage.</p>;
+  const usage = session.usage || {}, call = session.last_call, context = session.context || {};
+  const budget = state.profile.budget || {};
+  const rows = [
+    ["Tokens", `${tokens(usage.input)} in · ${tokens(usage.output)} out · ${tokens(usage.reasoning)} thinking · ${tokens(usage.cached)} cached`],
+    ["Cost", money(usage.cost) + (usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced calls)` : "")],
+    ["Model calls", String(usage.calls || 0)]];
+  if (call) rows.push(["Last call", `${call.model} · ${tokens(call.input)} in · ${tokens(call.output)} out · ${money(call.cost)} · ${seconds(call.ms)}` +
+    (call.reported ? "" : " · no usage reported")]);
+  return <div className="usage-panel">
+    {rows.map(([k, v]) => <p key={k}><b>{k}</b><span>{v}</span></p>)}
+    <p><b>Context</b><span><ContextMeter session={session}/> {context.window_tokens ? "of " + tokens(context.window_tokens) + " tokens" : ""}</span></p>
+    <button className="secondary" onClick={() => ws.compact(session).catch(ws.warn)}>Compact now</button>
+    {Object.keys(budget).length > 0 && <p><b>Budget</b><span>{Object.entries(budget).map(([k, v]) => k.replace("_", " ") + " " + v).join(", ")}
+      {session.budget_raises ? ` · raised ${session.budget_raises}×` : ""}</span></p>}
+    {session.budget_paused && <button className="primary" onClick={() => ws.raiseBudget(session).catch(ws.warn)}>Raise budget</button>}
+    {(state.account?.accounts || []).map(a => <p key={a.provider}><b>{a.provider}</b><span>{a.error ||
+      (a.free_tier ? "Free tier" : "Paid tier") + " · " + money(a.usage_usd) + " used" +
+      (a.limit_usd ? " of " + money(a.limit_usd) + " · " + money(a.remaining_usd) + " left" : "")}</span></p>)}
+  </div>;
+}
+
+// What the session carries forward: the compaction summary, project instruction files and saved preferences.
+export function MemoryPanel({session}) {
+  const [memory, setMemory] = useState(null);
+  const key = session ? session.id + ":" + (session.compaction?.count || 0) + ":" + (session.shared_path?.path || "") : "";
+  useEffect(() => {
+    if (!session) return;
+    let live = true;
+    ws.api("/sessions/" + encodeURIComponent(session.id) + "/memory").then(m => live && setMemory(m)).catch(() => live && setMemory(null));
+    return () => { live = false; };
+  }, [key]);
+  if (!session) return <p className="subtle">Choose a conversation to see its memory.</p>;
+  if (!memory) return <p className="subtle">Loading memory…</p>;
+  const preferences = Object.keys(memory.preferences || {}).length;
+  return <div className="memory-panel">
+    <p><b>Compactions</b><span>{memory.compactions ? `${memory.compactions} · through message ${memory.through}` : "None yet"}</span></p>
+    <p><b>Project instructions</b><span>{memory.instructions.length ? memory.instructions.join(", ") : "None (add AGENTS.md to the shared folder)"}</span></p>
+    <p><b>Saved preferences</b><span>{preferences}</span></p>
+    {memory.file && <p><b>Memory file</b><span className="mono">{memory.file}</span></p>}
+    {memory.summary ? <pre className="memory-summary">{memory.summary}</pre>
+      : <p className="subtle">No summary yet. Novex writes one when it compacts, at 85% context or with Compact now.</p>}
+  </div>;
+}

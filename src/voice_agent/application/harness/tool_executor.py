@@ -1,4 +1,5 @@
 """Validate proposed and previously approved calls against current discovery results."""
+import json
 from jsonschema import Draft202012Validator
 from referencing import Registry
 
@@ -9,7 +10,30 @@ def validate_call(tool, arguments):
     validator = Draft202012Validator(tool.schema, registry=Registry())
     error = next(validator.iter_errors(arguments), None)
     if error:
-        raise ValueError(f"Invalid tool arguments at {error.json_path} ({error.validator}).")
+        detail = f"{error.validator}: expected {error.validator_value}" if error.validator == "type" else error.validator
+        raise ValueError(f"Invalid tool arguments at {error.json_path} ({detail}).")
+
+
+def repair_arguments(tool, arguments):
+    """Decode top-level arrays or objects that a model sent as JSON text, when that is what the schema expects.
+
+    The repaired arguments are what the operator reviews and what runs; anything else is left for validation to refuse.
+    """
+    properties = (tool.schema or {}).get("properties") if isinstance(tool.schema, dict) else None
+    if not isinstance(arguments, dict) or not isinstance(properties, dict):
+        return arguments
+    repaired = dict(arguments)
+    for key, value in arguments.items():
+        expected = (properties.get(key) or {}).get("type") if isinstance(properties.get(key), dict) else None
+        if expected not in {"array", "object"} or not isinstance(value, str):
+            continue
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(decoded, list if expected == "array" else dict):
+            repaired[key] = decoded
+    return repaired
 
 
 def resolve_tool(tools, call):

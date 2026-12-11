@@ -1,4 +1,4 @@
-# Novex
+# Novex - CREATED BY OTE22-ALIABBASS
 
 Novex is a tool-driven agent with CLI, interactive terminal, FastAPI, web and voice interfaces. Ask “What’s on my calendar tomorrow?” and the model selects a tool advertised by your external connector. That connector owns the calendar, account authorization and event semantics. Adding another business system uses the same registry.
 
@@ -12,13 +12,22 @@ $env:VOICE_AGENT_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(
 $server = Start-Process -FilePath ".\.venv\Scripts\novex.exe" -ArgumentList "serve" -WindowStyle Hidden -PassThru
 ```
 
-Open **http://127.0.0.1:8765/** and enter the service token from your shell (PowerShell can copy it with `$env:VOICE_AGENT_TOKEN | Set-Clipboard`). The token stays in browser memory. For an interactive terminal, run `uv run novex tui --timezone Asia/Beirut`. CLI commands include `start`, `list`, `show`, `tools`, `turn`, `approve`, `cancel`, `end` and `events`. Reopen the same session with `tui --session ID`. Stop the example background process with `Stop-Process -Id $server.Id`. API documentation is at `/docs`.
+Run `uv run novex web` to open **http://127.0.0.1:8765/** already signed in, or enter the service token once in the browser (PowerShell can copy it with `$env:VOICE_AGENT_TOKEN | Set-Clipboard`). See [Web sign-in](#web-sign-in). For an interactive terminal, run `uv run novex tui --timezone Asia/Beirut`. CLI commands include `start`, `list`, `show`, `tools`, `turn`, `approve`, `cancel`, `end` and `events`. Reopen the same session with `tui --session ID`. Stop the example background process with `Stop-Process -Id $server.Id`. API documentation is at `/docs`.
 
-To reuse a token across restarts, store it as `VOICE_AGENT_TOKEN=...` in the Git-ignored `.env` file in the repository root. Start the service with `uv run --frozen --env-file .env novex serve`. Paste the value after the equals sign into **Service token**. Use the same `--env-file .env` option for terminal clients. The [environment template](.env.example) lists optional settings for models, voice and messaging.
+To reuse a token across restarts, store it as `VOICE_AGENT_TOKEN=...` in the Git-ignored `.env` file in the repository root. To start the service manually, run `uv run --frozen --env-file .env novex serve`. `novex web` reads it from there, so you don't need to paste it. The [environment template](.env.example) lists optional settings for models, voice and messaging.
 
 ### Web chat
 
-Open **http://127.0.0.1:8765/**, choose **Connect to service** in the sidebar, and enter your Novex service token. On a phone, use the sidebar button in the upper left. Choose **New chat** or resume a conversation from the sidebar. **Enter** sends a message and **Shift+Enter** inserts a new line. **Ctrl+K** or **⌘K** searches your chats.
+### Web sign-in
+
+You sign the browser in once, not on every visit:
+
+- **From a terminal:** `novex web` opens the workspace signed in, and `novex web SESSION_ID` or `/web` inside the terminal opens a specific chat. The link is valid for two minutes, works once, and never contains the token. On a remote server, `novex web --print` prints the link so you can open it on another device.
+- **In the browser:** choose **Connect to service** and paste the token. The service swaps it for a cookie, and the page does not keep the token.
+
+The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites cannot send it (`SameSite=Strict`), and it is HTTPS-only when the service is reached over HTTPS. Any change sent with the cookie must come from the workspace's own origin. Opening the workspace renews the cookie. **Sign out** in the Workspace panel clears it. Changing `VOICE_AGENT_TOKEN` signs out every browser at once, because cookies are signed with a key derived from that token. A cookie from `VOICE_AGENT_VIEWER_TOKEN` stays read-only and cannot create sign-in links. Scripts and the terminal still send the bearer token in an `Authorization` header.
+
+Open **http://127.0.0.1:8765/** and sign in as above. On a phone, use the sidebar button in the upper left. Choose **New chat** or resume a conversation from the sidebar. **Enter** sends a message and **Shift+Enter** inserts a new line. **Ctrl+K** or **⌘K** searches your chats.
 
 The model menu at the top opens **Runtime configuration**. Choose a provider, enter its API key if required, and select **Use model**. In the composer, the microphone starts voice input and the sliders open voice settings. **Activity** opens session events, replay, tools and evaluation reports. Tool approvals appear directly in the conversation.
 
@@ -26,7 +35,9 @@ The service and Python wheel ship the built React client. To edit the frontend, 
 
 ### Interactive terminal commands
 
-Start the interactive client with `uv run --frozen --env-file .env novex tui`. Type **/** to see commands with descriptions as you type. Use **↑/↓** to highlight a command and **Enter** to run it. Type `/help codex` to include deferred integrations. [Terminal command inventory](docs/codex-terminal-commands.md)
+Type **`novex`** from any directory to start a chat. To install the command on a new machine, run `uv tool install --editable .` from this checkout, then `uv tool update-shell` and open a new terminal. The editable installation reads the checkout's `.env`. A bare launch starts the configured local service on port 8765 if needed. Use `novex resume SESSION_ID` to reopen a conversation on the running service. Inside the repository, `uv run --frozen novex` also opens the TUI.
+
+While Novex works, the status line shows the current tool and elapsed time. Type a new message to steer the turn or **/** to see commands with descriptions. Use **↑/↓** to highlight a command and **Enter** to run it. Type `/help codex` to include deferred integrations. [Terminal command inventory](docs/codex-terminal-commands.md)
 
 Enter **/models** to open the provider list. Highlight a provider and press **Enter**. For a hosted provider, paste the API key into the masked field or press **Enter** to reuse a configured key. A keyless local engine goes straight to its model list. Type to filter models, then use **↑/↓** and **Enter** to activate one across the running service. **Esc** goes back. Scripts can still use `novex models PROVIDER` and `novex model PROVIDER/MODEL-ID`.
 
@@ -42,7 +53,9 @@ Type `/help` at the `>` prompt to see the command list. From your shell, run `uv
 | `/usage` or `/stats` | Show user turns, the last model context size in characters, and cumulative main-agent token counts and cost when the provider reports them. Missing usage appears as `unreported`. Delegated model usage is currently omitted. |
 | `/models [PROVIDER [SEARCH]]` | Open the interactive provider and model picker. Supply a provider to print its catalog, optionally filtered by search text. |
 | `/model [PROVIDER/MODEL-ID]` | Show or select the service-wide primary model. Previously configured model names also work. |
-| `/fork`, `/side QUESTION`, `/plan PROMPT`, `/goal TEXT` | Branch a transcript, ask a side question, plan with tools disabled, or track a persistent objective. |
+| `/fork`, `/side QUESTION`, `/plan PROMPT`, `/goal TEXT` | Branch a transcript, ask a side question, research read-only and write a plan, or track a persistent objective. |
+| `/mode [manual\|accept-edits\|plan\|auto]`, Shift+Tab | Show or set the permission mode. Shift+Tab cycles manual → accept edits → plan → auto. See [Permission modes](#permission-modes). |
+| `y`, `a`, `n` | Answer an approval card: yes; yes and switch to the mode that allows this kind of action; or no. `/approve` and `/cancel` still work in scripts. |
 | `/rename NAME`, `/archive`, `/export FILE` | Name or archive an idle session, or export its transcript to a new Markdown file on this client. |
 | `/quit` or `/exit` | Disconnect the terminal. Use `/end` to close the session itself. |
 
@@ -50,7 +63,7 @@ Use `/tool NAME [JSON]` for a direct tool call. For ordinary text beginning with
 
 At the interactive `>` prompt, type `/skills` to list the skill names loaded by the server. Configure `skills_dir` in your agent JSON to load skills. The path is relative to that JSON file. For example, a config in `examples/` can use `"skills_dir": "../skills"` to load the bundled `concise-answers` skill.
 
-Type `/compact` after a turn finishes to shorten future model prompts. The server saves bounded excerpts of up to eight recent completed exchanges and keeps the full transcript for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
+Type `/compact` after a turn finishes to shorten future model prompts. The model writes a markdown summary of the earlier conversation (goal, key facts and decisions, files and changes, open tasks, preferences), which replaces those messages in future prompts. If that call fails, bounded excerpts of up to eight recent exchanges are kept instead. The full transcript stays in the journal for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
 
 ## Connect your model and external tools
 
@@ -164,6 +177,20 @@ To use the writer from a client terminal, set `VOICE_AGENT_URL` to `http://127.0
 
 The sandbox worker exposes `pwd`, `ls`, `cd`, `read`, `write`, `edit`, `diagnostics` and `bash` as tools the **model** can call from any interface. Each session starts with an empty `/work` directory. Files and the working directory persist in the worker across calls and restarts. Your terminal checkout and the worker workspace are separate locations.
 
+To read code on the computer running Novex, enable `"chat_file_browsing": true` in the service profile. In the browser chat or TUI, send a standalone absolute Windows path such as `D:\Projects\MyApp`, or type `/repo "D:\Projects\My App\main.py"`. Then ask your question. A folder grants `repo__ls` and `repo__read` for its descendants. A single file grants only `repo__read` for that file. Text reads are paginated UTF-8. The chosen contents can enter the configured model's context when it calls these tools. A new local `novex` chat shares the folder it was launched from. Use `novex tui --no-share` to skip this.
+
+To give every new chat a folder (web, terminal, and the linked Telegram or WhatsApp chat), set `"workspace_folder"` in the profile. A relative path starts at the profile's own folder, so `".."` next to `config/novex-local.json` means the checkout. The harness attaches the folder when an operator session starts, so every interface gets the same tools. A chat created before the setting, with no folder, picks the folder up on its next typed message and shows a "Shared folder" note. `/repo --clear` keeps a chat without one. The service refuses to start if the folder is missing. A terminal launched from another folder still switches to its launch folder.
+
+To let Novex change the shared selection the way a coding assistant does, also enable `"chat_file_editing": true`. The selection then also grants `repo__write` (create or overwrite a UTF-8 file, creating missing folders) and `repo__edit` (exact text replacement). A folder also grants `repo__shell`, which runs a PowerShell command on Windows or an `sh` command elsewhere, with the shared folder as the working directory. In the default manual mode, every call to these tools waits for your approval of that exact proposal. The [permission modes](#permission-modes) can let edits, or routine commands as well, run without asking. Commands run with your user account on your real computer, not in the sandbox. They can reach anything that account can reach, so read each proposed command before you approve it. They time out after 120 seconds by default, with a 600-second maximum. Environment variables whose names look like credentials are removed. A running command is not stopped by `/cancel`.
+
+OpenCode Zen is a built-in provider named `opencode`, with chat completions at `https://opencode.ai/zen/v1` and the key in `OPENCODE_API_KEY`. Its catalog lists only models served through chat completions, and `/models` marks free and tool-capable rows. Free Zen models such as `opencode/big-pickle` and `opencode/deepseek-v4.1-flash-free` still need an OpenCode API key outside the OpenCode app. A keyless request returns `FreeUsageLimitError`. NVIDIA's free developer key, `NVIDIA_API_KEY` from build.nvidia.com, serves `nvidia/minimaxai/minimax-m3.1-flash` and `nvidia/z-ai/glm-5.3-flash`. Z.ai has two built-in routes that share `ZAI_API_KEY`. `zai` is the pay-as-you-go API, and `zai-coding` is the GLM Coding Plan endpoint at `https://api.z.ai/api/coding/paas/v4`. Z.ai limits the Coding Plan to officially supported tools, so check its terms before you select `zai-coding`. A fallback that returns 401, 402, 403 or 404 is skipped, so a model whose key is missing does not stop the chain. Free model lineups change often, so check the provider before relying on a model ID.
+
+Long coding turns need more history than a voice reply. `context_characters` sets how many characters of history go to the model at each step. The default is 32000. A turn that exceeds three quarters of the budget shortens its oldest tool results first and keeps the two newest whole. Raise the value, for example to `240000`, when the model's context window allows it. A failed repository read, such as reading a folder or a missing file, returns its reason to the model instead of ending the turn.
+
+The TUI shows tools as they are queued, started and completed. Type `/steps` to replay that activity, including approval waits, exit codes and short command output. With Opik enabled, open **Novex → Logs → Spans** for executed tools such as `repo__read` and `worker__bash`. Open **Traces** for turns, approval events and evaluation cases. The `opik_project` profile setting overrides the project name.
+
+Use `/repo` to show the selection, `/repo PATH` to switch it, and `/repo --clear` to revoke further reads. The grant belongs to the current chat. The authenticated service operator selects the path. Typed messages from the linked Telegram or WhatsApp chat go through the same harness route, so `/repo` works there too. A model, a voice-note transcript, a phone call or another credential cannot create a grant. On another device, a path still refers to the service computer. The Bash workspace remains isolated from the selected files.
+
 For Docker, preload the Bash image and start the worker in one terminal:
 
 ```powershell
@@ -177,11 +204,63 @@ Ask **“Create a file called notes.txt containing hello, then read it back.”*
 
 ```text
 /tool worker__bash {"command":"mkdir -p notes && printf '%s\\n' red blue | sort > notes/colors.txt"}
-/approve
+y
 /tool worker__read {"path":"notes/colors.txt"}
 ```
 
 The dedicated `cd` tool sets the working directory for later calls. A `cd` inside a Bash script lasts for that script. Bash supports shell syntax and the programs installed in the Linux image. Each call runs noninteractively with network access blocked. The example requires approval for Bash and workspace changes. [Limits and worker deployment](docs/runbooks/operations.md#bash-workspaces)
+
+### Permission modes
+
+Each session has a permission mode. It decides which proposed actions run without asking you. Reads never ask in any mode. The mode is stored on the session, changed through a revision-bound command, and copied by `/fork`.
+
+| Mode | Runs without asking | Still asks |
+|---|---|---|
+| `manual` (default) | Reads | Every edit, command and connector action |
+| `accept-edits` | Reads, plus `__write` and `__edit` in the shared folder and the sandbox | Commands and connector actions |
+| `plan` | Reads only; edit and command tools are not offered | Nothing can change. Novex ends with a numbered plan. |
+| `auto` | Reads, edits, sandbox tools and routine `repo__shell` commands | Risky commands and every third-party connector |
+
+In `auto` mode a command still asks when it deletes recursively, force-resets or pushes Git, publishes a package, installs dependencies, uses the network (`curl`, `Invoke-WebRequest` and others), elevates, kills processes, changes the system, or hides what it does (`python -c`, nested shells, encoded commands). Connector tools such as email or calendar can reach other people, so no mode approves them. The check is a safeguard, not a sandbox: `repo__shell` runs with your user account, so use `auto` only in a folder you can restore, such as a Git checkout.
+
+In the terminal, Shift+Tab cycles the mode and the status bar shows it. You can also type `/mode auto`. When you answer `a` on an approval card, Novex approves it and switches to the mode that allows that kind of action from now on. A mode change requested while a tool is running is applied when that call finishes. Over HTTP, send `{"action":"mode","value":"auto","revision":N,"command_id":"..."}` to `/sessions/{id}/manage`.
+
+A mode applies only to proposals made after the change is committed. If you switch while the model is still choosing its next step, that step is discarded and planned again under the new mode. A call that a mode approved keeps the `confirm` policy, so after a crash it is still reported as uncertain rather than repeated.
+
+### Session memory and project instructions
+
+Novex keeps three kinds of memory, modelled on how coding assistants work:
+
+| Kind | Where it lives | What reaches the model |
+|---|---|---|
+| Short-term: the conversation | The session journal (SQLite or PostgreSQL). Every interface reads the same session. | Recent whole exchanges within the context budget. |
+| Compacted history | A model-written markdown summary in the session, mirrored to `.voice-agent/sessions/<id>.md` at each compaction. | The summary, in place of the compacted messages. |
+| Project instructions | `AGENTS.md`, `NOVEX.md` and `CLAUDE.md` at the root of the shared folder. | Re-read from disk before every model call, so they survive compaction. Up to 12,000 characters. |
+| Saved preferences | Up to 16 per user in the database, managed with `/memories` or `/memory` HTTP endpoints. | Every prompt, for every session of that user. |
+
+Type `/memory` in the terminal, or open Session details in the web workspace, to see a session's summary, the instruction files in use, saved preferences and the memory file path. Deleting or expiring a session removes its memory file. Novex never writes memories on its own.
+
+### Thinking, token use and the context bar
+
+While Novex works, the terminal and the web workspace show what the model is doing:
+
+- **Working line:** `✻ Thinking… (12s · ↓ 1.4k tokens · esc to interrupt)`. The token count is estimated while the response streams, then replaced by the provider's count. When a fallback model answers, the line names it.
+- **Thinking:** models that stream their reasoning show it live in grey, then collapse it to `∴ Thought for 8s`. In the terminal, `/thinking off|summary|full` chooses how much to show, and Ctrl+O (or `/thinking last`) prints the last thought in full. In the web workspace, click the thought to expand it. Thinking text is kept in memory only for the call in flight and the one before it. It is never written to the session journal, and the read-only viewer token never receives it.
+- **Turn summary:** after each answer, `⎿ 4 model calls · 18.2k in · 1.1k out · 420 thinking · $0.004 · 21s`.
+- **Footer:** the mode, the model and whether it is free, a coloured context bar, and the session's tokens and cost. The bar is green, turns yellow at 60% and red at 85%.
+- **`/cost` (or `/context`):** input, output, thinking and cached tokens, cost, the last call, the context gauge, the budget and, with an OpenRouter key, your credit and tier. The web workspace shows the same under **Activity → Usage and context**.
+
+Cost comes from the provider when it reports one (OpenRouter does). Otherwise it is computed from catalog prices, and free models count as $0. Calls without a known price are counted and labelled rather than guessed. Novex asks each provider to include usage in streamed responses. Set `"stream_usage": false` on a provider whose server rejects `stream_options`.
+
+**Automatic compaction.** Context use is measured from the provider's prompt-token count against the model's context window, or from the characters sent against `context_characters`, whichever is fuller. At 85%, before the next model call, Novex has the model summarize earlier exchanges (falling back to short excerpts) and keeps the request in progress whole. The terminal and the web workspace note when this happens. The history budget is also capped to fit a model's known context window. `/compact` still compacts on demand.
+
+**Budgets.** Add a budget to the profile to pause before a call that would exceed it:
+
+```json
+"budget": {"session_usd": 2.0, "session_tokens": 2000000, "turn_tokens": 300000}
+```
+
+When a limit is reached, Novex stops before calling the model and says why. Type `/budget raise` (or click **Raise budget** in the web workspace) to allow one more budget's worth for the session, then ask it to continue. Budgets count only the main agent's calls; delegated research assistants are not yet included.
 
 ### Check syntax without running a file
 
@@ -200,11 +279,11 @@ To add a client to an existing agent, submit authenticated turns to `POST /sessi
 | Session sync | The [message bus](src/voice_agent/application/ports/message_bus.py) accepts commands. The [event bus](src/voice_agent/application/ports/event_bus.py) wakes journal readers. Commands, receipts and ordered snapshots commit together. HTTP event pages support replay, and SSE delivers updates to the browser. Redis optionally wakes connected streams. |
 | Storage and memory | SQLite under `.voice-agent/` by default. Set `VOICE_AGENT_DATABASE_URL` for PostgreSQL and `VOICE_AGENT_REDIS_URL` for Redis. Authenticated `/memory` endpoints manage durable user preferences. Context compaction preserves recent exchanges and keeps tool-call/result pairs together. |
 | Voice | The browser shows the microphone waveform and interim transcript, submits finalized turns and interrupts playback on detected speech. Browser speech support varies. With `DEEPGRAM_API_KEY`, mono PCM streams through an authenticated WebSocket for STT and English synthesized audio streams back over HTTP. Configure `VOICE_AGENT_STT_MODEL` and `VOICE_AGENT_TTS_MODEL` as needed. Browser speech synthesis handles Arabic replies. An optional native speech-to-speech bridge delegates actions to the same harness. |
-| Skills and delegation | Set `skills_dir` to an operator-controlled folder of `name/SKILL.md` files. Enable `delegation: true` to run up to three independent read-only research objectives. A child can make one authorized read. |
+| Skills and delegation | Set `skills_dir` to an operator-controlled folder of `name/SKILL.md` files. Enable `delegation: true` to run up to three independent read-only research objectives in parallel. Each assistant can make `delegation_reads` authorized reads (default 1, at most 8), including reads of the shared folder, and then answers without tools. A failed assistant reports its own error while the others still return evidence. Delegation is a read, so it runs in every mode, including plan mode. |
 | Sandboxes | Run the [separate MCP worker](src/voice_agent/infrastructure/sandbox/server.py) in Docker or Modal mode. Configure its `run_python` tool as `confirm`. Local and remote workers have network restrictions, timeouts, resource limits and cleanup. |
 | Channels | The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |
 | Evaluation | Run `uv run --frozen pytest -q` and `uv run python -m voice_agent.evaluation evals/regression/offline.json`. The opt-in Docker evaluation checks pending, cancelled and approved requests and grades the worker’s exit code and stdout. Reports support baseline comparison and metadata-only Opik export. [Run the sandbox evaluation](docs/runbooks/operations.md#verify-approval-and-python-execution) |
-| Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Run one service owner per data directory or database. Use TLS at ingress for remote access. |
+| Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Browsers sign in once and keep a 30-day signed HttpOnly cookie; see [Web sign-in](#web-sign-in). Run one service owner per data directory or database. Use TLS at ingress for remote access. |
 
 ## Design and evidence
 

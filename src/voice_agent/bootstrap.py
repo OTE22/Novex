@@ -9,6 +9,8 @@ from voice_agent.application.harness import AgentHarness
 from voice_agent.config import AgentConfig
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
 from voice_agent.infrastructure.everyday_tools import EverydayRegistry
+from voice_agent.infrastructure.chat_files import ChatFileRegistry
+from voice_agent.infrastructure.chat_edits import EditableChatFileRegistry
 from voice_agent.infrastructure.llm.chat import ChatModel, FallbackModel
 from voice_agent.infrastructure.llm.catalog import ProviderCatalog
 from voice_agent.infrastructure.persistence.sessions import SessionStore
@@ -25,11 +27,23 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     if config.delegation:
         if not selections:
             raise ValueError("Delegation requires a model.")
-        registry = DelegatingRegistry(registry, model)
+        registry = DelegatingRegistry(registry, model, config.delegation_reads)
     skills = None
     if config.skills_dir:
         skills = SkillManager(config_dir / config.skills_dir)
-    return AgentHarness(SessionStore(database), registry, model, skills, name=config.name)
+    if config.chat_file_browsing and "repo" in config.servers:
+        raise ValueError("Chat file browsing reserves the repo tool namespace.")
+    chat_files = None
+    if config.chat_file_browsing:
+        chat_files = EditableChatFileRegistry if config.chat_file_editing else ChatFileRegistry
+    workspace = None
+    if config.workspace_folder:
+        # Fail at startup on a missing or unusable folder rather than on each new session.
+        workspace = chat_files.select(str((Path(config_dir) / config.workspace_folder).resolve()))["path"]
+    return AgentHarness(SessionStore(database), registry, model, skills, name=config.name,
+                        chat_files=chat_files, workspace_folder=workspace,
+                        max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
+                        budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
 
 
 def build_harness(directory, config_path=None):
@@ -41,11 +55,16 @@ def build_harness(directory, config_path=None):
     harness = build_agent(config, database=os.environ.get("VOICE_AGENT_DATABASE_URL") or root / "harness.sqlite3",
                           config_dir=path.parent if path else root, credential_dir=root / "provider-keys")
     harness.report_dir = root / "evaluations"
+    harness.session_dir = root / "sessions"
     harness.profile = {**harness.model.settings(),
+                       "max_tool_steps":config.max_tool_steps,
                        "servers": sorted(config.servers), "delegation":config.delegation,
                        "trace_export":bool(config.opik_endpoint), "retention_days":config.retention_days}
     harness.retention_days = config.retention_days
-    harness.exporter = OpikExporter(config.opik_endpoint) if config.opik_endpoint else None
+    harness.exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name) if config.opik_endpoint else None
+    if harness.exporter:
+        harness.profile["opik_project"] = harness.exporter.project
+        harness.store.on_command_committed = harness.exporter.submit
     if config.channels:
         from voice_agent.presentation.webhooks.channels import Channels
         harness.channels = Channels(config.channels, harness)
