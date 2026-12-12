@@ -46,6 +46,8 @@ An installed Novex (no source checkout) keeps everything in `NOVEX_HOME`, defaul
 
 Skills load from the profile's `skills_dir` and from `~/.novex/skills` unless the profile sets `"user_skills": false`. Install skills only with `novex skills add <folder|GitHub URL>`; it needs NVIDIA SkillSpector on `PATH` (`uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git`) and refuses everything without it. Scores 0-20 install; 21-50 need `--accept-caution`; above 50 never install; incomplete scans are refused. Each installed skill keeps its report summary in `.skillspector.json`. To audit the installed set again, run `skillspector scan ~/.novex/skills --recursive --max-skills 500 --no-llm`.
 
+A project folder can add `.novex/skills` and `.novex/settings.json` (`novex init --project`). They apply only to chats that share that folder and can only add project skills or hide shared ones, never change models, tools or permissions. If a project's skills look wrong, run `/skills` in a chat there: it marks project skills and prints why an invalid `settings.json` was ignored. Skills that came with a cloned repository were not scanned; check them with `novex skills scan .novex/skills`.
+
 ## Telegram and WhatsApp
 
 For a step-by-step WhatsApp setup, including Meta developer registration, a public HTTPS address and troubleshooting, see [Connect WhatsApp](../../README.md#connect-whatsapp). Create a local session first, then configure an explicit private sender for each desired channel. Linking the same session exposes its subsequent replies and approval requests to each configured sender.

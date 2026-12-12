@@ -131,11 +131,15 @@ class ChatFileRegistry:
     instructions = staticmethod(project_instructions)
     # A DockerVerifier when the profile configures verify; it adds repo__verify to shared folders.
     verifier = None
+    # The service's SkillManager; a shared folder's .novex/skills and .novex/settings.json shape its skill tools.
+    skills = None
 
     def __init__(self, base, selection):
         self.base = base
         self.root = Path(selection["path"])
         self.is_folder = selection["kind"] == "folder"
+        # skill__load and skill__search for this folder's view, replacing the service-wide ones; None keeps those.
+        self.skill_tools = self.skills.for_project(self.root).tools() if self.skills and self.is_folder else None
         identity = sha256(os.fsencode(self.root)).hexdigest()
         path = {"type": "string", "maxLength": 1024, "description": "Relative path. Use . for the selected item."}
         def tool(name, description, properties):
@@ -161,13 +165,21 @@ class ChatFileRegistry:
             base = {}
         if self.tools.keys() & base.keys():
             raise ValueError("The repo tool namespace is already in use.")
-        return {**base, **self.tools}
+        if self.skill_tools is None:
+            return {**base, **self.tools}
+        base = {name: tool for name, tool in base.items() if not name.startswith("skill__")}
+        return {**base, **self.tools, **{name: tool for name, (tool, _) in self.skill_tools.items()}}
+
+    def _own(self, name):
+        return name in self.tools or (self.skill_tools is not None and name.startswith("skill__"))
 
     def discover_call(self, name):
         """Resolve a selected call without querying unrelated tool servers: local tools directly, others through
         the base registry's fresh per-server listing."""
         if name in self.tools:
             return self.tools
+        if self._own(name):
+            return {key: tool for key, (tool, _) in self.skill_tools.items()}
         return self.base.discover_call(name) if hasattr(self.base, "discover_call") else self.discover()
 
     def _target(self, path):
@@ -182,6 +194,13 @@ class ChatFileRegistry:
         return self.root.joinpath(*parts)
 
     def invoke(self, tool, arguments):
+        if self._own(tool.name) and tool.name not in self.tools:
+            if tool.name not in self.skill_tools:
+                return {"error": "No skills are available in this project."}
+            try:
+                return self.skill_tools[tool.name][1](**arguments)
+            except ValueError as exc:
+                return {"error": str(exc)[:500]}
         if tool.name not in self.tools:
             return self.base.invoke(tool, arguments)
         if tool.name == "repo__verify":
@@ -238,11 +257,11 @@ class ChatFileRegistry:
                 yield entry.name, "file"
 
     def invoke_with_progress(self, tool, arguments, progress):
-        if tool.name not in self.tools and hasattr(self.base, "invoke_with_progress"):
+        if not self._own(tool.name) and hasattr(self.base, "invoke_with_progress"):
             return self.base.invoke_with_progress(tool, arguments, progress)
         return self.invoke(tool, arguments)
 
     def invoke_observed(self, tool, arguments, progress, observe_child, observe_model=None):
-        if tool.name not in self.tools and hasattr(self.base, "invoke_observed"):
+        if not self._own(tool.name) and hasattr(self.base, "invoke_observed"):
             return self.base.invoke_observed(tool, arguments, progress, observe_child, observe_model=observe_model)
         return self.invoke_with_progress(tool, arguments, progress)

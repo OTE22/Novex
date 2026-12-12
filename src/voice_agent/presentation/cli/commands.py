@@ -50,7 +50,11 @@ def parser():
     skills.add_argument("--accept-caution", action="store_true",
                         help="also install skills SkillSpector rates medium risk (21-50) after you read the findings")
     skills.add_argument("--replace", action="store_true", help="update a skill that is already installed")
-    sub.add_parser("init", help="create the Novex home (~/.novex): token, profile, data folder and bundled skills")
+    skills.add_argument("--project", action="store_true",
+                        help="use this folder's .novex/skills instead of the Novex home (applies to this project only)")
+    init = sub.add_parser("init", help="create the Novex home (~/.novex): token, profile, data folder and bundled skills")
+    init.add_argument("--project", action="store_true",
+                      help="instead, create this folder's .novex folder: skills/ and settings.json")
     models = sub.add_parser("models", help="list providers or discover models and published prices")
     models.add_argument("provider", nargs="?", default="")
     models.add_argument("--search", default="", help="filter a provider catalog by ID or display name")
@@ -240,6 +244,13 @@ def main(argv=None):
             print(f"Register-ArgumentCompleter -Native -CommandName {root.prog} -ScriptBlock {{ param($wordToComplete) "
                   f"'{words}'.Split(' ') | Where-Object {{ $_.StartsWith($wordToComplete) }} }}")
         return
+    if args.command == "init" and args.project:
+        from .setup import init_project
+        folder, created = init_project(Path.cwd())
+        print(f"Project folder: {folder}")
+        print("Created: " + ", ".join(created) if created else "Everything was already in place.")
+        print("Add skills with: novex skills add SOURCE --project. They apply to chats that share this folder.")
+        return
     if args.command == "init":
         from .setup import init_home
         home, created = init_home()
@@ -247,7 +258,7 @@ def main(argv=None):
         print("Created: " + ", ".join(created) if created else "Everything was already in place.")
         print(f"Add your model provider's API key to {home / '.env'}, then run: novex web")
         return
-    if args.command == "skills" and args.action:
+    if args.command == "skills" and (args.action or args.project):
         from .setup import skills_command
         raise SystemExit(skills_command(args))
     checkout = launch_root()

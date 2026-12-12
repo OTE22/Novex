@@ -397,8 +397,11 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         return harness.tools(actor, session)
 
     @app.get("/skills")
-    def skills(actor: str = actor_dep):
-        return harness.list_skills()
+    def skills(actor: str = actor_dep, session: str | None = None, detail: bool = False):
+        # With a session, the skills that chat sees: its project's .novex/skills and settings included.
+        if detail:
+            return harness.skill_listing(actor, session)
+        return harness.list_skills(actor, session) if session else harness.list_skills()
 
     @app.post("/sessions")
     def start(body: StartRequest, actor: str = actor_dep):

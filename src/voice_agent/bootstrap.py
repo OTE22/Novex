@@ -23,11 +23,11 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     registry = EverydayRegistry(config.servers) if config.everyday_tools else MCPRegistry(config.servers)
     auto_tools, stdio = registry.auto_tools, registry.stdio
     # The profile's own skills come first; the Novex home's skills are shared by every profile and project.
-    roots = ([Path(config_dir) / config.skills_dir] if config.skills_dir else []) + ([user_skills()] if config.user_skills else [])
-    skills = SkillManager(*roots) if roots else None
-    if skills:
-        # skill__search and skill__load read installed skills on demand, so the prompt carries only their index.
-        registry.add_local(skills.tools)
+    # A shared project folder adds its own .novex/skills, so the manager exists even with no service-wide folder.
+    skills = SkillManager(*([Path(config_dir) / config.skills_dir] if config.skills_dir else []),
+                          home=user_skills() if config.user_skills else None)
+    # skill__search and skill__load read installed skills on demand, so the prompt carries only their index.
+    registry.add_local(skills.tools)
     catalog = ProviderCatalog(config.providers, credential_dir)
     selections = [config.model, *config.fallbacks] if config.model is not None else []
     if config.fallbacks and not selections:
@@ -42,6 +42,7 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     chat_files = None
     if config.chat_file_browsing:
         chat_files = EditableChatFileRegistry if config.chat_file_editing else ChatFileRegistry
+        chat_files = type(chat_files.__name__, (chat_files,), {"skills": skills})
     workspace = None
     if config.workspace_folder:
         # Fail at startup on a missing or unusable folder rather than on each new session.

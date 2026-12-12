@@ -192,3 +192,100 @@ def test_pinned_skills_are_followed_every_time_without_their_front_matter(tmp_pa
     prompt = SkillManager(tmp_path).instructions()
     assert "Skill browser-testing:\nAlways finish with a screenshot." in prompt and "always: true" not in prompt
     assert "- rag-engineer: Build RAG pipelines." in prompt and "- browser-testing" not in prompt
+
+
+def project(tmp_path, settings=None):
+    folder = tmp_path / "project"
+    (folder / ".novex").mkdir(parents=True)
+    if settings is not None:
+        (folder / ".novex" / "settings.json").write_text(
+            settings if isinstance(settings, str) else json.dumps(settings), encoding="utf-8")
+    return folder
+
+
+def test_a_project_folder_adds_its_own_skills_and_wins_on_a_name_clash(tmp_path):
+    skill(user_skills(), "api-review", "Review an API.", "home version")
+    skill(user_skills(), "seo-audit", "Audit a site for search.")
+    folder = project(tmp_path)
+    skill(folder / ".novex" / "skills", "api-review", "This project's API rules.", "project version")
+    skill(folder / ".novex" / "skills", "release", "Cut a release of this project.")
+    service = SkillManager(home=user_skills())
+    view = service.for_project(folder)
+    prompt = view.instructions()
+    assert "- api-review (project): This project's API rules." in prompt and "- release (project)" in prompt
+    assert "- seo-audit: Audit a site" in prompt and ".novex/skills" in prompt
+    # The model may copy the marker into the name.
+    assert view.load("api-review (project)")["instructions"] == "project version"
+    assert {item["name"]: item["origin"] for item in view.listing()} == {
+        "api-review": "project", "release": "project", "seo-audit": "home"}
+    # The service-wide manager is unchanged: other chats never see the project's skills.
+    assert service.load("api-review")["instructions"] == "home version" and "release" not in service.names()
+
+
+def test_project_settings_only_narrow_the_skills_and_bad_ones_are_reported(tmp_path):
+    skill(user_skills(), "seo-audit", "Audit a site for search.")
+    skill(user_skills(), "pentest-checklist", "Plan a penetration test.")
+    folder = project(tmp_path, {"disable_skills": ["pentest-checklist"]})
+    service = SkillManager(home=user_skills())
+    assert service.for_project(folder).names() == ["seo-audit"]
+    (folder / ".novex" / "settings.json").write_text(json.dumps({"user_skills": False}))
+    assert service.for_project(folder).names() == []
+    for bad in ('{"mode": "auto"}', '{"user_skills": "no"}', "not json", '{"disable_skills": ["../x"]}'):
+        (folder / ".novex" / "settings.json").write_text(bad)
+        view = service.for_project(folder)
+        # An invalid file changes nothing and says why.
+        assert view.names() == ["pentest-checklist", "seo-audit"] and "ignored" in view.settings_error
+
+
+def test_a_chat_sharing_the_project_sees_its_skills_through_the_harness(tmp_path):
+    skill(user_skills(), "seo-audit", "Audit a site for search.")
+    folder = project(tmp_path)
+    skill(folder / ".novex" / "skills", "release", "Cut a release of this project.", "Tag, then build.")
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps({"chat_file_browsing": True}))
+    harness = build_harness(tmp_path / "data", config)
+    try:
+        shared = harness.start("local", "UTC", "one")["id"]
+        harness.share_repository("local", shared, str(folder), 0, "share")
+        other = harness.start("local", "UTC", "two")["id"]
+        tools = {tool["name"]: tool for tool in harness.tools("local", shared)}
+        assert "skill__load" in tools and "repo__read" in tools
+        registry = harness._session_registry("local", harness.get("local", shared))
+        tool = registry.discover_call("skill__load")["skill__load"]
+        assert registry.invoke(tool, {"name": "release"})["instructions"] == "Tag, then build."
+        assert registry.invoke(tool, {"name": "missing"})["error"].startswith("No skill named")
+        assert harness.list_skills("local", shared) == ["release", "seo-audit"]
+        assert harness.list_skills("local", other) == ["seo-audit"]
+        assert harness.skill_listing("local", shared)["skills"][0] == {
+            "name": "release", "origin": "project", "description": "Cut a release of this project."}
+        from unittest.mock import Mock
+        harness.model = Mock()
+        harness.model.respond.return_value = {"content": "Done."}
+        state = harness.get("local", shared)
+        harness.turn("local", shared, "Release it", state["revision"], "turn")
+        harness.dispatch_one()
+        prompt = harness.model.respond.call_args.args[0][0]["content"]
+        assert "- release (project): Cut a release" in prompt
+    finally:
+        harness.store.close()
+
+
+def test_novex_init_and_skills_with_project_use_this_folder(tmp_path, scanner, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from voice_agent.presentation.cli.setup import init_project, skills_command
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    root, created = init_project(folder)
+    assert created == [".novex/skills", ".novex/settings.json"] and init_project(folder)[1] == []
+    assert json.loads((root / "settings.json").read_text()) == {"user_skills": True, "disable_skills": []}
+    source = tmp_path / "download"
+    skill(source, "release", "Cut a release.")
+    args = SimpleNamespace(action="add", source=str(source), accept_caution=False, replace=False, project=True)
+    assert skills_command(args) == 0
+    assert (root / "skills" / "release" / ".skillspector.json").is_file()
+    assert not (user_skills() / "release").exists()
+    assert skills_command(SimpleNamespace(action=None, source=None, project=True)) == 0
+    assert "release" in capsys.readouterr().out
+    assert skills_command(SimpleNamespace(action="remove", source="release", project=True)) == 0
+    assert not (root / "skills" / "release").exists()

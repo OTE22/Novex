@@ -153,8 +153,23 @@ class AgentHarness:
             return state, "repository_selected"
         return self.store.command(owner, sid, key, ["share_repository", sid, value, revision], apply)
 
-    def list_skills(self):
-        return self.skills.names() if self.skills else []
+    def _skills_view(self, owner, state):
+        """The service's skills, or for a local chat sharing a folder, that project's view of them."""
+        selection = state.get("shared_path") if owner == "local" and self.chat_files else None
+        if self.skills and selection and selection["kind"] == "folder" and hasattr(self.skills, "for_project"):
+            return self.skills.for_project(selection["path"])
+        return self.skills
+
+    def list_skills(self, owner=None, sid=None):
+        skills = self._skills_view(owner, self.get(owner, sid)) if sid else self.skills
+        return skills.names() if skills else []
+
+    def skill_listing(self, owner, sid=None):
+        """Each offered skill with its origin (project, home or profile), plus any ignored project settings."""
+        skills = self._skills_view(owner, self.get(owner, sid)) if sid else self.skills
+        if not skills or not hasattr(skills, "listing"):
+            return {"skills": [{"name": name} for name in (skills.names() if skills else [])], "settings_error": None}
+        return {"skills": skills.listing(), "settings_error": skills.settings_error}
 
     def compact(self, owner, sid, revision, key):
         """Compact on request. The summary is written from the snapshot at ``revision`` before the command, so the
@@ -430,7 +445,7 @@ class AgentHarness:
                 state["history"].append({"role": "assistant", "content": answer})
                 state.update(status="done", message=answer, budget_paused=True)
                 return "budget_reached", None
-            messages = build_messages(state, owner, self.store, self.skills, self.name, budget)
+            messages = build_messages(state, owner, self.store, self._skills_view(owner, state), self.name, budget)
             if self.chat_files and owner == "local":
                 selection = state.get("shared_path")
                 if selection and getattr(self.chat_files, "editing", False):

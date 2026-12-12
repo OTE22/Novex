@@ -758,8 +758,12 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     replay_steps(request, path, output)
                     continue
                 if text == "/skills":
-                    names = request("/skills")
-                    print(terminal_text("\n".join(names)) or "No skills loaded. Configure skills_dir on the server.")
+                    found = request("/skills?detail=true&session=" + state["id"])
+                    names = [item["name"] + (" (project)" if item.get("origin") == "project" else "")
+                             for item in found["skills"]]
+                    print(terminal_text("\n".join(names)) or "No skills loaded. Add one with: novex skills add SOURCE")
+                    if found.get("settings_error"):
+                        print(terminal_text(found["settings_error"]))
                     continue
                 if text in {"/history", "/usage", "/stats"}:
                     snapshot = request(path)

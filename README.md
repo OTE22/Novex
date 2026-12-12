@@ -35,7 +35,42 @@ These install from GitHub, so they get what is pushed to the `main` branch. Upda
 | `data/` | Sessions, checkpoints and the service log |
 | `skills/` | Skills used in every project, starting with the bundled ones |
 
-Add your provider's API key to `~/.novex/.env`, then run `novex web` or `novex` from any folder. The service starts in the background the first time. Running from a source checkout keeps using that checkout's `.env` and `.voice-agent` folder, as below.
+Run `novex init` again at any time: it creates only what is missing and never overwrites your files.
+
+Add your provider's API key to `~/.novex/.env` (open the file and paste it there), then run Novex in any project folder:
+
+```powershell
+cd C:\code\my-app
+novex            # chat in the terminal
+novex web        # open the web workspace, already signed in
+novex web --qr   # show a QR code to open it on your phone
+```
+
+The service starts in the background the first time. One service serves every folder: each chat works on the folder it was started in, and the model reads and edits files there with your approval, depending on the permission mode.
+
+Running from a source checkout (`uv run --frozen novex web` in the repository) keeps using that checkout's `.env` and `.voice-agent` folder instead, as described in [Start on Windows](#start-on-windows). Chats made there do not appear in the installed command's `~/.novex/data`, and the other way round.
+
+### Global or per project
+
+| | Global (recommended) | Per project |
+|---|---|---|
+| Install | Once, with any method above | Python project: `uv add --dev "git+https://github.com/OTE22/Novex.git@COMMIT"`. Node project: `npm install --save-dev github:OTE22/Novex` |
+| Run | `novex` | `uv run novex` or `npx novex` |
+| Use it when | You want one Novex for every folder, like Claude Code or Codex | A project must pin a Novex version, or teammates should get it with the project's other tools |
+
+Both read your keys, profile and shared skills from `~/.novex`. The uv form pins the commit you name in `uv.lock`. The npm form only adds the `npx novex` command: it still runs the latest `main` from GitHub unless you set `NOVEX_SOURCE`, for example to `git+https://github.com/OTE22/Novex.git@COMMIT`.
+
+### What is shared and what belongs to a project
+
+| Where | What | Applies to |
+|---|---|---|
+| `~/.novex/.env`, `config.json`, `data/` | Keys, token, profile (model, tools, permissions), chats and memory | Every folder |
+| `~/.novex/skills/` | Skills you installed with `novex skills add` | Every folder |
+| `AGENTS.md`, `NOVEX.md` or `CLAUDE.md` in the project | Project instructions, re-read before every model call. `/init` in a chat creates an `AGENTS.md`. | Chats in that folder |
+| `.novex/skills/` in the project | Skills for this project only. A project skill wins over a shared one with the same name. | Chats in that folder |
+| `.novex/settings.json` in the project | Which shared skills this project uses | Chats in that folder |
+
+Create the project folder with `novex init --project` in the project. See [Project skills and settings](#project-skills-and-settings). Commit `.novex/` to share its skills with your team. Keys never go there.
 
 ## Start on Windows
 
@@ -426,10 +461,11 @@ When a request carries screenshots and the primary model can't view them, or fai
 
 A skill is a folder with a `SKILL.md` file: tested instructions for one kind of work, such as reviewing React performance, planning a penetration test or building a RAG pipeline. It uses the same format as Claude Code and Codex skills.
 
-Novex loads skills from two places, and the first one wins when both have a skill of the same name:
+Novex loads skills from three places, and the first one wins when two have a skill of the same name:
 
-1. the profile's `skills_dir`, relative to its JSON file, for skills that belong to one agent;
-2. `~/.novex/skills`, shared by every project and folder on the computer. Set `"user_skills": false` in a profile to leave it out.
+1. the project's `.novex/skills`, only in chats that share that folder (see [Project skills and settings](#project-skills-and-settings));
+2. the profile's `skills_dir`, relative to its JSON file, for skills that belong to one agent;
+3. `~/.novex/skills`, shared by every project and folder on the computer. Set `"user_skills": false` in a profile to leave it out.
 
 A skill whose front matter has a `description` is listed in the prompt as one line, its name and description. When a request matches, the model calls `skill__load` to read the full instructions (and `skill__load` with `file` for a reference file in the skill's folder). `skill__search` finds skills by keyword when there are more than fit in the list. Both tools are reads, so they run in every mode, and they appear only once a described skill is installed. Hundreds of skills therefore cost only one index line each per request. To have a skill followed on every request, add `always: true` to its front matter: it is added whole to the prompt instead of as an index line, which helps weaker models that skip `skill__load` (the bundled `browser-testing` skill is pinned this way). A `SKILL.md` without front matter is also added whole, as before. Pinned and plain skills share a limit of 8 KB each and 16 KB in total. Changes apply from the next model call; no restart is needed.
 
@@ -465,6 +501,37 @@ The source is downloaded into a temporary quarantine folder (GitHub over HTTPS, 
 The bundled `skill-vetting` skill tells the model to use these commands and never to copy skill files itself. Ask *add the skill at https://github.com/...* and it scans first, shows you the findings and installs only with your approval.
 
 SkillSpector needs Python 3.12 or 3.13: `uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git`. Without it, `novex skills add` refuses everything.
+
+### Project skills and settings
+
+A project can carry its own skills and choose which shared skills it uses, like a `.claude` folder does for Claude Code. Run these in the project folder:
+
+```powershell
+novex init --project                                    # creates .novex/skills and .novex/settings.json
+novex skills add https://github.com/owner/repo --project # scanned with SkillSpector, installed in .novex/skills
+novex skills --project                                  # list this project's skills
+novex skills remove release --project
+```
+
+Project skills apply only to chats that share the folder: chats started there, or chats where you ran `/repo` with that path. In the index they are marked `(project)`, and `/skills` in the terminal marks them the same way. A project skill wins over a shared skill with the same name.
+
+`.novex/settings.json` can only narrow what the model sees:
+
+```json
+{
+  "user_skills": true,
+  "disable_skills": ["pentest-checklist", "red-team-tactics"]
+}
+```
+
+| Setting | Effect |
+|---|---|
+| `user_skills` | `false` hides the skills in `~/.novex/skills` from this project |
+| `disable_skills` | Skill names to hide from this project, from any folder |
+
+Models, tools, permission modes and keys stay in `~/.novex`. A project folder cannot change them, because a repository you clone could otherwise give itself more access. Any other setting, or an invalid file, makes Novex ignore the whole file, and `/skills` shows why.
+
+A skill you add with `--project` is scanned first. A `.novex/skills` folder that arrives with a cloned repository was not scanned on your computer, so check it before you chat in that folder: `novex skills scan .novex/skills`. Links in `.novex` are not followed.
 
 ## Measure changes with evaluations
 
