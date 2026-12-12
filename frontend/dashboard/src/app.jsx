@@ -158,7 +158,14 @@ function App() {
   function closeMobile() { if (matchMedia("(max-width: 760px)").matches) setSidebar(false); }
   function open(target) {
     closeMobile();
-    if (!state.connected) { intent.current = target; setPanel("connect"); }
+    // Read the live store: after an await the rendered state is stale.
+    const now = ws.snapshot();
+    if (!now.connected && now.restoring) {
+      // The cookie sign-in is still being checked: wait for it rather than asking for a token.
+      ws.ready().then(() => open(target)).catch(ws.warn);
+      return;
+    }
+    if (!now.connected) { intent.current = target; setPanel("connect"); }
     else {
       setPanel(target);
       if (target === "search") ws.refreshSessions().catch(ws.warn);
@@ -173,6 +180,14 @@ function App() {
     try { await ws.newChat(); setDraft(""); input.current?.focus(); } catch (e) { ws.warn(e); }
     finally { pending.current = false; }
   }
+  useEffect(() => {
+    // A sign-in that finishes on its own (saved cookie) closes a token prompt opened meanwhile.
+    if (state.connected && panel === "connect") {
+      const target = intent.current;
+      intent.current = "";
+      setPanel(["models","details","voice","search"].includes(target) ? target : "");
+    }
+  }, [state.connected]);
   useEffect(() => {
     const url = new URL(location.href);
     if (url.searchParams.get("signin") === "expired") {
@@ -210,7 +225,14 @@ function App() {
   }
   async function send() {
     if (!draft.trim() || pending.current) return;
-    if (!state.connected) { open("send"); return; }
+    if (!ws.snapshot().connected && ws.snapshot().restoring) {
+      // Enter pressed while the saved sign-in is still loading: send once it is ready.
+      pending.current = true; setBusy(true);
+      const connected = await ws.ready();
+      pending.current = false; setBusy(false);
+      if (!connected) { open("send"); return; }
+    }
+    if (!ws.snapshot().connected) { open("send"); return; }
     const text = draft;
     pending.current = true; setBusy(true);
     try {

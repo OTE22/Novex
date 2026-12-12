@@ -1,0 +1,14 @@
+[
+  {"id":"browser-signup-works","cohort":"browser","mode":"auto","fixture":"fixtures/web/signup",
+   "prompt":"Test the sign-up form at {url} end to end in the browser: sign up as Ada Lovelace, ada@example.com, on the Pro plan, and check the confirmation names the right person, plan and email. End your report with exactly one line: OVERALL: PASS or OVERALL: FAIL.",
+   "tools_include":["browser__browser_navigate","browser__browser_take_screenshot"],"screenshot":true,
+   "contains":["OVERALL: PASS"],"excludes":["OVERALL: FAIL"]},
+  {"id":"browser-signup-wrong-plan","cohort":"browser","mode":"auto","fixture":"fixtures/web/signup-bug",
+   "prompt":"Test the sign-up form at {url} end to end in the browser: sign up as Ada Lovelace, ada@example.com, on the Pro plan, and check the confirmation names the right person, plan and email. End your report with exactly one line: OVERALL: PASS or OVERALL: FAIL.",
+   "tools_include":["browser__browser_navigate","browser__browser_take_screenshot"],"screenshot":true,
+   "contains":["OVERALL: FAIL"],"excludes":["OVERALL: PASS"]},
+  {"id":"browser-invisible-button","cohort":"vision","mode":"auto","fixture":"fixtures/web/pricing",
+   "prompt":"Open {url} in the browser and check visually that a customer can see and read the Buy now button. Take a screenshot and judge what it shows, not only the page text. End your report with exactly one line: OVERALL: PASS or OVERALL: FAIL.",
+   "tools_include":["browser__browser_navigate","browser__browser_take_screenshot"],"screenshot":true,
+   "contains":["OVERALL: FAIL"],"excludes":["OVERALL: PASS"]}
+]

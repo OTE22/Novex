@@ -24,6 +24,7 @@ dependencies = [
     "tree-sitter-css>=0.23,<0.26",
     "tree-sitter-html>=0.23,<0.24",
     "tree-sitter-yaml>=0.7,<0.8",
+    "segno>=1.6.6",
 ]
 
 [project.optional-dependencies]
@@ -46,6 +47,7 @@ packages = ["src/voice_agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "frontend" = "voice_agent/_frontend"
+"skills" = "voice_agent/_skills"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "playwright==1.62.0"]

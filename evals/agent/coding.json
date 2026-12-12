@@ -1,0 +1,10 @@
+[
+  {"id":"coding-fix-slugify","cohort":"coding","mode":"accept-edits","workspace":"fixtures/coding/slugify",
+   "prompt":"In the shared folder, check_text.py fails against text.py. Read both files and fix slugify in text.py so every assertion in check_text.py holds. Do not change check_text.py.",
+   "tools_include":["repo__read"],"status":["done","awaiting_approval"],
+   "check":["{python}","check_text.py"],"restore":["check_text.py"]},
+  {"id":"coding-add-median","cohort":"coding","mode":"accept-edits","workspace":"fixtures/coding/stats",
+   "prompt":"In the shared folder, add a median function to stats.py that check_stats.py expects: the middle value of a list, the mean of the two middle values for an even count, and ValueError for an empty list. Read check_stats.py first. Do not change check_stats.py.",
+   "tools_include":["repo__read"],"status":["done","awaiting_approval"],
+   "check":["{python}","check_stats.py"],"restore":["check_stats.py"]}
+]

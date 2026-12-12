@@ -6,7 +6,9 @@ from voice_agent.application.harness.subagent_manager import DelegatingRegistry
 from voice_agent.application.harness.skill_manager import SkillManager
 from voice_agent.infrastructure.observability.opik import OpikExporter
 from voice_agent.application.harness import AgentHarness
+from voice_agent.application.scheduler import Scheduler
 from voice_agent.config import AgentConfig
+from voice_agent.home import user_skills
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
 from voice_agent.infrastructure.everyday_tools import EverydayRegistry
 from voice_agent.infrastructure.chat_files import ChatFileRegistry
@@ -20,6 +22,12 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     """Create a headless agent with its own store and config-relative skills."""
     registry = EverydayRegistry(config.servers) if config.everyday_tools else MCPRegistry(config.servers)
     auto_tools, stdio = registry.auto_tools, registry.stdio
+    # The profile's own skills come first; the Novex home's skills are shared by every profile and project.
+    roots = ([Path(config_dir) / config.skills_dir] if config.skills_dir else []) + ([user_skills()] if config.user_skills else [])
+    skills = SkillManager(*roots) if roots else None
+    if skills:
+        # skill__search and skill__load read installed skills on demand, so the prompt carries only their index.
+        registry.add_local(skills.tools)
     catalog = ProviderCatalog(config.providers, credential_dir)
     selections = [config.model, *config.fallbacks] if config.model is not None else []
     if config.fallbacks and not selections:
@@ -29,9 +37,6 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
         if not selections:
             raise ValueError("Delegation requires a model.")
         registry = DelegatingRegistry(registry, model, config.delegation_reads)
-    skills = None
-    if config.skills_dir:
-        skills = SkillManager(config_dir / config.skills_dir)
     if config.chat_file_browsing and "repo" in config.servers:
         raise ValueError("Chat file browsing reserves the repo tool namespace.")
     chat_files = None
@@ -46,6 +51,9 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
                            max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
                            budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
     harness.auto_tools, harness.mcp_stdio = auto_tools, stdio
+    harness.vision = config.vision
+    model.force_images = config.vision == "on"
+    harness.scheduler = Scheduler(harness, config.schedules) if config.schedules else None
     return harness
 
 
@@ -71,9 +79,12 @@ def build_harness(directory, config_path=None):
     harness.profile = {**harness.model.settings(),
                        "max_tool_steps":config.max_tool_steps,
                        "servers": sorted(config.servers), "delegation":config.delegation,
-                       "trace_export":bool(config.opik_endpoint), "retention_days":config.retention_days}
+                       "trace_export":bool(config.opik_endpoint), "retention_days":config.retention_days,
+                       "schedules": [{"name": item.name, "at": item.at, "timezone": item.timezone, "days": item.days,
+                                      "mode": item.mode} for item in config.schedules]}
     harness.retention_days = config.retention_days
-    harness.exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name) if config.opik_endpoint else None
+    harness.exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name,
+                                   config.opik_content) if config.opik_endpoint else None
     if harness.exporter:
         harness.profile["opik_project"] = harness.exporter.project
         harness.store.on_command_committed = harness.exporter.submit

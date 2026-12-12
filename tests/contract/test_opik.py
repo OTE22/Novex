@@ -154,5 +154,107 @@ def test_delegated_reads_have_distinct_child_spans(tmp_path, provider):
         children = [r for r in closed if r["name"] == "work__list_events"]
         assert len({r["id"] for r in children}) == 2
         assert all(r["parent_span_id"] == parent["id"] and r["trace_id"] == parent["trace_id"] for r in children)
+        # Each assistant's model requests are traced under the same delegation span.
+        models = [r for r in closed if r["type"] == "llm"]
+        assert len(models) == 4 and all(r["parent_span_id"] == parent["id"] for r in models)
     finally:
         h.store.close()
+
+
+class ScriptedModel:
+    """Replies in order: an invalid tool call, a valid read, then an answer; each reports token usage."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.prompts = []
+
+    def respond(self, messages, tools, emit=None):
+        self.prompts.append(messages)
+        return {**self.replies.pop(0), "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}}
+
+
+def call(name, arguments):
+    return {"tool_calls": [{"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def traced_turn(tmp_path, content):
+    from voice_agent.bootstrap import build_harness
+    from voice_agent.infrastructure.observability.opik import OpikExporter
+    (tmp_path / "notes.txt").write_text("project codename: bluebird")
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"chat_file_browsing": True}))
+    h = build_harness(tmp_path / "data", profile)
+    h.model = ScriptedModel([call("repo__read", {"path": 7, "api_key": "sk-live-123"}),
+                             call("repo__read", {"path": "notes.txt"}), {"content": "The codename is bluebird."}])
+    h.exporter = OpikExporter("http://localhost/api/v1/private/traces/batch", content=content)
+    sid = h.start("local", "UTC", "s")["id"]
+    state = h.share_repository("local", sid, str(tmp_path), 0, "share")
+    h.turn("local", sid, "What is the codename in notes.txt?", state["revision"], "ask")
+    while h.dispatch_one():
+        pass
+    assert h.get("local", sid)["message"] == "The codename is bluebird."
+    records = list(h.exporter.queue.queue)
+    spans = {}
+    for kind, record in records:
+        if kind == "spans":
+            spans[record["id"]] = {**spans.get(record["id"], {}), **record}
+    h.store.close()
+    return records, list(spans.values())
+
+
+def test_every_model_call_and_every_proposed_tool_call_has_a_span(tmp_path):
+    records, spans = traced_turn(tmp_path, content=False)
+    models = [s for s in spans if s["type"] == "llm"]
+    tools = [s for s in spans if s["type"] == "tool"]
+    assert len(models) == 3 and all(s["usage"] == {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}
+                                    for s in models)
+    assert [s["output"]["tool_calls"] for s in sorted(models, key=lambda s: s["start_time"])] == [["repo__read"], ["repo__read"], []]
+    rejected, = [s for s in tools if s["output"]["outcome"] == "rejected"]
+    ran, = [s for s in tools if s["output"]["outcome"] == "completed"]
+    assert rejected["error_info"]["exception_type"] == "InvalidToolCall" and ran["name"] == "repo__read"
+    # Model calls, the rejected call and the tool all belong to the one turn trace.
+    turn = {r["id"] for kind, r in records if kind == "traces" and r["name"] == "Novex turn"}
+    assert len(turn) == 1 and {s["trace_id"] for s in spans} == turn
+    # By default nothing the user or tools said leaves the service.
+    payload = json.dumps(records)
+    assert "bluebird" not in payload and "codename" not in payload and "sk-live-123" not in payload
+
+
+def test_content_capture_is_opt_in_bounded_and_redacts_secrets(tmp_path):
+    from voice_agent.infrastructure.observability.opik import bounded
+    records, spans = traced_turn(tmp_path, content=True)
+    models = sorted([s for s in spans if s["type"] == "llm"], key=lambda s: s["start_time"])
+    assert "What is the codename in notes.txt?" in json.dumps(models[0]["input"])
+    assert models[-1]["output"]["content"] == "The codename is bluebird."
+    ran, = [s for s in spans if s["type"] == "tool" and s["output"]["outcome"] == "completed"]
+    assert ran["input"]["arguments"] == {"path": "notes.txt"} and "bluebird" in json.dumps(ran["output"]["result"])
+    rejected, = [s for s in spans if s["output"].get("outcome") == "rejected"]
+    assert rejected["input"]["arguments"]["api_key"] == "[redacted]" and "sk-live-123" not in json.dumps(records)
+    assert len(bounded("x" * 10000)) < 4100 and bounded({"Authorization": "Bearer t"}) == {"Authorization": "[redacted]"}
+
+
+def test_records_are_held_through_an_opik_outage_and_delivered(tmp_path):
+    import time
+    from voice_agent.infrastructure.observability.opik import OpikExporter
+    received, calls = [], []
+    sink = FastAPI()
+
+    @sink.post("/api/v1/private/traces/batch")
+    def traces(body: dict):
+        calls.append(len(body["traces"]))
+        if len(calls) <= 2:
+            return Response(status_code=503)
+        received.extend(body["traces"])
+        return Response(status_code=204)
+
+    with serve(sink) as base:
+        exporter = OpikExporter(base + "/api/v1/private/traces/batch")
+        exporter.thread.start()
+        state = {"id": "s1", "status": "done", "sequence": 1, "message": "ok"}
+        exporter.submit(state, "answered")
+        deadline = time.monotonic() + 15
+        while not received and time.monotonic() < deadline:
+            time.sleep(0.1)
+        exporter.stop.set()
+        exporter.thread.join(5)
+    assert len(calls) == 3 and len(received) == 1 and exporter.dropped == 0

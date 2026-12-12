@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
-from .local_launch import LOCAL_URL, client_settings, ensure_local_service, installed_checkout, open_in_browser, public_url
+from .local_launch import LOCAL_URL, client_settings, ensure_local_service, launch_root, open_in_browser, public_url, show_link
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -41,8 +41,16 @@ def parser():
     web = sub.add_parser("web", help="open the web workspace already signed in (single-use link)")
     web.add_argument("session", nargs="?", help="session ID to open")
     web.add_argument("--print", action="store_true", help="print the two-minute sign-in link instead of opening it")
+    web.add_argument("--qr", action="store_true", help="print the sign-in link as a QR code to scan with a phone")
     sub.add_parser("tools", help="discover authorized external tools")
-    sub.add_parser("skills", help="list the skills loaded by the server")
+    skills = sub.add_parser("skills", help="list loaded skills; add, scan or remove skills in the Novex home")
+    skills.add_argument("action", nargs="?", choices=["add", "scan", "remove", "path"],
+                        help="add/scan: a folder or GitHub URL, checked with SkillSpector first; remove: a skill name")
+    skills.add_argument("source", nargs="?")
+    skills.add_argument("--accept-caution", action="store_true",
+                        help="also install skills SkillSpector rates medium risk (21-50) after you read the findings")
+    skills.add_argument("--replace", action="store_true", help="update a skill that is already installed")
+    sub.add_parser("init", help="create the Novex home (~/.novex): token, profile, data folder and bundled skills")
     models = sub.add_parser("models", help="list providers or discover models and published prices")
     models.add_argument("provider", nargs="?", default="")
     models.add_argument("--search", default="", help="filter a provider catalog by ID or display name")
@@ -232,12 +240,22 @@ def main(argv=None):
             print(f"Register-ArgumentCompleter -Native -CommandName {root.prog} -ScriptBlock {{ param($wordToComplete) "
                   f"'{words}'.Split(' ') | Where-Object {{ $_.StartsWith($wordToComplete) }} }}")
         return
-    checkout = installed_checkout()
+    if args.command == "init":
+        from .setup import init_home
+        home, created = init_home()
+        print(f"Novex home: {home}")
+        print("Created: " + ", ".join(created) if created else "Everything was already in place.")
+        print(f"Add your model provider's API key to {home / '.env'}, then run: novex web")
+        return
+    if args.command == "skills" and args.action:
+        from .setup import skills_command
+        raise SystemExit(skills_command(args))
+    checkout = launch_root()
     base, token = client_settings(checkout)
     if args.command == "serve":
         token = os.environ.get("VOICE_AGENT_TOKEN")
     if not token:
-        sys.exit("Set VOICE_AGENT_TOKEN to a random credential shared by server and client.")
+        sys.exit("Run `novex init` once, or set VOICE_AGENT_TOKEN to a random credential shared by server and client.")
     if args.command == "serve":
         import uvicorn
         from voice_agent.main import create_service
@@ -274,10 +292,9 @@ def main(argv=None):
         if args.command == "web":
             if base == LOCAL_URL and checkout:
                 ensure_local_service(checkout)
-            url, opened = open_in_browser(request_json, base, args.session, not args.print, request_json.public)
-            where = request_json.public or base
-            print(f"Opened {where} in your browser; it stays signed in for 30 days." if opened else
-                  f"Open this link within two minutes (it works once):\n{url}")
+            url, opened = open_in_browser(request_json, base, args.session, not (args.print or args.qr),
+                                          request_json.public)
+            print(show_link(url, opened, request_json.public, args.qr))
         elif args.command in {"tui", "resume"}:
             from voice_agent.presentation.cli.terminal import run_terminal
             if not arguments and base == LOCAL_URL and checkout:

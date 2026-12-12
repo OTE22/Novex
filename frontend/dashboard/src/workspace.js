@@ -7,11 +7,11 @@ export const titleOf = session => session?.name ||
 const initial = {
   connected: false, sessions: [], session: null, events: [], replay: null, removed: false,
   profile: {}, providers: [], tools: [], reports: [], modes: {}, recording: false, partial: "", analyser: null, notice: "",
-  progress: null, thought: null, account: null
+  progress: null, thought: null, account: null, restoring: false
 };
 export const MODES = ["manual", "accept-edits", "plan", "auto"];
 export const modeOf = session => session?.plan_mode ? "plan" : session?.approval_mode || "manual";
-let state = initial, credential = "", generation = 0, stream, retry, loginAttempt = 0;
+let state = initial, credential = "", generation = 0, stream, retry, loginAttempt = 0, restoring = null;
 const listeners = new Set();
 const receipts = new Map();
 export const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
@@ -112,21 +112,38 @@ export async function signIn(token) {
     throw Error(typeof data.detail === "string" ? data.detail : "Sign-in failed (" + res.status + ").");
   }
 }
-export async function restore() {
-  const res = await fetch("/auth/session", {redirect: "error"}).catch(() => null);
-  if (!res?.ok) return false;
-  await connect();
-  return true;
+// Resume a cookie sign-in when the page opens. Until it settles the page is "restoring", not signed
+// out, so a message typed meanwhile waits for it instead of asking for a token.
+export function restore() {
+  restoring = (async () => {
+    update({restoring: true});
+    try {
+      const res = await fetch("/auth/session", {redirect: "error"}).catch(() => null);
+      if (!res?.ok) return false;
+      await connect();
+      return true;
+    } finally { update({restoring: false}); }
+  })();
+  return restoring;
+}
+// Resolves once any sign-in restore in progress has finished; true when the page is connected.
+export async function ready() {
+  if (restoring) await restoring.catch(() => {});
+  return state.connected;
 }
 export async function connect(token, fresh = false) {
   if (token) await signIn(token);
   const attempt = ++loginAttempt;
   const get = path => request(path, {token: ""});
-  const [sessions, profile, modes, providers, tools, reports] = await Promise.all(
-    ["/sessions", "/configuration", "/speech", "/models", "/tools", "/evaluations"].map(get));
+  // Tool discovery asks every MCP server and can take seconds, so it loads after the page is usable.
+  const [sessions, profile, modes, providers] = await Promise.all(
+    ["/sessions", "/configuration", "/speech", "/models"].map(get));
   if (attempt !== loginAttempt) return;
   credential = "";
-  update({connected: true, sessions, profile, modes, providers, tools, reports, notice: ""});
+  update({connected: true, sessions, profile, modes, providers, notice: ""});
+  Promise.all(["/tools", "/evaluations"].map(get)).then(([tools, reports]) => {
+    if (attempt === loginAttempt) update({tools, reports});
+  }).catch(warn);
   const requested = new URLSearchParams(location.search).get("session");
   if (requested && !sessions.some(s => s.id === requested)) {
     warn(Error("The linked conversation is unavailable. Choose an accessible chat."));

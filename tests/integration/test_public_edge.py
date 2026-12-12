@@ -9,11 +9,12 @@ from voice_agent.application.harness.permission_modes import standing_approval, 
 from voice_agent.application.harness.remote import RemoteHarness
 from voice_agent.config import public_origin
 from voice_agent.presentation.api import create_app
-from voice_agent.presentation.api.edge import host_name
+from voice_agent.presentation.api.edge import REMOTE_BODY_BYTES, FailureLimiter, host_name
 from voice_agent.presentation.cli import local_launch, public_checks
 from tests.integration.test_permission_modes import Scripted, editing_harness, set_mode
 
-TOKEN = "l" * 32
+# Public deployments refuse short or repetitive tokens, so this one is random-looking.
+TOKEN = "Zq4-Ht9_wK2mXv7LpR3sNb8yJc5dFg6A"
 PUBLIC = "https://novex.example.com"
 
 
@@ -125,3 +126,77 @@ def test_doctor_reports_what_the_public_address_exposes(monkeypatch):
     assert all(item["ok"] for item in report.values()) and "Access" in report["reachable"]["detail"]
     answers["/health/live"] = (None, "connection refused")
     assert not public_checks.check_public(PUBLIC)["reachable"]["ok"]
+
+
+def test_a_public_service_refuses_weak_tokens(tmp_path, monkeypatch):
+    from voice_agent.bootstrap import build_harness
+    harness = build_harness(tmp_path)
+    for weak in ("l" * 32, "abcabcabcabcabcabcabcabcabcabcab", "Zq4-Ht9_wK2mXv7LpR3sNb8y"):
+        with pytest.raises(ValueError, match="at least 32 characters"):
+            create_app(harness, {"local": weak}, worker=False, public_url=PUBLIC)
+    # The same short token still works on a loopback-only service, as before.
+    create_app(harness, {"local": "l" * 32}, worker=False)
+    monkeypatch.setenv("VOICE_AGENT_VIEWER_TOKEN", "v" * 32)
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        create_app(harness, {"local": TOKEN}, worker=False, public_url=PUBLIC)
+
+
+def test_failed_sign_ins_slow_down_only_the_guessing_client(tmp_path):
+    with edge_client(tmp_path, PUBLIC) as public:
+        attacker = {"CF-Connecting-IP": "198.51.100.7"}
+        operator = {"CF-Connecting-IP": "203.0.113.20", "Authorization": "Bearer " + TOKEN}
+        # A signed-out page asking for its session is not a guess.
+        for _ in range(15):
+            assert public.get("/auth/session", headers=attacker).status_code == 401
+        for _ in range(10):
+            assert public.get("/sessions", headers={**attacker, "Authorization": "Bearer wrong"}).status_code == 401
+        assert public.get("/sessions", headers={**attacker, "Authorization": "Bearer " + TOKEN}).status_code == 429
+        assert public.get("/sessions", headers=attacker).headers["retry-after"] == "60"
+        # Guesses with a forged cookie or the sign-in form count too, and sockets are closed.
+        with pytest.raises(WebSocketDisconnect):
+            with public.websocket_connect("/sessions/x/speech", headers=attacker) as socket:
+                socket.receive_json()
+        # The operator, on another address, is not locked out.
+        assert public.get("/sessions", headers=operator).status_code == 200
+        other = {"CF-Connecting-IP": "192.0.2.44", "Origin": PUBLIC}
+        for _ in range(10):
+            assert public.post("/auth/login", json={"token": "nope"}, headers=other).status_code == 401
+        assert public.post("/auth/login", json={"token": TOKEN}, headers=other).status_code == 429
+        cookie = {"CF-Connecting-IP": "192.0.2.45", "Cookie": "novex_session=forged"}
+        assert [public.get("/sessions", headers=cookie).status_code for _ in range(11)][-1] == 429
+
+
+def test_the_failure_limiter_recovers_and_stays_bounded():
+    now = [0.0]
+    limiter = FailureLimiter(burst=3, refill_seconds=6, clock=lambda: now[0], size=4)
+    for _ in range(3):
+        limiter.failed("a")
+    assert limiter.blocked("a") and not limiter.blocked("b")
+    now[0] += 6
+    assert not limiter.blocked("a")
+    for key in "bcdefg":
+        limiter.failed(key)
+    assert len(limiter.left) <= 4
+
+
+def test_remote_request_bodies_are_limited(tmp_path):
+    big = "x" * (REMOTE_BODY_BYTES + 1)
+    auth = {"Authorization": "Bearer " + TOKEN}
+    with edge_client(tmp_path, PUBLIC) as public:
+        assert public.post("/sessions", content=big, headers={**auth, "Content-Type": "application/json"}).status_code == 413
+        assert public.post("/sessions", content=b"{}", headers={**auth, "Content-Length": "abc"}).status_code == 400
+        # A chunked body without a declared length is cut off at the limit and never parsed.
+        chunks = (b"x" * 65536 for _ in range(REMOTE_BODY_BYTES // 65536 + 2))
+        assert public.post("/sessions", content=chunks, headers={**auth, "Content-Type": "application/json"}).status_code == 400
+    with edge_client(tmp_path, "http://127.0.0.1:8765") as local:
+        # Local clients are not limited by the edge; the API still validates the body.
+        assert local.post("/sessions", content=big, headers={**auth, "Content-Type": "application/json"}).status_code == 422
+
+
+def test_sign_in_links_can_be_shown_as_a_qr_code():
+    url = PUBLIC + "/auth/open?code=abc"
+    text = local_launch.show_link(url, False, PUBLIC, qr=True)
+    assert text.rstrip().endswith(url) and "127.0.0.1" not in text and len(text.splitlines()) > 15
+    loopback = local_launch.show_link("http://127.0.0.1:8765/auth/open?code=abc", False, None, qr=True)
+    assert "VOICE_AGENT_PUBLIC_URL" in loopback
+    assert local_launch.show_link(url, True, PUBLIC).startswith("Opened " + PUBLIC)

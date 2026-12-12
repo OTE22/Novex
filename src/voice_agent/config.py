@@ -3,6 +3,7 @@ import os
 import re
 from typing import Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
@@ -189,6 +190,33 @@ class ChannelConfig(BaseModel):
     whatsapp: ChatLink | None = None
 
 
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class ScheduleConfig(BaseModel):
+    """One unattended task: at a local time on chosen weekdays, the service starts a new operator session and
+    sends ``prompt`` as if the operator had typed it. ``mode`` is that session's standing approval mode; any
+    action it does not grant waits for the operator's approval in the session."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    prompt: str = Field(min_length=1, max_length=8000)
+    at: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    timezone: str = "UTC"
+    days: list[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] = Field(default_factory=lambda: list(DAYS),
+                                                                               min_length=1, max_length=7)
+    mode: Literal["manual", "accept-edits", "plan", "auto"] = "manual"
+
+    @field_validator("timezone")
+    @classmethod
+    def known_zone(cls, value):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("Use an IANA time zone such as Europe/London or UTC.") from None
+        return value
+
+
 class BudgetConfig(BaseModel):
     """Caps model use per session or per request; the harness pauses before a call that would go past a cap."""
 
@@ -213,6 +241,8 @@ class AgentConfig(BaseModel):
     fallbacks: list[ModelConfig | str] = Field(default_factory=list)
     retention_days: int | None = Field(default=None, ge=1)
     skills_dir: str | None = None
+    # Also load the skills in the Novex home (NOVEX_HOME or ~/.novex/skills), shared by every project.
+    user_skills: bool = True
     delegation: bool = False
     # Tool reads each delegated assistant may use before it must answer.
     delegation_reads: int = Field(default=1, ge=1, le=8)
@@ -223,8 +253,14 @@ class AgentConfig(BaseModel):
     verify: "VerifyConfig | None" = None
     opik_endpoint: str | None = None
     opik_project: str | None = Field(default=None, min_length=1, max_length=128)
+    # Include prompts, answers, tool arguments and results in Opik spans; only for a trusted, e.g. self-hosted, Opik.
+    opik_content: bool = False
+    # Show the model screenshots its tools return: "auto" when the model catalog lists image input,
+    # "on" always (for example a local vision model), "off" never.
+    vision: Literal["auto", "on", "off"] = "auto"
     channels: ChannelConfig | None = None
     budget: BudgetConfig | None = None
+    schedules: list[ScheduleConfig] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
     def add_web_tools(self):
@@ -232,6 +268,13 @@ class AgentConfig(BaseModel):
             self.servers["web"] = ServerConfig(url="https://mcp.exa.ai/mcp", tools={
                 "web_search_exa": "read", "web_fetch_exa": "read",
             })
+        return self
+
+    @model_validator(mode="after")
+    def unique_schedules(self):
+        names = [schedule.name for schedule in self.schedules]
+        if len(set(names)) != len(names):
+            raise ValueError("Give each schedule a unique name.")
         return self
 
     @model_validator(mode="after")

@@ -1,15 +1,27 @@
-"""Grade versioned cases against the harness journal in a disposable database."""
+"""Grade versioned cases against the harness journal in a disposable database.
+
+Besides tool and answer checks, a case can serve a fixture web page for browser testing, hand the agent a
+fresh copy of a fixture project to change, and run that project's own tests afterwards. Those cases measure
+the configured model, prompts and skills end to end, so they run only with ``--live``."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import partial
 from hashlib import sha256
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Thread
 from time import monotonic
 from uuid import uuid4
 
-from voice_agent.application.artifacts import tool_payload
+from voice_agent.application.artifacts import IMAGE_NAME, tool_payload
+from voice_agent.application.harness.permission_modes import MODES
 from voice_agent.application.replay import journal
 from voice_agent.bootstrap import build_agent
 from voice_agent.config import AgentConfig, loopback_endpoint
@@ -18,9 +30,27 @@ from voice_agent.config import AgentConfig, loopback_endpoint
 SANDBOX_TOOL = "worker__run_python"
 PROBE_SOURCE = "print(sum(range(1, 11)))"
 PROBE_OUTPUT = "55\n"
+CHECK_SECONDS = 120
+OUTPUT_TAIL = 2000
+# Modes under which the session itself may run actions; only a --live run may grant them.
+ACTING_MODES = {"accept-edits", "auto"}
+LIVE_FIELDS = ("fixture", "workspace", "check")
 
 
-def validate_cases(cases, sandbox_check):
+def strings(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def fixture_dir(base, value):
+    """A fixture directory named relative to the dataset, refusing paths that leave its folder."""
+    root = Path(base).resolve()
+    path = (root / value).resolve() if isinstance(value, str) and value else None
+    if path is None or not path.is_relative_to(root) or not path.is_dir():
+        raise ValueError(f"Fixture {value!r} must be a directory inside the dataset's folder.")
+    return path
+
+
+def validate_cases(cases, sandbox_check, live=False, base=Path(".")):
     if not isinstance(cases, list) or not cases:
         raise ValueError("Provide a nonempty evaluation dataset.")
     seen = set()
@@ -29,16 +59,41 @@ def validate_cases(cases, sandbox_check):
                 or case["id"] in seen or not isinstance(case.get("prompt"), str) or not case["prompt"].strip()):
             raise ValueError("Each case requires a unique ID and a nonempty prompt.")
         seen.add(case["id"])
-        for field in ("tools", "contains", "events"):
-            if field == "tools" or field in case:
-                values = case.get(field)
-                if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
-                    raise ValueError(f"{case['id']}: {field} must be a list of strings.")
+        name = case["id"]
+        if "tools" not in case and "tools_include" not in case:
+            raise ValueError(f"{name}: give tools (the exact calls) or tools_include (calls that must appear).")
+        for field in ("tools", "tools_include", "contains", "excludes", "events"):
+            if field in case and not strings(case[field]):
+                raise ValueError(f"{name}: {field} must be a list of strings.")
+        status = case.get("status", "done")
+        if not (isinstance(status, str) or (strings(status) and status)):
+            raise ValueError(f"{name}: status must be a status or a nonempty list of statuses.")
+        if "mode" in case and case["mode"] not in MODES:
+            raise ValueError(f"{name}: mode must be one of {', '.join(MODES)}.")
+        if "screenshot" in case and type(case["screenshot"]) is not bool:
+            raise ValueError(f"{name}: screenshot must be true or false.")
+        if not live and (case.get("mode") in ACTING_MODES or any(field in case for field in LIVE_FIELDS)):
+            raise ValueError(f"{name}: browser and coding cases act on pages and files; run them with --live.")
+        for field in ("fixture", "workspace"):
+            if field in case:
+                fixture_dir(base, case[field])
+        if "check" in case and ("workspace" not in case or not strings(case["check"]) or not case["check"]):
+            raise ValueError(f"{name}: check is a command list that runs in the case's workspace copy.")
+        if "restore" in case and ("workspace" not in case or not strings(case["restore"])):
+            raise ValueError(f"{name}: restore lists workspace files to reset before the check.")
         if "sandbox" in case and (not sandbox_check or case["sandbox"] not in ("pending", "cancel", "approve")):
             raise ValueError("Sandbox cases require --sandbox-check and a pending, cancel or approve expectation.")
 
 
-def validate_grants(config, sandbox_check):
+def validate_grants(config, sandbox_check, live=False):
+    """Refuse a profile whose actions could run unattended, unless the run is explicitly live.
+
+    A live run uses the operator's real profile: the runner itself never approves a proposal, so only what
+    a case's permission mode grants runs; every other confirm tool stops the case at its approval."""
+    if live:
+        if sandbox_check:
+            raise ValueError("Use --live or --sandbox-check, not both.")
+        return
     if sandbox_check:
         worker = config.servers.get("worker")
         if (set(config.servers) != {"worker"} or not worker.url or not loopback_endpoint(worker.url)
@@ -108,41 +163,133 @@ def edit_distance(reference, actual):
     return previous[-1]
 
 
-def run_cases(cases, harness, *, sandbox_check=False):
-    validate_cases(cases, sandbox_check)
+class QuietHandler(SimpleHTTPRequestHandler):
+    """Serves one fixture folder without writing a log line per request."""
+
+    def log_message(self, *args):
+        pass
+
+
+def serve_fixture(stack, folder):
+    """Serve a fixture folder on a free loopback port for the length of one case; returns its URL."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(folder)))
+    Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.server_close)
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}/"
+
+
+def check_environment():
+    """A minimal environment for fixture checks: the code under test was written by the model, so it gets
+    no credentials from the evaluator's environment."""
+    keep = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "PATHEXT")
+    return {name: os.environ[name] for name in keep if name in os.environ} | {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def run_check(case, source, copy):
+    """Reset protected files from the fixture, then run the case's check command in the workspace copy."""
+    for name in case.get("restore", []):
+        original = (source / name).resolve()
+        if not original.is_relative_to(source) or not original.is_file():
+            return False, {"error": f"Cannot restore {name}."}
+        shutil.copyfile(original, copy / name)
+    command = [sys.executable if part == "{python}" else part for part in case["check"]]
+    try:
+        done = subprocess.run(command, cwd=copy, env=check_environment(), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=CHECK_SECONDS, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, {"error": f"The check did not finish in {CHECK_SECONDS} seconds."}
+    except OSError as exc:
+        return False, {"error": type(exc).__name__}
+    return done.returncode == 0, {"exit_code": done.returncode, "output": (done.stdout + done.stderr)[-OUTPUT_TAIL:]}
+
+
+def prepare(harness, stack, case, base):
+    """Start the case's session: copy and share its workspace, set its mode and fill in its prompt.
+
+    A workspace belongs to the local operator because file sharing is an operator grant; the evaluation
+    database is disposable and the shared folder is a temporary copy, never the operator's own files."""
+    owner = "local" if "workspace" in case else "evaluation"
+    prompt = case["prompt"]
+    if "fixture" in case:
+        prompt = prompt.replace("{url}", serve_fixture(stack, fixture_dir(base, case["fixture"])))
+    state = harness.start(owner, case.get("timezone", "UTC"), uuid4().hex)
+    sid, copy = state["id"], None
+    if "workspace" in case:
+        source = fixture_dir(base, case["workspace"])
+        copy = Path(stack.enter_context(TemporaryDirectory())) / source.name
+        shutil.copytree(source, copy)
+        state = harness.share_repository(owner, sid, str(copy), state["revision"], uuid4().hex)
+        prompt = prompt.replace("{workspace}", str(copy))
+    if "mode" in case:
+        state = harness.manage(owner, sid, "mode", case["mode"], state["revision"], uuid4().hex)
+    harness.turn(owner, sid, prompt, state["revision"], uuid4().hex)
+    return owner, sid, copy
+
+
+def run_cases(cases, harness, *, sandbox_check=False, live=False, base=Path(".")):
+    validate_cases(cases, sandbox_check, live, base)
     scores = []
     for case in cases:
         start = monotonic()
-        sid = harness.start("evaluation", case.get("timezone", "UTC"), uuid4().hex)["id"]
-        harness.turn("evaluation", sid, case["prompt"], 0, uuid4().hex)
-        state = harness.get("evaluation", sid)
-        expectation = case.get("sandbox")
-        decided = False
-        while True:
-            if expectation and state["status"] == "approved" and not (decided and matches_probe(state["pending"])):
-                break
-            if state["status"] in {"queued", "approved"}:
-                harness.dispatch_one(("evaluation", state))
-            elif (state["status"] == "awaiting_approval" and expectation in ("approve", "cancel")
-                  and not decided and matches_probe(state["pending"])):
-                harness.decide("evaluation", sid, expectation, state["revision"], uuid4().hex)
-                decided = True
-            else:
-                break
-            state = harness.get("evaluation", sid)
-        events = list(journal(harness, "evaluation", sid))
+        with ExitStack() as stack:
+            owner, sid, copy = prepare(harness, stack, case, base)
+            state = harness.get(owner, sid)
+            expectation = case.get("sandbox")
+            decided = False
+            while True:
+                if expectation and state["status"] == "approved" and not (decided and matches_probe(state["pending"])):
+                    break
+                if state["status"] in {"queued", "approved"}:
+                    harness.dispatch_one((owner, state))
+                elif (state["status"] == "awaiting_approval" and expectation in ("approve", "cancel")
+                      and not decided and matches_probe(state["pending"])):
+                    harness.decide(owner, sid, expectation, state["revision"], uuid4().hex)
+                    decided = True
+                else:
+                    break
+                state = harness.get(owner, sid)
+            evidence = {}
+            checks = {}
+            if "check" in case:
+                checks["check"], evidence["check"] = run_check(case, fixture_dir(base, case["workspace"]), copy)
+        events = list(journal(harness, owner, sid))
         dispatched = [e["state"]["pending"] for e in events if e["kind"] == "tool_started"]
         calls = [item["tool"] for item in dispatched]
-        checks = {"status": state["status"] == case.get("status", "done"), "tools": calls == case["tools"]}
+        status = case.get("status", "done")
+        checks["status"] = state["status"] in ([status] if isinstance(status, str) else status)
+        if "tools" in case:
+            checks["tools"] = calls == case["tools"]
+        if "tools_include" in case:
+            checks["tools_include"] = set(case["tools_include"]) <= set(calls)
+        message = (state.get("message") or "").casefold()
         if "contains" in case:
-            checks["contains"] = all(term.casefold() in state["message"].casefold() for term in case["contains"])
+            checks["contains"] = all(term.casefold() in message for term in case["contains"])
+        if "excludes" in case:
+            checks["excludes"] = not any(term.casefold() in message for term in case["excludes"])
+        if "screenshot" in case:
+            # The session's artifact list keeps every image a tool returned, even after compaction.
+            shots = [item for item in state.get("artifacts", []) if isinstance(item, dict)
+                     and isinstance(item.get("name"), str) and IMAGE_NAME.fullmatch(item["name"])]
+            checks["screenshot"] = bool(shots) == case["screenshot"]
         if "arguments" in case:
             checks["arguments"] = [item["arguments"] for item in dispatched] == case["arguments"]
         if "events" in case:
             checks["events"] = [event["kind"] for event in events] == case["events"]
-        evidence = {}
         if expectation:
             checks["sandbox"], evidence["sandbox"] = grade_probe(events, expectation)
+        # Which models answered, and whether a model that received screenshots could view them.
+        answered = []
+        for event in events:
+            last = event["state"].get("last_call")
+            if isinstance(last, dict) and (not answered or last is not answered[-1] and last != answered[-1]):
+                answered.append(last)
+        evidence["models"] = sorted({call["model"] for call in answered if call.get("model")})
+        viewed = [call["images_viewed"] for call in answered if isinstance(call.get("images_viewed"), bool)]
+        if viewed:
+            evidence["images_viewed"] = any(viewed)
+        if state["status"] == "awaiting_approval" and state.get("pending"):
+            evidence["awaiting"] = state["pending"]["tool"]
         scores.append({"case": case["id"], "session": sid, "cohort": case.get("cohort"), "passed": all(checks.values()),
                        "checks": checks, "seconds": round(monotonic()-start, 3), "tool_calls": calls,
                        "status": state["status"], **evidence})
@@ -157,14 +304,16 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--sandbox-check", action="store_true",
                         help="Permit the built-in arithmetic probe on a dedicated local worker.")
+    parser.add_argument("--live", action="store_true",
+                        help="Run browser and coding cases with your real profile; only each case's mode grants actions.")
     args = parser.parse_args()
     config = AgentConfig.model_validate_json(args.config.read_text(encoding="utf-8-sig")) if args.config else AgentConfig()
     raw = args.dataset.read_bytes()
     cases = json.loads(raw)
     dataset_hash = sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
     try:
-        validate_grants(config, args.sandbox_check)
-        validate_cases(cases, args.sandbox_check)
+        validate_grants(config, args.sandbox_check, args.live)
+        validate_cases(cases, args.sandbox_check, args.live, args.dataset.parent)
     except ValueError as exc:
         parser.error(str(exc))
     if args.baseline:
@@ -176,12 +325,19 @@ def main():
                 or any(type(entry.get("passed")) is not bool for entry in prior_cases)):
             parser.error("Baseline must contain one boolean result per case.")
         passed_before = {entry["case"] for entry in prior_cases if entry["passed"]}
-    with TemporaryDirectory() as root:
+    # On Windows a browser server can hold its folder briefly after it stops; that must not lose the report.
+    with TemporaryDirectory(ignore_cleanup_errors=True) as root:
         harness = build_agent(config, database=Path(root) / "evaluation.sqlite3",
                               config_dir=args.config.parent if args.config else Path(root))
+        if harness.mcp_stdio:
+            # Local tool servers (a test browser) keep their files in the disposable folder and stop afterwards.
+            harness.mcp_stdio.workdir = Path(root) / "mcp"
         try:
-            scores = run_cases(cases, harness, sandbox_check=args.sandbox_check)
+            scores = run_cases(cases, harness, sandbox_check=args.sandbox_check, live=args.live,
+                               base=args.dataset.parent)
         finally:
+            if harness.mcp_stdio:
+                harness.mcp_stdio.close()
             harness.store.close()
     report = {"evaluated_at": datetime.now(timezone.utc).isoformat(), "dataset_sha256": dataset_hash,
               "model": harness.model.settings()["model"], "cases": scores}

@@ -56,3 +56,9 @@ def isolated_runtime_environment(monkeypatch):
                  "VOICE_AGENT_REALTIME_KEY", "VOICE_AGENT_REALTIME_MODEL", "VOICE_AGENT_WEBRTC",
                  "VOICE_AGENT_TWILIO_URL", "VOICE_AGENT_EVERYDAY_TOOLS", "OPIK_API_KEY", "OPIK_WORKSPACE"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def isolated_novex_home(tmp_path_factory, monkeypatch):
+    """Tests never read the operator's own Novex home (skills, settings) and never write to it."""
+    monkeypatch.setenv("NOVEX_HOME", str(tmp_path_factory.mktemp("novex-home")))

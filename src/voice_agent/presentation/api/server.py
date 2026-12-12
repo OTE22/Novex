@@ -76,6 +76,11 @@ class SessionControl(RevisionRequest):
 
 
 
+def strong_token(token):
+    """A token fit for internet exposure: 32+ ASCII characters, not a short repeated pattern."""
+    return token.isascii() and len(token) >= 32 and len(set(token)) >= 12
+
+
 def create_app(harness, credentials, *, worker=True, public_url=None, restrict_hosts=False):
     """Build an API for a fixed mapping of authenticated actor names to bearer tokens.
 
@@ -85,6 +90,12 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         raise ValueError("Configure distinct credentials for each actor.")
     if any(not token.isascii() or len(token) < 24 for token in credentials.values()):
         raise ValueError("Use an ASCII token of at least 24 characters per actor.")
+    public = public_origin(public_url)
+    viewer = os.environ.get("VOICE_AGENT_VIEWER_TOKEN")
+    if public and any(not strong_token(token) for token in [*credentials.values(), *([viewer] if viewer else [])]):
+        # Over the internet a token is the only barrier, so a short or repetitive one is refused at startup.
+        raise ValueError("VOICE_AGENT_PUBLIC_URL makes the service reachable from the internet. Use random tokens of "
+                         "at least 32 characters: python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -118,7 +129,6 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
                     harness.store.close()
 
     app = FastAPI(title=f"{harness.name} API", lifespan=lifespan)
-    public = public_origin(public_url)
     app.add_middleware(EdgeGuard, public_host=urlsplit(public).hostname if public else None, restrict_hosts=restrict_hosts)
 
     @app.get("/health/live", include_in_schema=False)
@@ -147,13 +157,11 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
                     return actor
         raise HTTPException(401, "Bearer credential required.", headers={"WWW-Authenticate": "Bearer"})
 
-    viewer = os.environ.get("VOICE_AGENT_VIEWER_TOKEN")
     if viewer and ("local" not in credentials or len(viewer) < 24 or not viewer.isascii() or viewer in credentials.values()):
         raise ValueError("Configure a distinct read-only token for the local service.")
     buckets = {}
     bucket_lock = Lock()
     browser = BrowserSessions(credentials, viewer)
-    failures = {"left": 10.0, "at": monotonic()}
 
     def from_cookie(request):
         """Resolve the browser session cookie; changes must come from the page's own origin."""
@@ -198,17 +206,10 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         """Exchange a pasted token for a session cookie once; the page never keeps the token."""
         if not same_origin(request.headers, request.base_url):
             raise HTTPException(403, "Cross-origin request refused.")
-        with bucket_lock:
-            now = monotonic()
-            failures["left"] = min(10.0, failures["left"] + (now - failures["at"]) / 6)
-            failures["at"] = now
-            if failures["left"] < 1:
-                raise HTTPException(429, "Too many sign-in attempts. Wait a minute.")
+        # EdgeGuard counts each 401 here against the client's address and answers 429 after ten.
         token = body.get("token")
         match = browser.match(token) if isinstance(token, str) else None
         if not match:
-            with bucket_lock:
-                failures["left"] -= 1
             raise HTTPException(401, "That token is not valid for this service.")
         return signed_in(JSONResponse({"actor": match[0], "readonly": match[1]}), request, *match)
 

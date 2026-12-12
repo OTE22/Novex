@@ -164,8 +164,11 @@ class ChatFileRegistry:
         return {**base, **self.tools}
 
     def discover_call(self, name):
-        """Resolve a selected local read without querying unrelated remote tool servers."""
-        return self.tools if name in self.tools else self.discover()
+        """Resolve a selected call without querying unrelated tool servers: local tools directly, others through
+        the base registry's fresh per-server listing."""
+        if name in self.tools:
+            return self.tools
+        return self.base.discover_call(name) if hasattr(self.base, "discover_call") else self.discover()
 
     def _target(self, path):
         if path in {".", ""} or (not self.is_folder and path == self.root.name):
@@ -239,7 +242,7 @@ class ChatFileRegistry:
             return self.base.invoke_with_progress(tool, arguments, progress)
         return self.invoke(tool, arguments)
 
-    def invoke_observed(self, tool, arguments, progress, observe_child):
+    def invoke_observed(self, tool, arguments, progress, observe_child, observe_model=None):
         if tool.name not in self.tools and hasattr(self.base, "invoke_observed"):
-            return self.base.invoke_observed(tool, arguments, progress, observe_child)
+            return self.base.invoke_observed(tool, arguments, progress, observe_child, observe_model=observe_model)
         return self.invoke_with_progress(tool, arguments, progress)

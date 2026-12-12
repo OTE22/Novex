@@ -1,10 +1,13 @@
 """Operator-configured MCP clients. All business operations run on external services."""
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from copy import copy
 from hashlib import sha256
 import json
 import re
+from threading import Lock
+from time import monotonic
 
 import httpx
 from mcp import ClientSession
@@ -52,6 +55,10 @@ def tool_output(result, remote_name, local=False):
         for index, image in enumerate(images, 1)]}
 
 
+# How long the tool list offered to the model is reused before every server is asked again.
+CATALOG_SECONDS = 30
+
+
 class MCPRegistry:
     """Lists allowed MCP tools and invokes their real, advertised names over HTTP or a local process."""
 
@@ -61,6 +68,11 @@ class MCPRegistry:
         self.routes = {}
         self.route_server = {}
         self.stdio = None
+        # The planning catalog is reused briefly; session copies share it. Dispatch never relies on it.
+        self.catalog_seconds = CATALOG_SECONDS
+        self._catalog = {"at": None, "tools": None, "lock": Lock()}
+        # In-process read tools (installed skills): a function returning name -> (Tool, handler). No server needed.
+        self.local = dict
         if any(config.command for config in servers.values()):
             from voice_agent.infrastructure.mcp.stdio import StdioSessions
             self.stdio = StdioSessions()
@@ -127,7 +139,47 @@ class MCPRegistry:
         return tools
 
     def discover(self):
-        return asyncio.run(self._discover())
+        """The tools offered to the model, from a catalog refreshed at most every CATALOG_SECONDS.
+
+        Asking every server takes seconds, and the catalog is read for each model call and the tools panel.
+        A call is still checked against a fresh listing from its own server before it runs (discover_call).
+        """
+        local = {name: tool for name, (tool, _) in self.local().items()}
+        try:
+            external = self._external()
+        except DiscoveryUnavailable as exc:
+            if not local:
+                raise
+            logging.getLogger(__name__).warning("%s", exc)
+            external = {}
+        return {**external, **local}
+
+    def _external(self):
+        catalog = self._catalog
+        with catalog["lock"]:
+            if catalog["tools"] is not None and monotonic() - catalog["at"] < self.catalog_seconds:
+                return dict(catalog["tools"])
+            tools = asyncio.run(self._discover())
+            catalog.update(at=monotonic(), tools=tools)
+            return dict(tools)
+
+    def add_local(self, provider):
+        """Offer in-process read tools beside the servers' tools. ``provider()`` returns name -> (Tool, handler)
+        and is asked each time, so tools can appear once there is something to serve."""
+        if any(name.startswith("skill__") for name in self.routes):
+            raise ValueError("The skill__ tool prefix is reserved for installed skills.")
+        self.local = provider
+
+    def discover_call(self, name):
+        """A fresh listing from the one server that owns ``name``, so an approved call is checked against the
+        tool as the server describes it now, never against the cached catalog."""
+        local = self.local()
+        if name in local:
+            return {name: local[name][0]}
+        server = self.route_server.get(name)
+        if server is None:
+            return self.discover()
+        return asyncio.run(self._server_tools(server, self.servers[server]))
 
     async def _invoke(self, tool, arguments):
         config, remote_name = self.routes[tool.name]
@@ -148,4 +200,11 @@ class MCPRegistry:
                 return tool_output(result, remote_name)
 
     def invoke(self, tool, arguments):
+        local = self.local()
+        if tool.name in local:
+            try:
+                return local[tool.name][1](**arguments)
+            except ValueError as exc:
+                # Local tools are reads; an unknown skill or file is reported to the model, not a failed turn.
+                return {"error": str(exc)[:500]}
         return asyncio.run(self._invoke(tool, arguments))

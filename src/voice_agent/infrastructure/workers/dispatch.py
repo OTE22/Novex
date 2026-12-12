@@ -9,6 +9,8 @@ async def dispatch_jobs(harness, stop, check_lease):
     active = {}
     next_expiry = 0
     next_lease_check = 0
+    next_schedule = 0
+    scheduler = getattr(harness, "scheduler", None)
 
     async def run(job):
         await asyncio.to_thread(harness.dispatch_one, job)
@@ -28,6 +30,13 @@ async def dispatch_jobs(harness, stop, check_lease):
                 expired = await asyncio.to_thread(harness.store.expire, harness.retention_days)
                 harness.forget_memory(expired or ())
                 next_expiry = now + 3600
+            if scheduler and now >= next_schedule:
+                # Only the dispatcher holding the lease starts scheduled runs; their command IDs make a restart safe.
+                try:
+                    await asyncio.to_thread(scheduler.run)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Scheduled run failed to start (%s)", type(exc).__name__)
+                next_schedule = now + 30
             for sid, task in list(active.items()):
                 if task.done():
                     del active[sid]

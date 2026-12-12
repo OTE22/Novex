@@ -64,5 +64,23 @@ def test_bare_launch_starts_once_after_loopback_probe_times_out(tmp_path, monkey
     local_launch.ensure_local_service(tmp_path)
     local_launch.ensure_local_service(tmp_path)
     start.assert_called_once()
-    assert start.call_args.args[0][-2:] == ["serve", "--no-access-log"]
+    assert start.call_args.args[0][-4:] == ["serve", "--no-access-log", "--data", str(tmp_path / ".voice-agent")]
     assert start.call_args.kwargs["cwd"] == tmp_path
+
+
+def test_an_installed_novex_starts_the_service_from_its_home(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.json").write_text("{}")
+    (home / ".env").write_text("VOICE_AGENT_TOKEN=" + "h" * 40)
+    monkeypatch.setenv("NOVEX_HOME", str(home))
+    monkeypatch.delenv("VOICE_AGENT_CONFIG", raising=False)
+    monkeypatch.setattr(local_launch.socket, "create_connection", Mock(side_effect=[ConnectionRefusedError(),
+                                                                                    ConnectionRefusedError(), MagicMock()]))
+    start = Mock()
+    monkeypatch.setattr(local_launch.subprocess, "Popen", start)
+    local_launch.ensure_local_service(home)
+    assert start.call_args.args[0][-2:] == ["--data", str(home / "data")]
+    env = start.call_args.kwargs["env"]
+    assert env["VOICE_AGENT_CONFIG"] == str(home / "config.json") and env["VOICE_AGENT_TOKEN"] == "h" * 40

@@ -56,6 +56,8 @@ def record_call(state, reply, selector, info, elapsed_ms, thinking_ms=0):
             "thinking_ms": round(thinking_ms), "reported": usage["reported"], "free": is_free(selector, info)}
     if info and isinstance(info.get("context"), int):
         call["context_window"] = info["context"]
+    if isinstance(reply.get("images_viewed"), bool):
+        call["images_viewed"] = reply["images_viewed"]
     state["last_call"] = call
     turn = sum(m.get("role") == "user" for m in state.get("history", []))
     current = state.get("turn_usage")

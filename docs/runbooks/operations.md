@@ -8,7 +8,7 @@ A connected service account in a chat client does not automatically supply crede
 
 - Run one service process per database. Four concurrent session workers run independent turns. The durable store serializes transitions and uses sequence checks to discard outdated plans and read results. On restart, interrupted reads are eligible for retry. An interrupted confirmed write requires outcome reconciliation. Direct calls and natural-language calls use the same validation, policy and trace.
 - `skills_dir` is relative to the JSON configuration file. Install only operator-reviewed instructions. `delegation` enables bounded read-only child work. `retention_days` purges expired completed or idle session histories and receipts hourly. Linked chat sessions and uncertain writes remain available for reconciliation. Preferences remain until explicitly deleted. Configure backup, trace and external-provider retention separately.
-- Set `opik_endpoint` to the full Opik traces batch URL, for example `http://127.0.0.1:5173/api/v1/private/traces/batch`. The exporter sends tool spans to the sibling `spans/batch` endpoint using the same credentials. Optionally configure `OPIK_API_KEY` and `OPIK_WORKSPACE`.
+- Set `opik_endpoint` to the full Opik traces batch URL, for example `http://127.0.0.1:5173/api/v1/private/traces/batch`. The exporter sends model-call and tool spans to the sibling `spans/batch` endpoint using the same credentials. Optionally configure `OPIK_API_KEY` and `OPIK_WORKSPACE`. `opik_content: true` adds bounded, redacted prompts, answers, tool arguments and results; enable it only for an Opik you control. While Opik is unreachable the exporter logs one warning, holds the batch and retries with backoff up to 30 seconds, then logs when it delivers; records are dropped only when the 4,096-record queue overflows, Opik rejects them with a 4xx status, or the service stops during an outage.
 
 To test a local Docker Opik instance, run `uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --config examples/opik-local.json --baseline evals/regression/baseline.json --output .voice-agent/evaluations/opik-docker-smoke.json`. Check `opik_export_complete` in the report. In **Novex → Logs**, select **Traces** for individual tool events and evaluation cases. **Threads** groups runtime events by session. Runtime events carry the `runtime` tag and session thread ID. Evaluation cases carry the `regression` tag and dataset fingerprint. The project defaults to the agent profile name. Set the same `opik_project` in both profiles to override it. Earlier runs are still available under `voice-agent` and `voice-agent-evaluations`.
 
@@ -39,6 +39,12 @@ Configure a server with URL `http://127.0.0.1:8766/mcp` and tool policy `{"run_p
 File checkpoints live in `<data>/checkpoints/<session>/` and are deleted with the session. Each session keeps the latest 200 edits.
 
 Local MCP servers with `command` start on first use, one process each, in `<data>/mcp/<server>/`, with only a minimal environment plus the server's `env`. A call that times out or fails stops the process; the next call starts a new one. Stopping the service stops them. Pin each package version, as the example does, and download it once with `npx -y PACKAGE@VERSION --version` before the first call so it does not count against `tool_timeout_seconds`.
+
+## Novex home, installation and skills
+
+An installed Novex (no source checkout) keeps everything in `NOVEX_HOME`, default `~/.novex`: `.env`, `config.json`, `data/` (sessions, service log) and `skills/`. `novex init` creates them without overwriting anything. `novex web` and `novex` start the background service from there with `--data ~/.novex/data` and `VOICE_AGENT_CONFIG=~/.novex/config.json`. A source checkout keeps using its own `.env` and `.voice-agent`.
+
+Skills load from the profile's `skills_dir` and from `~/.novex/skills` unless the profile sets `"user_skills": false`. Install skills only with `novex skills add <folder|GitHub URL>`; it needs NVIDIA SkillSpector on `PATH` (`uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git`) and refuses everything without it. Scores 0-20 install; 21-50 need `--accept-caution`; above 50 never install; incomplete scans are refused. Each installed skill keeps its report summary in `.skillspector.json`. To audit the installed set again, run `skillspector scan ~/.novex/skills --recursive --max-skills 500 --no-llm`.
 
 ## Telegram and WhatsApp
 
@@ -88,7 +94,7 @@ A database-scoped lease guards startup recovery. Run one dispatcher for each dat
 
 Browsers sign in once with a 30-day cookie, as described in the [README](../../README.md#web-sign-in). Serve remote access over HTTPS, so the cookie is marked Secure. Forward the original `Host` header so the same-origin check matches the page, for example with `uvicorn --proxy-headers --forwarded-allow-ips=<proxy address>`. To sign out every browser, for example after a lost laptop, rotate `VOICE_AGENT_TOKEN` and restart. Sign-in links are single-use within one process. With several HTTP replicas behind a load balancer, a link could be reused once per replica within its two minutes.
 
-Set `VOICE_AGENT_PUBLIC_URL` to the HTTPS origin of the tunnel or proxy, for example `https://novex.example.com`. The service rejects a value with a path, credentials or a loopback host at startup. With it set, the service accepts only loopback Host names and that host (421 for others), hides `/docs`, `/redoc` and `/openapi.json` from requests through the public host or with forwarding headers, and requires approval for every action on those requests that is not a read, whatever the session's mode. `novex serve` trusts forwarded headers only from `127.0.0.1`, which suits `cloudflared` on the same machine; for a proxy elsewhere, run uvicorn with that proxy's address. Keep the service bound to `127.0.0.1`. After any change at the edge, run `novex doctor`: it exits with status 1 when the public address is unreachable, exposes the API docs, answers the API without sign-in or blocks `/hooks/*` behind Cloudflare Access.
+Set `VOICE_AGENT_PUBLIC_URL` to the HTTPS origin of the tunnel or proxy, for example `https://novex.example.com`. The service rejects a value with a path, credentials or a loopback host at startup. With it set, the service accepts only loopback Host names and that host (421 for others), hides `/docs`, `/redoc` and `/openapi.json` from requests through the public host or with forwarding headers, and requires approval for every action on those requests that is not a read, whatever the session's mode. `novex serve` trusts forwarded headers only from `127.0.0.1`, which suits `cloudflared` on the same machine; for a proxy elsewhere, run uvicorn with that proxy's address. Keep the service bound to `127.0.0.1`. With the address set, startup refuses tokens shorter than 32 characters or with fewer than 12 distinct characters. Failed sign-ins are limited per client address (ten, then one every six seconds), and remote request bodies over 1 MiB are refused. The per-address limit trusts `cf-connecting-ip` and `X-Forwarded-For`, so never expose the port directly; keep the tunnel as the only way in. After any change at the edge, run `novex doctor`: it exits with status 1 when the public address is unreachable, exposes the API docs, answers the API without sign-in or blocks `/hooks/*` behind Cloudflare Access.
 
 Apply the read-only container profile with `docker compose -f compose.yaml -f deploy/compose.readonly.yaml up --build`. The profile keeps the data volume writable and grants temporary scratch space under `/tmp`. Exercise backup restore and external write reconciliation in staging before accepting traffic.
 
@@ -110,6 +116,19 @@ uv run --frozen python evals/latency/load.py --sessions 100
 ```
 
 The tool and conversation datasets expect a dedicated fixture that advertises the read-only tool `work__list_events` and returns a “Design review” event for tomorrow. The integration suite runs them through the model and MCP wire adapters. For a quality comparison on a real model, run the same evaluation command with the relevant dataset and `--config` pointing to a dedicated read-only fixture configuration. A failing case exits with status 1. Opik delivery state is included in exported evaluation reports when configured.
+
+### Browser, coding and nightly runs
+
+Browser and coding datasets measure the configured model, prompts and skills. They need `--live` and the operator profile; the runner approves nothing, so only each case's permission mode grants actions:
+
+```sh
+uv run --frozen --env-file .env python -m voice_agent.evaluation evals/agent/browser.json --config config/novex-local.json --live --output reports/browser.json
+uv run --frozen --env-file .env python -m voice_agent.evaluation evals/agent/coding.json --config config/novex-local.json --live --output reports/coding.json
+```
+
+Keep a passing report as the baseline and pass it with `--baseline` after a change to see `regressions`. Coding checks run the model-edited copy on the host with a minimal environment and a 120-second limit; protected files listed in `restore` are reset from the fixture first.
+
+Schedules (`schedules` in the profile) start only in the process that holds the dispatcher lease, checking every 30 seconds. Each step's command ID comes from the schedule name and its UTC slot, so a restart within the hour replays the stored steps. A slot missed by more than an hour is skipped and the next one runs. Check `novex features` for the configured schedules and the sidebar or Opik for each run.
 
 ### Verify approval and Python execution
 

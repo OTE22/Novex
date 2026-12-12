@@ -119,3 +119,24 @@ def test_live_public_search_and_page_read(tmp_path):
             assert report[0]["passed"], report
     finally:
         harness.store.close()
+
+
+def test_a_local_read_with_bad_input_reports_the_error_to_the_model_instead_of_failing_the_turn(tmp_path):
+    from unittest.mock import Mock
+    from voice_agent.bootstrap import build_harness
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps({"everyday_tools": True, "servers": {}}))
+    harness = build_harness(tmp_path, config)
+    harness.registry._external = lambda: {}
+    bad = {"tool_calls": [{"id": "c1", "type": "function", "function": {
+        "name": "utility__json_lookup", "arguments": json.dumps({"document": "not json", "pointer": ""})}}]}
+    harness.model = Mock()
+    harness.model.respond.side_effect = [bad, {"content": "The page text is not JSON; I read it from the snapshot."}]
+    sid = harness.start("local", "UTC", "s")["id"]
+    harness.turn("local", sid, "Read the value.", 0, "t")
+    while harness.dispatch_one():
+        pass
+    state = harness.get("local", sid)
+    harness.store.close()
+    assert state["status"] == "done" and state["message"].startswith("The page text is not JSON")
+    assert "Expecting value" in next(m["content"] for m in state["history"] if m.get("role") == "tool")

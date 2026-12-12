@@ -312,3 +312,36 @@ def test_the_browser_stays_signed_in_across_reloads_and_opens_terminal_links(tmp
             expect(fresh.get_by_role("alert")).to_contain_text("expired")
         finally:
             browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_a_message_sent_while_the_saved_sign_in_loads_is_delivered_without_a_token_prompt(tmp_path):
+    import threading
+    import httpx
+    token = "early-enter-credential" * 2
+    harness = build_harness(tmp_path)
+    harness.model = SimpleNamespace(respond=lambda *args: {"content": "Early reply"})
+    # Tool discovery asks every MCP server and can take seconds; hold it until the reply is checked.
+    release = threading.Event()
+    listing = harness.tools
+    harness.tools = lambda *args, **kwargs: (release.wait(20), listing(*args, **kwargs))[1]
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            cookie = httpx.post(base + "/auth/login", json={"token": token}, headers={"Origin": base}).cookies["novex_session"]
+            context = browser.new_context()
+            context.add_cookies([{"name": "novex_session", "value": cookie, "url": base}])
+            page = context.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("Hello while loading")
+            draft.press("Enter")
+            # The saved sign-in is used: no token prompt, and the reply arrives before tools finish loading.
+            expect(page.locator("#conversation")).to_contain_text("Early reply")
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            release.set()
+            page.get_by_role("button", name="Session details", exact=True).click()
+            expect(page.get_by_role("dialog")).to_contain_text("Connected tools")
+        finally:
+            release.set()
+            browser.close()

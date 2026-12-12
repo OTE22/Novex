@@ -96,7 +96,16 @@ class EverydayRegistry(MCPRegistry):
             external = {}
         return {**self.utilities, **external}
 
+    def discover_call(self, name):
+        if name in self.utilities:
+            return dict(self.utilities)
+        return super().discover_call(name)
+
     def invoke(self, tool, arguments):
         if tool.name in self.handlers:
-            return self.handlers[tool.name](**arguments)
+            try:
+                return self.handlers[tool.name](**arguments)
+            except ValueError as exc:
+                # A read with bad input changed nothing: the model gets the reason and can correct its call.
+                return {"error": str(exc)[:500]}
         return super().invoke(tool, arguments)

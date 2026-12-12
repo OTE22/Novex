@@ -11,7 +11,10 @@
       "uv sync --frozen --no-install-project",
       "uv pip install hatchling"
     ],
-    "setup_files": ["pyproject.toml", "uv.lock"],
+    "setup_files": [
+      "pyproject.toml",
+      "uv.lock"
+    ],
     "commands": {
       "unit": "uv pip install --offline --no-deps --no-build-isolation --quiet . && uv run --frozen --no-sync python -m pytest -q -p no:cacheprovider tests/unit",
       "test": "uv pip install --offline --no-deps --no-build-isolation --quiet . && uv run --frozen --no-sync python -m pytest -q -p no:cacheprovider tests"
@@ -22,7 +25,15 @@
   },
   "servers": {
     "browser": {
-      "command": ["npx", "-y", "@playwright/mcp@0.0.87", "--headless", "--isolated", "--browser", "chrome"],
+      "command": [
+        "npx",
+        "-y",
+        "@playwright/mcp@0.0.87",
+        "--headless",
+        "--isolated",
+        "--browser",
+        "chrome"
+      ],
       "tool_timeout_seconds": 90,
       "tools": {
         "browser_snapshot": "read",
@@ -47,15 +58,37 @@
         "browser_evaluate": "confirm"
       },
       "auto_mode": [
-        "browser_navigate", "browser_navigate_back", "browser_click", "browser_type", "browser_fill_form",
-        "browser_press_key", "browser_select_option", "browser_hover", "browser_resize", "browser_tabs",
-        "browser_handle_dialog", "browser_close"
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_click",
+        "browser_type",
+        "browser_fill_form",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_hover",
+        "browser_resize",
+        "browser_tabs",
+        "browser_handle_dialog",
+        "browser_close"
       ]
     },
     "devtools": {
-      "command": ["npx", "-y", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated", "--no-usage-statistics",
-                  "--no-performance-crux", "--no-page-id-routing", "--no-javascript-evaluation",
-                  "--no-file-navigations", "--screenshotFormat", "jpeg", "--screenshotMaxWidth", "1280"],
+      "command": [
+        "npx",
+        "-y",
+        "chrome-devtools-mcp@1.16.0",
+        "--headless",
+        "--isolated",
+        "--no-usage-statistics",
+        "--no-performance-crux",
+        "--no-page-id-routing",
+        "--no-javascript-evaluation",
+        "--no-file-navigations",
+        "--screenshotFormat",
+        "jpeg",
+        "--screenshotMaxWidth",
+        "1280"
+      ],
       "tool_timeout_seconds": 180,
       "tools": {
         "list_pages": "read",
@@ -86,10 +119,24 @@
         "lighthouse_audit": "confirm"
       },
       "auto_mode": [
-        "new_page", "navigate_page", "select_page", "close_page", "click", "fill", "fill_form", "hover",
-        "press_key", "type_text", "resize_page", "emulate", "handle_dialog", "performance_start_trace",
-        "performance_stop_trace", "lighthouse_audit"
+        "new_page",
+        "navigate_page",
+        "select_page",
+        "close_page",
+        "click",
+        "fill",
+        "fill_form",
+        "hover",
+        "press_key",
+        "type_text",
+        "resize_page",
+        "emulate",
+        "handle_dialog",
+        "performance_start_trace",
+        "performance_stop_trace",
+        "lighthouse_audit"
       ]
     }
-  }
+  },
+  "skills_dir": "../skills"
 }

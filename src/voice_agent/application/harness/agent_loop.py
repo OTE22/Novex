@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from pathlib import PureWindowsPath
-from time import monotonic
+from time import monotonic, time_ns
 from threading import Lock
 from uuid import uuid4
 
@@ -33,6 +33,7 @@ from voice_agent.application.tool_activity import incomplete_answer, repeated_re
 from voice_agent.domain.value_objects.tool_call import ToolCall
 from voice_agent.domain.value_objects.tool_result import record_result
 from voice_agent.application.ports import LanguageModel, ToolRegistry
+from voice_agent.application.vision import screenshot_message
 from voice_agent.domain import Conflict
 
 
@@ -90,6 +91,8 @@ class AgentHarness:
         self.session_dir = None
         # FileCheckpoints keeping file versions around approved edits for /rewind; None when editing is off.
         self.checkpoints = None
+        # Whether tool screenshots are shown to the model: "auto", "on" or "off" (AgentConfig.vision).
+        self.vision = "auto"
         # Confirm tools of local MCP servers (servers.*.auto_mode) that auto mode may run without asking.
         self.auto_tools = frozenset()
         # Long-lived local MCP server processes, closed at service shutdown.
@@ -182,11 +185,18 @@ class AgentHarness:
             return None
         selector, info = self._model_facts()
         started = monotonic()
+        started_ns = time_ns()
+        request = summary_request(state, span)
         try:
-            reply = self.model.respond(summary_request(state, span), {})
+            reply = self.model.respond(request, {})
         except Exception as exc:
             logging.getLogger(__name__).warning("Compaction summary failed (%s); keeping excerpts.", failure_types(exc))
+            if self.exporter:
+                self.exporter.model_call(state, started_ns, {"model": selector}, None, request, exc, "compaction")
             return None
+        if self.exporter and isinstance(reply, dict):
+            self.exporter.model_call(state, started_ns, {"model": reply.get("served_by") or selector}, reply, request,
+                                     purpose="compaction")
         text = reply.get("content") if isinstance(reply, dict) else None
         if not isinstance(text, str) or not text.strip():
             return None
@@ -456,20 +466,32 @@ class AgentHarness:
                 state.update(sequence=frame["sequence"], streamed=True)
 
             state["context_characters"] = len(json.dumps(messages, ensure_ascii=False))
+            if self.vision != "off":
+                # Screenshots ride along with this call only; they are not counted in the context gauge or kept.
+                shown = screenshot_message(state["history"], partial(self.store.artifact, owner, state["id"]))
+                if shown:
+                    messages.insert(len(messages) - 1 if finalizing else len(messages), shown)
             progress = {"on_progress": lambda event: self.live.feed(owner, state["id"], event)} if self.streams_progress else {}
             self.live.start(owner, state["id"], state["steps"])
             started = monotonic()
+            started_ns = time_ns()
             try:
                 if hasattr(type(self.model), "respond_to_session"):
                     reply = self.model.respond_to_session(messages, tools, emit, self.store, owner, state["id"], **progress)
                 else:
                     reply = self.model.respond(messages, tools, emit, **progress)
+            except Exception as exc:
+                if self.exporter and not isinstance(exc, Conflict):
+                    self.exporter.model_call(state, started_ns, {"model": selector}, None, messages, exc)
+                raise
             finally:
                 self.live.finish(owner, state["id"])
             served = reply.get("served_by") if isinstance(reply.get("served_by"), str) else selector
             served_info = info if served == selector else self._model_facts(served)[1]
             thinking_ms = self.live.get(owner, state["id"]).get("thinking_ms", 0)
-            record_call(state, reply, served, served_info, (monotonic() - started) * 1000, thinking_ms)
+            call = record_call(state, reply, served, served_info, (monotonic() - started) * 1000, thinking_ms)
+            if self.exporter:
+                self.exporter.model_call(state, started_ns, call, reply, messages)
             window = (served_info or {}).get("context") or window
             state["context"] = context_gauge(state, effective_budget(self.context_characters, window), window)
             state.pop("budget_paused", None)
@@ -504,6 +526,8 @@ class AgentHarness:
                         arguments = None
                     if not isinstance(arguments, dict):
                         arguments = {"unparsed": str(raw)[:500]}
+                    if self.exporter:
+                        self.exporter.rejected_tool(state, name, arguments, error)
                     record_result(state, {"tool": name, "arguments": arguments, "id": uuid4().hex}, {"error": error})
                 consume_step(state, self.max_tool_steps)
                 state.update(status="queued", message="Asked the model to correct an invalid tool call.")
@@ -628,7 +652,9 @@ class AgentHarness:
                             expected = state["sequence"]
                     if span and hasattr(registry, "invoke_observed"):
                         observe_child = partial(self.exporter.observe_child, span)
-                        result = registry.invoke_observed(tool, call["arguments"], progress, observe_child)
+                        observe_model = partial(self.exporter.observe_child_model, span)
+                        result = registry.invoke_observed(tool, call["arguments"], progress, observe_child,
+                                                          observe_model=observe_model)
                     else:
                         result = registry.invoke_with_progress(tool, call["arguments"], progress)
                 else:

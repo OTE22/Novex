@@ -225,12 +225,15 @@ class ProviderCatalog:
             outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
             if isinstance(outputs, list) and "text" not in outputs:
                 continue
+            inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
             api = item.get("api")
             if isinstance(api, dict) and "chat-completions" not in api:
                 # Gateways such as OpenCode Zen also list models served only through other wire protocols.
                 continue
             model = item["id"]
             row = {"id": model, "name": item["name"] if isinstance(item.get("name"), str) else model}
+            if isinstance(inputs, list):
+                row["images"] = "image" in inputs
             if isinstance(item.get("supported_parameters"), list):
                 row["tools"] = "tools" in item["supported_parameters"]
             capabilities = item.get("capabilities")

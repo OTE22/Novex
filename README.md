@@ -2,6 +2,41 @@
 
 Novex is a tool-driven agent with CLI, interactive terminal, FastAPI, web and voice interfaces. Ask “What’s on my calendar tomorrow?” and the model selects a tool advertised by your external connector. That connector owns the calendar, account authorization and event semantics. Adding another business system uses the same registry.
 
+## Install
+
+Install Novex once and use it from any folder, like Claude Code or Codex. The installer adds [uv](https://docs.astral.sh/uv/) if it is missing, installs Novex and [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) as uv tools, and runs `novex init`:
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/OTE22/Novex/main/scripts/install.ps1 | iex
+```
+
+```sh
+# macOS or Linux
+curl -LsSf https://raw.githubusercontent.com/OTE22/Novex/main/scripts/install.sh | sh
+```
+
+Other ways to get the same command:
+
+| Method | Command |
+|---|---|
+| uv | `uv tool install --python 3.12 git+https://github.com/OTE22/Novex.git`, then `novex init` |
+| npx (Node.js 18 or newer, needs uv) | `npx github:OTE22/Novex init`, then `npx github:OTE22/Novex web` |
+| pipx | `pipx install git+https://github.com/OTE22/Novex.git`, then `novex init` |
+
+These install from GitHub, so they get what is pushed to the `main` branch. Update with `uv tool upgrade voice-agent-harness`. To try a fork or a local checkout, set `NOVEX_SOURCE`, for example `$env:NOVEX_SOURCE = "E:\DECODE-AGENT"`.
+
+`novex init` creates the Novex home, `~/.novex` (set `NOVEX_HOME` to move it). It is shared by every project on the computer and is never inside a repository:
+
+| Path | Contents |
+|---|---|
+| `.env` | A new random `VOICE_AGENT_TOKEN` and your model API keys. Keep it private. |
+| `config.json` | Your profile: model, tools, permissions. It starts with file browsing and editing on. |
+| `data/` | Sessions, checkpoints and the service log |
+| `skills/` | Skills used in every project, starting with the bundled ones |
+
+Add your provider's API key to `~/.novex/.env`, then run `novex web` or `novex` from any folder. The service starts in the background the first time. Running from a source checkout keeps using that checkout's `.env` and `.voice-agent` folder, as below.
+
 ## Start on Windows
 
 From the repository root, install the locked dependencies and start the local service:
@@ -22,7 +57,7 @@ To reuse a token across restarts, store it as `VOICE_AGENT_TOKEN=...` in the Git
 
 You sign the browser in once, not on every visit:
 
-- **From a terminal:** `novex web` opens the workspace signed in, and `novex web SESSION_ID` or `/web` inside the terminal opens a specific chat. The link is valid for two minutes, works once, and never contains the token. On a remote server, `novex web --print` prints the link so you can open it on another device.
+- **From a terminal:** `novex web` opens the workspace signed in, `novex web --qr` shows the link as a QR code for your phone, and `novex web SESSION_ID` or `/web` inside the terminal opens a specific chat. The link is valid for two minutes, works once, and never contains the token. On a remote server, `novex web --print` prints the link so you can open it on another device.
 - **In the browser:** choose **Connect to service** and paste the token. The service swaps it for a cookie, and the page does not keep the token.
 
 The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites cannot send it (`SameSite=Strict`), and it is HTTPS-only when the service is reached over HTTPS. Any change sent with the cookie must come from the workspace's own origin. Opening the workspace renews the cookie. **Sign out** in the Workspace panel clears it. Changing `VOICE_AGENT_TOKEN` signs out every browser at once, because cookies are signed with a key derived from that token. A cookie from `VOICE_AGENT_VIEWER_TOKEN` stays read-only and cannot create sign-in links. Scripts and the terminal still send the bearer token in an `Authorization` header.
@@ -35,7 +70,9 @@ The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites ca
 VOICE_AGENT_PUBLIC_URL=https://novex.example.com
 ```
 
-`novex web` and `/web` then open sign-in links on that address, so the same link works on your phone. The value must be an HTTPS origin with no path. Run `novex doctor` to check the address from outside. It reports whether the site is reachable, whether Cloudflare Access protects it, whether the API docs are hidden and the API requires sign-in, and whether `/hooks/*` bypasses Access so Meta and Telegram can still reach it.
+`novex web` and `/web` then open sign-in links on that address. To sign in on your phone, run `novex web --qr` (or `/web qr` in the terminal) and scan the code; the link inside works once, for two minutes. The value must be an HTTPS origin with no path. Run `novex doctor` to check the address from outside. It reports whether the site is reachable, whether Cloudflare Access protects it, whether the API docs are hidden and the API requires sign-in, and whether `/hooks/*` bypasses Access so Meta and Telegram can still reach it.
+
+With the address set, the service refuses to start unless `VOICE_AGENT_TOKEN` (and `VOICE_AGENT_VIEWER_TOKEN`, if used) is a random value of at least 32 characters, such as the output of `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 Requests that arrive through the public address are treated as remote:
 
@@ -45,6 +82,8 @@ Requests that arrive through the public address are treated as remote:
 | `/docs`, `/redoc`, `/openapi.json` | available | `404` |
 | Auto mode and accept-edits | apply as configured | every action that is not a read waits for your approval |
 | Security headers | CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` | the same, plus HSTS |
+| Request bodies | validated by the API | also refused above 1 MiB (`413`) |
+| Wrong token, cookie or sign-in | after ten failures from one address, that address waits (`429`, one more try every six seconds) | the same, counted per visitor's IP, so a stranger guessing tokens can't lock you out |
 
 WhatsApp, Telegram, phone calls and speech through the public address are also remote turns. The service still listens only on `127.0.0.1`; the tunnel is what carries public traffic to it.
 
@@ -84,7 +123,7 @@ Type `/help` at the `>` prompt to see the command list. From your shell, run `uv
 
 Use `/tool NAME [JSON]` for a direct tool call. For ordinary text beginning with a slash, enter two leading slashes, as in `//draft`, to send `/draft` to the agent.
 
-At the interactive `>` prompt, type `/skills` to list the skill names loaded by the server. Configure `skills_dir` in your agent JSON to load skills. The path is relative to that JSON file. For example, a config in `examples/` can use `"skills_dir": "../skills"` to load the bundled `concise-answers` skill.
+At the interactive `>` prompt, type `/skills` to list the skill names loaded by the server. See [Skills](#skills).
 
 Type `/compact` after a turn finishes to shorten future model prompts. The model writes a markdown summary of the earlier conversation (goal, key facts and decisions, files and changes, open tasks, preferences), which replaces those messages in future prompts. If that call fails, bounded excerpts of up to eight recent exchanges are kept instead. The full transcript stays in the journal for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
 
@@ -182,6 +221,8 @@ uv run novex events $s.id --after 0
 Add an entry under `servers` for each trusted MCP server and grant individual tools. The registry has no fixed tool count. Each model still has a context window and may cap the number of tool schemas accepted per request.
 
 The tool name exposed to the model is `server__tool`. For a direct call, enter `/tool work__list_calendars {}` in the TUI, replacing the example arguments with the schema returned by your connector. Approval applies to the exact pending arguments and revision. A correction supersedes a pending proposal. If a confirmed write loses its response, the harness records an uncertain outcome for reconciliation at the provider.
+
+The tool list is cached for 30 seconds, so a reply doesn't wait while every server is asked for its tools again. A server's newly added tools appear within that time. Before a tool actually runs, its own server is always asked again, so an approval still applies only to the tool exactly as you saw it.
 
 ## Connect WhatsApp
 
@@ -354,6 +395,8 @@ Two local MCP servers give Novex a headless Chrome:
 
 A server with `command` instead of `url` runs on your PC over stdio. It starts on first use and stays running. Each one runs in its own folder under the data directory, so a screenshot or trace it saves can't land in your project. Screenshots appear as images in the conversation.
 
+The bundled [`browser-testing` skill](skills/browser-testing/SKILL.md) tells the model how to run an end-to-end test: snapshot the page, fill and click using the snapshot's element references, check the result, read the console and network requests, finish with a screenshot and report PASS or FAIL per step. Load it with `"skills_dir": "../skills"`, as the example profile does. In auto mode, a request such as *Test the sign-up flow at http://127.0.0.1:3000 end to end: sign up as Ada on the Pro plan and confirm the welcome message* runs from start to finish without approvals.
+
 Type `/verify http://127.0.0.1:3000` to have Novex open the page, take a snapshot and a screenshot, read the console and network requests, and report what is broken.
 
 Reads such as snapshots, screenshots and console messages always run. Actions such as navigating and clicking wait for approval, unless they are listed in the server's `auto_mode` and you are in auto mode. `browser_evaluate`, which runs JavaScript in the page, always asks. The DevTools server starts with `--no-javascript-evaluation` and `--no-file-navigations`, and both servers use a fresh profile each time (`--isolated`), so they never see your own logins. Through a public address, every action still asks.
@@ -364,6 +407,125 @@ Node.js 20 or newer and Chrome must be installed. Download the servers once befo
 npx -y @playwright/mcp@0.0.87 --version
 npx -y chrome-devtools-mcp@1.16.0 --version
 ```
+
+### The model sees the screenshots
+
+Within a request, the model's next call gets the newest two screenshots its tools returned, as images. So it can catch what the text snapshot hides: overlapping or cut-off elements, wrong colours, unreadable contrast, a broken layout. The images go with that one call only. They are not added to the chat history and do not count toward the context bar.
+
+The `vision` profile setting controls this:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Send images when the provider's catalog lists image input for the model. A model without image input gets a note instead, and works from the text snapshot. |
+| `on` | Always send images, for example to a local vision model that the catalog doesn't describe. |
+| `off` | Never send images. |
+
+When a request carries screenshots and the primary model can't view them, or fails, fallbacks that accept images are tried first. Opik records `images_viewed` on each model call, so you can see whether a model actually looked. Free routes can refuse images at times: on December 11, 2026, NVIDIA's free vision route returned HTTP 503 for image requests, and a fallback with image input answered instead.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` file: tested instructions for one kind of work, such as reviewing React performance, planning a penetration test or building a RAG pipeline. It uses the same format as Claude Code and Codex skills.
+
+Novex loads skills from two places, and the first one wins when both have a skill of the same name:
+
+1. the profile's `skills_dir`, relative to its JSON file, for skills that belong to one agent;
+2. `~/.novex/skills`, shared by every project and folder on the computer. Set `"user_skills": false` in a profile to leave it out.
+
+A skill whose front matter has a `description` is listed in the prompt as one line, its name and description. When a request matches, the model calls `skill__load` to read the full instructions (and `skill__load` with `file` for a reference file in the skill's folder). `skill__search` finds skills by keyword when there are more than fit in the list. Both tools are reads, so they run in every mode, and they appear only once a described skill is installed. Hundreds of skills therefore cost only one index line each per request. To have a skill followed on every request, add `always: true` to its front matter: it is added whole to the prompt instead of as an index line, which helps weaker models that skip `skill__load` (the bundled `browser-testing` skill is pinned this way). A `SKILL.md` without front matter is also added whole, as before. Pinned and plain skills share a limit of 8 KB each and 16 KB in total. Changes apply from the next model call; no restart is needed.
+
+```markdown
+---
+name: sql-review
+description: Review SQL queries and schema changes for correctness, injection risk and slow plans.
+---
+# SQL review
+...
+```
+
+### Add skills safely
+
+Skills from the internet can hide prompt injection, secret theft or harmful commands. `novex skills add` only installs a skill after [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) scans it:
+
+```powershell
+novex skills scan https://github.com/owner/repo/tree/main/skills/sql-review   # scan only, install nothing
+novex skills add  https://github.com/owner/repo/tree/main/skills/sql-review   # scan, then install if safe
+novex skills add  C:\Downloads\my-skills                                     # every skill folder inside
+novex skills                                                                   # list loaded skills
+novex skills remove sql-review
+```
+
+| SkillSpector risk | Result |
+|---|---|
+| 0-20 | Installed |
+| 21-50 | Refused with the findings. Install with `--accept-caution` only after reading them. |
+| above 50 | Always refused |
+
+The source is downloaded into a temporary quarantine folder (GitHub over HTTPS, without Git hooks or credential prompts), links and folders over 300 files or 10 MB are refused, and each skill folder is scanned separately. The scan is static analysis: no model sees the skill's content, but dependency names and versions may be checked against [OSV.dev](https://osv.dev). Each installed skill keeps its scan result in `.skillspector.json`. Use `--replace` to update an installed skill. A clean scan lowers the risk; it is not proof, so prefer well-known sources.
+
+The bundled `skill-vetting` skill tells the model to use these commands and never to copy skill files itself. Ask *add the skill at https://github.com/...* and it scans first, shows you the findings and installs only with your approval.
+
+SkillSpector needs Python 3.12 or 3.13: `uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git`. Without it, `novex skills add` refuses everything.
+
+## Measure changes with evaluations
+
+An evaluation runs fixed cases through the real harness in a throwaway database and grades the outcome. Run one after changing a prompt, a skill, the model or the tools, and compare it with the last report to see what got better or worse.
+
+| Dataset | What it measures | Run |
+|---|---|---|
+| [`evals/regression/offline.json`](evals/regression/offline.json) | Harness behaviour without a model | `uv run python -m voice_agent.evaluation evals/regression/offline.json` |
+| [`evals/agent/browser.json`](evals/agent/browser.json) | End-to-end browser tests: a working sign-up form must PASS, one showing the wrong plan must FAIL, and an invisible white-on-white button must FAIL (the last needs vision) | see below |
+| [`evals/agent/coding.json`](evals/agent/coding.json) | Fix a bug and add a function in small projects; graded by running each project's own check afterwards | see below |
+
+Browser and coding cases use your real model and tools, so they need `--live` and your profile:
+
+```powershell
+uv run --env-file .env python -m voice_agent.evaluation evals/agent/browser.json --config config/novex-local.json --live --output reports/browser.json
+uv run --env-file .env python -m voice_agent.evaluation evals/agent/coding.json --config config/novex-local.json --live --output reports/coding.json --baseline reports/coding-before.json
+```
+
+With `--baseline`, the report lists `regressions`: cases that passed before and fail now. Each case also records the `models` that answered and, when screenshots were taken, `images_viewed`, so a vision failure shows whether the model actually saw the page. The exit code is 1 when any case fails. With `opik_endpoint` set, each report also appears in Opik.
+
+How the cases stay safe:
+
+- The runner never approves anything. Only what a case's permission mode grants runs. Browser cases use auto mode, so only the browser actions in `auto_mode` run. Coding cases use accept-edits, so file edits run and shell commands stop at their approval.
+- A browser case serves its fixture page on a free `127.0.0.1` port for that case only.
+- A coding case works on a temporary copy of its fixture project, never on your files. Before the check runs, the files listed in `restore` are copied back from the fixture, so a model can't pass by rewriting the test. The check runs with a minimal environment (no API keys) and a 120-second limit.
+
+Case fields, in addition to `prompt`, `status`, `tools`, `contains`, `arguments` and `events`:
+
+| Field | Meaning |
+|---|---|
+| `mode` | Permission mode for the case's session: `manual`, `accept-edits`, `plan` or `auto` |
+| `fixture` | Folder served over HTTP; `{url}` in the prompt becomes its address |
+| `workspace` | Project folder copied and shared with the session; `{workspace}` in the prompt becomes the copy's path |
+| `check`, `restore` | Command run in the copy afterwards (`{python}` is the running Python); it must exit 0. Files reset from the fixture first |
+| `tools_include` | Tools that must have been called, in any order (instead of the exact `tools` list) |
+| `excludes` | Text that must not appear in the answer |
+| `screenshot` | `true` if the request must have produced a screenshot |
+| `status` | One status or a list of accepted statuses |
+
+## Run checks every night: schedules
+
+A schedule sends a prompt at a set local time, as if you had typed it into a new session. Add it to your profile:
+
+```json
+"schedules": [
+  {"name": "nightly", "at": "02:00", "timezone": "Africa/Cairo", "days": ["mon", "tue", "wed", "thu", "fri"],
+   "mode": "accept-edits", "prompt": "/verify"},
+  {"name": "site-check", "at": "06:30", "timezone": "Africa/Cairo", "mode": "auto",
+   "prompt": "Test the sign-up flow at https://novex.example.com end to end and report PASS or FAIL per step."}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | Lowercase letters, digits, `-` or `_`; the session is named after it and the time |
+| `at`, `timezone` | Local time, `HH:MM`, in an IANA time zone (default `UTC`) |
+| `days` | Weekdays to run (default every day) |
+| `mode` | The session's permission mode (default `manual`). Any action the mode doesn't grant waits for your approval in that session |
+| `prompt` | What to ask. Anything you can type works, including `/verify` |
+
+The service must be running at that time. Each run appears in the sidebar as a new session, and in Opik when it is enabled. A run missed by more than an hour (the PC was off) is skipped. Restarting the service during the hour doesn't start a second run, because each step uses a command ID made from the schedule name and time. `novex features` lists the configured schedules. To try a schedule's prompt now, use `novex exec "..."`.
 
 ## Reuse the harness for another agent
 
@@ -392,7 +554,9 @@ OpenCode Zen is a built-in provider named `opencode`, with chat completions at `
 
 Long coding turns need more history than a voice reply. `context_characters` sets how many characters of history go to the model at each step. The default is 32000. A turn that exceeds three quarters of the budget shortens its oldest tool results first and keeps the two newest whole. Raise the value, for example to `240000`, when the model's context window allows it. A failed repository read, such as reading a folder or a missing file, returns its reason to the model instead of ending the turn.
 
-The TUI shows tools as they are queued, started and completed. Type `/steps` to replay that activity, including approval waits, exit codes and short command output. With Opik enabled, open **Novex → Logs → Spans** for executed tools such as `repo__read` and `worker__bash`. Open **Traces** for turns, approval events and evaluation cases. The `opik_project` profile setting overrides the project name.
+The TUI shows tools as they are queued, started and completed. Type `/steps` to replay that activity, including approval waits, exit codes and short command output. With Opik enabled, each turn is one **Novex turn** trace. Inside it is a span for every model call (type `llm`: model, provider, prompt and completion tokens, cost, latency, the tools it asked for) and every tool call (type `tool`), including calls the model proposed with invalid arguments (outcome `rejected`), compaction summaries and the model calls and reads of delegated research. Open **Traces** for turns, approval events and evaluation cases. The `opik_project` profile setting overrides the project name.
+
+By default the spans hold metadata only. For a trusted Opik, such as one running on your own computer, set `"opik_content": true` to also record prompts, answers, tool arguments and results. Text is cut at 4,000 characters per field, and fields named like keys, tokens or passwords, plus common key formats such as `sk-…` and `Bearer …`, are replaced with `[redacted]`. If Opik is down, Novex holds the pending records and retries with backoff until it is back; it drops records only if more than 4,096 pile up or Opik rejects them, and `voice_agent_trace_drops_total` on `/metrics` counts them.
 
 Use `/repo` to show the selection, `/repo PATH` to switch it, and `/repo --clear` to revoke further reads. The grant belongs to the current chat. The authenticated service operator selects the path. Typed messages from the linked Telegram or WhatsApp chat go through the same harness route, so `/repo` works there too. A model, a voice-note transcript, a phone call or another credential cannot create a grant. On another device, a path still refers to the service computer. The Bash workspace remains isolated from the selected files.
 
@@ -484,7 +648,7 @@ To add a client to an existing agent, submit authenticated turns to `POST /sessi
 | Session sync | The [message bus](src/voice_agent/application/ports/message_bus.py) accepts commands. The [event bus](src/voice_agent/application/ports/event_bus.py) wakes journal readers. Commands, receipts and ordered snapshots commit together. HTTP event pages support replay, and SSE delivers updates to the browser. Redis optionally wakes connected streams. |
 | Storage and memory | SQLite under `.voice-agent/` by default. Set `VOICE_AGENT_DATABASE_URL` for PostgreSQL and `VOICE_AGENT_REDIS_URL` for Redis. Authenticated `/memory` endpoints manage durable user preferences. Context compaction preserves recent exchanges and keeps tool-call/result pairs together. |
 | Voice | The browser shows the microphone waveform and interim transcript, submits finalized turns and interrupts playback on detected speech. Browser speech support varies. With `DEEPGRAM_API_KEY`, mono PCM streams through an authenticated WebSocket for STT and English synthesized audio streams back over HTTP. Configure `VOICE_AGENT_STT_MODEL` and `VOICE_AGENT_TTS_MODEL` as needed. Browser speech synthesis handles Arabic replies. An optional native speech-to-speech bridge delegates actions to the same harness. |
-| Skills and delegation | Set `skills_dir` to an operator-controlled folder of `name/SKILL.md` files. Enable `delegation: true` to run up to three independent read-only research objectives in parallel. Each assistant can make `delegation_reads` authorized reads (default 1, at most 8), including reads of the shared folder, and then answers without tools. A failed assistant reports its own error while the others still return evidence. Delegation is a read, so it runs in every mode, including plan mode. |
+| Skills and delegation | Skills come from the profile's `skills_dir` and `~/.novex/skills`; described skills are loaded on demand with `skill__load` (see [Skills](#skills)). Enable `delegation: true` to run up to three independent read-only research objectives in parallel. Each assistant can make `delegation_reads` authorized reads (default 1, at most 8), including reads of the shared folder, and then answers without tools. A failed assistant reports its own error while the others still return evidence. Delegation is a read, so it runs in every mode, including plan mode. |
 | Verification | `repo__verify` runs configured checks on a copy of the shared folder in a Docker container with no network; see [Test changes safely](#test-changes-safely). File edits are checkpointed and `/rewind` restores them. Playwright and Chrome DevTools MCP servers give the agent a headless browser for `/verify URL`. |
 | Sandboxes | Run the [separate MCP worker](src/voice_agent/infrastructure/sandbox/server.py) in Docker or Modal mode. Configure its `run_python` tool as `confirm`. Local and remote workers have network restrictions, timeouts, resource limits and cleanup. |
 | Channels | [Connect WhatsApp](#connect-whatsapp) walks through setup step by step. The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |

@@ -71,7 +71,7 @@ COMMANDS = {
     "/skills": "List loaded skills.",
     "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
     "/cost, /context": "Show tokens, cost, the context gauge, budgets and provider credit.",
-    "/web": "Open this session in the web workspace, already signed in.",
+    "/web [qr]": "Open this session in the web workspace, already signed in, or show a QR code to scan with a phone.",
     "/verify [URL]": "Run the configured checks in the sandbox, or check a web page in the test browser.",
     "/checkpoints": "List the requests whose file edits can be rewound.",
     "/rewind [N]": "Restore files edited by Novex to how they were before request N (default: the latest).",
@@ -552,12 +552,13 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     if running:
                         interrupt(path)
                     continue
-                if text == "/web":
-                    from .local_launch import LOCAL_URL, open_in_browser
+                if text in {"/web", "/web qr"}:
+                    from .local_launch import LOCAL_URL, open_in_browser, show_link
+                    public = getattr(request, "public", None)
+                    qr = text == "/web qr"
                     url, opened = open_in_browser(request, getattr(request, "base", LOCAL_URL), state["id"],
-                                                  public=getattr(request, "public", None))
-                    print("Opened this session in your browser, signed in." if opened else
-                          f"Open this link within two minutes (it works once): {url}")
+                                                  launch=not qr, public=public)
+                    print("Opened this session in your browser, signed in." if opened else show_link(url, False, public, qr))
                     continue
                 if command == "/memory":
                     memory = request(path + "/memory")

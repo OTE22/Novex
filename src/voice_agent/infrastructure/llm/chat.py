@@ -9,6 +9,7 @@ import httpx
 from voice_agent.config import MissingCredential, bearer_headers, loopback_endpoint
 from voice_agent.domain.entities.agent_task import MAX_TOOL_BATCH
 from .continuation import append_reasoning_details, continuation_for, wire_messages
+from voice_agent.application.vision import has_images, without_images
 
 
 class ChatModel:
@@ -196,6 +197,22 @@ class FallbackModel:
         self.catalog = catalog
         self.sleep = sleep
         self._lock = Lock()
+        # vision "on": send images even when the catalog does not list image input (for example local servers).
+        self.force_images = False
+
+    def accepts_images(self, selector):
+        if self.force_images:
+            return True
+        info = self.info(selector)
+        if info is None and self.catalog is not None and "/" in selector:
+            # The catalog loads in the background after startup; a request carrying screenshots waits for it
+            # once rather than wrongly treating a vision model as text-only.
+            try:
+                self.catalog.models(selector.split("/", 1)[0])
+            except Exception:
+                return False
+            info = self.info(selector)
+        return bool(info and info.get("images") is True)
 
     def select(self, name):
         with self._lock:
@@ -245,16 +262,26 @@ class FallbackModel:
         providers = self.providers
         if not providers:
             raise ValueError("Configure a language model or invoke an external tool using /tool NAME {}.")
+        images = has_images(messages)
+        if images and len(providers) > 2:
+            # With screenshots attached, fallbacks that can view them are tried before those that cannot;
+            # each group keeps its configured order and the selected primary model stays first.
+            rest = providers[1:]
+            providers = (providers[0], *[m for m in rest if self.accepts_images(m.selector)],
+                         *[m for m in rest if not self.accepts_images(m.selector)])
         for index, model in enumerate(providers):
             last = index == len(providers) - 1
+            # A fallback that cannot view images gets a text note in place of the screenshots.
+            viewed = images and self.accepts_images(model.selector)
+            sent = without_images(messages) if images and not viewed else messages
             for attempt in range(len(RATE_LIMIT_WAITS) + 1):
                 try:
                     if on_progress:
                         on_progress({"model": model.selector})
-                        reply = model.respond(messages, tools, emit if on_text else None, on_progress)
+                        reply = model.respond(sent, tools, emit if on_text else None, on_progress)
                     else:
-                        reply = model.respond(messages, tools, emit if on_text else None)
-                    return {**reply, "served_by": model.selector}
+                        reply = model.respond(sent, tools, emit if on_text else None)
+                    return {**reply, "served_by": model.selector, **({"images_viewed": viewed} if images else {})}
                 except httpx.HTTPStatusError as exc:
                     status = exc.response.status_code
                     if status == 429 and not emitted:

@@ -1,9 +1,15 @@
-"""Bounded, asynchronous Opik export with metadata-only trace payloads."""
+"""Bounded, asynchronous Opik export: turn traces with model-call and tool spans.
+
+Payloads are metadata-only unless the operator enables content capture for a trusted (for example
+self-hosted) Opik; then prompts, answers, tool arguments and results are included, bounded and with
+secret-looking fields redacted."""
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import json
 import logging
 import os
 from queue import Empty, Full, Queue
+import re
 from threading import Event, Thread
 from time import time_ns
 from urllib.parse import urlsplit, urlunsplit
@@ -44,19 +50,138 @@ def opik_headers():
     return headers
 
 
-class OpikExporter:
-    """Export turn traces, their native tool spans and acknowledged evaluation batches."""
+SECRET_KEY = re.compile(r"(?i)(pass(word)?|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key)")
+TEXT_LIMIT = 4000
+MESSAGE_LIMIT = 24
 
-    def __init__(self, endpoint, project=DEFAULT_AGENT_NAME):
+
+# Common credential formats, masked wherever they appear in captured text.
+SECRET_VALUE = re.compile(r"(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}"
+                          r"|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})")
+
+
+def bounded(value, depth=0):
+    """A JSON-safe copy for content capture: long text cut, deep or large structures trimmed, secrets redacted."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if depth < 6 and stripped[:1] in "{[" and len(stripped) < 200000:
+            # Tool-call arguments arrive as JSON text; redact their fields like any other structure.
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return bounded(json.dumps(bounded(parsed, depth + 1), ensure_ascii=False), 6)
+        value = SECRET_VALUE.sub("[redacted]", value)
+        return value if len(value) <= TEXT_LIMIT else value[:TEXT_LIMIT] + f"… [{len(value) - TEXT_LIMIT} more characters]"
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if depth >= 6:
+        return "[nested data omitted]"
+    if isinstance(value, dict):
+        return {str(k): "[redacted]" if SECRET_KEY.search(str(k)) else bounded(v, depth + 1)
+                for k, v in list(value.items())[:50]}
+    if isinstance(value, (list, tuple)):
+        items = [bounded(v, depth + 1) for v in list(value)[:50]]
+        return items + ([f"[{len(value) - 50} more items]"] if len(value) > 50 else [])
+    return bounded(str(value), depth)
+
+
+def iso(nanoseconds):
+    return datetime.fromtimestamp(nanoseconds / 1e9, timezone.utc).isoformat()
+
+
+class OpikExporter:
+    """Export turn traces with a span for every model call and tool call, plus acknowledged evaluation batches.
+
+    Records wait in a bounded queue; while Opik is unreachable the exporter keeps the pending batch and
+    retries with backoff instead of discarding it, and drops only when the queue overflows or Opik rejects
+    a record outright.
+    """
+
+    def __init__(self, endpoint, project=DEFAULT_AGENT_NAME, content=False):
         self.endpoint = validate_endpoint(endpoint)
         self.span_endpoint = spans_endpoint(self.endpoint)
         if not self.span_endpoint:
-            logging.getLogger(__name__).warning("Opik tool spans require a traces/batch endpoint.")
+            logging.getLogger(__name__).warning("Opik model and tool spans require a traces/batch endpoint.")
         self.project = project
-        self.queue = Queue(maxsize=256)
+        self.content = bool(content)
+        self.queue = Queue(maxsize=4096)
         self.stop = Event()
         self.dropped = 0
         self.thread = Thread(target=self._export, daemon=True)
+
+    @staticmethod
+    def turn_id(state):
+        turn_start = state.get("turn_started_ns")
+        return opik_id(turn_start, f"turn/{state['id']}/{turn_start}") if turn_start else None
+
+    def _span(self, state, name, kind, start_ns, key):
+        """A span under the current turn's trace, or under its own trace when no turn is open."""
+        span_id = opik_id(start_ns, key)
+        trace_id = self.turn_id(state)
+        if trace_id is None:
+            trace_id = opik_id(start_ns, "trace/" + key)
+            self._put("traces", {"id": trace_id, "name": name, "project_name": self.project, "thread_id": state["id"],
+                                 "tags": ["runtime"], "start_time": iso(start_ns), "end_time": iso(time_ns()),
+                                 "metadata": {"session": state["id"]}})
+        return {"id": span_id, "trace_id": trace_id, "project_name": self.project, "name": name, "type": kind,
+                "start_time": iso(start_ns), "tags": ["runtime", kind],
+                "metadata": {"session": state["id"], "step": state.get("steps", 0)}}
+
+    def model_call(self, state, start_ns, call=None, reply=None, messages=None, error=None, purpose="turn"):
+        """Record one model request as an LLM span: model, tokens, cost, latency, outcome and, if enabled, content."""
+        if not self.span_endpoint:
+            return None
+        model = (call or {}).get("model") or "model"
+        span = self._span(state, f"{purpose}: {model}", "llm", start_ns,
+                          f"llm/{state['id']}/{purpose}/{start_ns}/{state.get('sequence')}")
+        span["end_time"] = iso(time_ns())
+        span["model"] = model
+        if "/" in model:
+            span["provider"] = model.split("/", 1)[0]
+        calls = (reply or {}).get("tool_calls") or []
+        answer = (reply or {}).get("content")
+        output = {"tool_calls": [c.get("function", {}).get("name") for c in calls],
+                  "answer_characters": len(answer) if isinstance(answer, str) else 0}
+        span["metadata"].update(purpose=purpose, message_count=len(messages or []))
+        if isinstance((reply or {}).get("images_viewed"), bool):
+            # Screenshots were attached; whether the model that answered could actually view them.
+            span["metadata"]["images_viewed"] = reply["images_viewed"]
+        if call:
+            span["usage"] = {"prompt_tokens": call.get("input", 0), "completion_tokens": call.get("output", 0),
+                             "total_tokens": call.get("input", 0) + call.get("output", 0)}
+            span["metadata"].update({k: call[k] for k in ("ms", "thinking_ms", "reasoning", "cached", "cost",
+                                                          "cost_source", "free", "reported") if k in call})
+            if isinstance(call.get("cost"), (int, float)):
+                span["total_estimated_cost"] = call["cost"]
+        if self.content:
+            span["input"] = {"messages": bounded((messages or [])[-MESSAGE_LIMIT:])}
+            output["content"] = bounded(answer) if isinstance(answer, str) else None
+            output["tool_calls"] = [bounded({"name": c.get("function", {}).get("name"),
+                                             "arguments": c.get("function", {}).get("arguments")}) for c in calls]
+        else:
+            span["input"] = {"message_count": len(messages or [])}
+        span["output"] = output
+        if error is not None:
+            span["error_info"] = {"exception_type": type(error).__name__,
+                                  "message": "The model request failed." if not self.content else bounded(str(error))}
+        self._put("spans", span)
+        return span
+
+    def rejected_tool(self, state, name, arguments, error):
+        """Record a tool call the model proposed with invalid arguments; it never ran."""
+        if not self.span_endpoint:
+            return None
+        now = time_ns()
+        span = self._span(state, name, "tool", now, f"rejected/{state['id']}/{name}/{now}")
+        span.update(end_time=iso(now), output={"outcome": "rejected"},
+                    input=bounded({"arguments": arguments}) if self.content else {"argument_count": len(arguments or {})},
+                    error_info={"exception_type": "InvalidToolCall",
+                                "message": bounded(error) if self.content else "The model proposed invalid arguments."})
+        span["metadata"]["rejected"] = True
+        self._put("spans", span)
+        return span
 
     def submit(self, state, kind):
         end = datetime.now(timezone.utc)
@@ -93,7 +218,9 @@ class OpikExporter:
         if kind == "tool_started" and self.span_endpoint and tool:
             span = {"id": opik_id(now, f"span/{pending['id']}/{state['sequence']}"), "trace_id": turn_id or trace["id"],
                     "project_name": self.project, "name": tool, "type": "tool", "start_time": end.isoformat(),
-                    "tags": ["runtime", "tool"], "input": {"argument_count": len(pending["arguments"])},
+                    "tags": ["runtime", "tool"],
+                    "input": (bounded({"arguments": pending["arguments"]}) if self.content
+                              else {"argument_count": len(pending["arguments"])}),
                     "metadata": {"session": state["id"], "step": state.get("steps", 0), "call_id": pending["id"],
                                  "start_sequence": state["sequence"], "policy": pending["policy"]}}
             self._put("spans", span)
@@ -104,7 +231,10 @@ class OpikExporter:
         metrics = result_metrics(tool_payload(result))
         failed = status in {"failed", "uncertain"} or metrics.get("tool_error") or metrics.get("exit_code", 0) != 0
         outcome = "uncertain" if status == "uncertain" else ("error" if failed else "completed")
-        closed = {**span, "end_time": datetime.now(timezone.utc).isoformat(), "output": {"outcome": outcome, **metrics}}
+        output = {"outcome": outcome, **metrics}
+        if self.content and result is not None:
+            output["result"] = bounded(tool_payload(result))
+        closed = {**span, "end_time": datetime.now(timezone.utc).isoformat(), "output": output}
         if failed:
             closed["error_info"] = {"exception_type": "ToolError", "message": "Tool execution reported " + outcome + "."}
         self._put("spans", closed)
@@ -114,7 +244,8 @@ class OpikExporter:
         now = time_ns()
         call_id = f"{parent['metadata']['call_id']}/{index}"
         span = {**parent, "id": opik_id(now, call_id), "parent_span_id": parent["id"], "name": tool.name,
-                "start_time": datetime.now(timezone.utc).isoformat(), "input": {"argument_count": len(arguments)},
+                "start_time": datetime.now(timezone.utc).isoformat(),
+                "input": bounded({"arguments": arguments}) if self.content else {"argument_count": len(arguments)},
                 "metadata": {**parent["metadata"], "call_id": call_id, "child": index, "policy": tool.policy}}
         self._put("spans", span)
         try:
@@ -124,6 +255,33 @@ class OpikExporter:
             raise
         self.finish_tool(span, result, "done")
         return result
+
+    def observe_child_model(self, parent, index, respond, messages, tools):
+        """Trace a delegated assistant's model request under the delegation span."""
+        start = time_ns()
+        span = {**parent, "id": opik_id(start, f"{parent['metadata']['call_id']}/{index}/llm/{len(messages)}"),
+                "parent_span_id": parent["id"], "name": f"delegate {index}: model", "type": "llm",
+                "start_time": iso(start), "metadata": {**parent["metadata"], "child": index, "purpose": "delegation"}}
+        span["input"] = {"messages": bounded(messages[-MESSAGE_LIMIT:])} if self.content else {"message_count": len(messages)}
+        try:
+            reply = respond(messages, tools)
+        except Exception as exc:
+            self._put("spans", {**span, "end_time": iso(time_ns()), "output": {},
+                                "error_info": {"exception_type": type(exc).__name__, "message": "The model request failed."}})
+            raise
+        calls = reply.get("tool_calls") or []
+        answer = reply.get("content")
+        output = {"tool_calls": [c.get("function", {}).get("name") for c in calls],
+                  "answer_characters": len(answer) if isinstance(answer, str) else 0}
+        if self.content:
+            output["content"] = bounded(answer) if isinstance(answer, str) else None
+        usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else None
+        closed = {**span, "end_time": iso(time_ns()), "output": output}
+        if usage:
+            closed["usage"] = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                               if isinstance(usage.get(k), int)}
+        self._put("spans", closed)
+        return reply
 
     def evaluation(self, report):
         """Wait for ingestion acknowledgments before the offline runner publishes its report."""
@@ -148,6 +306,8 @@ class OpikExporter:
         try:
             self.queue.put_nowait((resource, record))
         except Full:
+            if not self.dropped:
+                logging.getLogger(__name__).warning("Opik export queue is full; new records are being dropped.")
             self.dropped += 1
 
     def _export(self):
@@ -166,8 +326,30 @@ class OpikExporter:
                 for resource, endpoint in (("traces", self.endpoint), ("spans", self.span_endpoint)):
                     # A completed snapshot supersedes an open snapshot of the same ID in this batch.
                     records = {record["id"]: record for kind, record in batch if kind == resource}
-                    if records:
-                        self._send(client, endpoint, resource, list(records.values()))
+                    if records and endpoint:
+                        self._deliver(client, endpoint, resource, list(records.values()))
+
+    def _deliver(self, client, endpoint, resource, records):
+        """Send one batch, holding it through an Opik outage with backoff; give up only on rejection or shutdown."""
+        delay, warned = 1.0, False
+        while True:
+            try:
+                client.post(endpoint, json={resource: records}).raise_for_status()
+                if warned:
+                    logging.getLogger(__name__).warning("Opik is reachable again; delivered held %s.", resource)
+                return True
+            except httpx.HTTPError as exc:
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                if (status is not None and status not in {408, 429} and status < 500) or self.stop.is_set():
+                    self.dropped += len(records)
+                    logging.getLogger(__name__).warning("Opik dropped %d %s (%s).", len(records), resource, type(exc).__name__)
+                    return False
+                if not warned:
+                    logging.getLogger(__name__).warning("Opik is unreachable (%s); holding %d %s and retrying.",
+                                                        type(exc).__name__, len(records), resource)
+                    warned = True
+                self.stop.wait(delay)
+                delay = min(delay * 2, 30.0)
 
     def _send(self, client, endpoint, resource, records):
         for attempt in range(3):

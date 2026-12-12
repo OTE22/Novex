@@ -1,6 +1,12 @@
 {
   "name": "novex-web",
   "private": true,
+  "bin": {
+    "novex": "bin/novex.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "build:web": "node scripts/build-web.mjs"
   },
