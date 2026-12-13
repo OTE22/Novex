@@ -64,7 +64,7 @@ def test_bare_launch_starts_once_after_loopback_probe_times_out(tmp_path, monkey
     local_launch.ensure_local_service(tmp_path)
     local_launch.ensure_local_service(tmp_path)
     start.assert_called_once()
-    assert start.call_args.args[0][-4:] == ["serve", "--no-access-log", "--data", str(tmp_path / ".voice-agent")]
+    assert start.call_args.args[0][-4:] == ["serve", "--no-access-log", "--data", str(tmp_path / "data")]
     assert start.call_args.kwargs["cwd"] == tmp_path
 
 
@@ -84,3 +84,21 @@ def test_an_installed_novex_starts_the_service_from_its_home(tmp_path, monkeypat
     assert start.call_args.args[0][-2:] == ["--data", str(home / "data")]
     env = start.call_args.kwargs["env"]
     assert env["VOICE_AGENT_CONFIG"] == str(home / "config.json") and env["VOICE_AGENT_TOKEN"] == "h" * 40
+
+
+def test_upgrade_preserves_existing_tokens_profiles_and_user_skills(tmp_path, monkeypatch):
+    from voice_agent.presentation.cli.setup import init_home
+    import os
+    home = tmp_path / "a custom Novex home"
+    monkeypatch.setenv("NOVEX_HOME", str(home))
+    assert init_home()[0] == home
+    env = home / ".env"
+    assert "VOICE_AGENT_TOKEN=" in env.read_text()
+    if os.name != "nt":
+        assert env.stat().st_mode & 0o077 == 0
+    skill = next((home / "skills").glob("*/SKILL.md"))
+    skill.write_text("Locally edited")
+    (home / "config.json").write_text('{"name":"Personal"}')
+    before = {p: p.read_bytes() for p in [env, home / "config.json", skill]}
+    assert init_home()[1] == []
+    assert before == {p: p.read_bytes() for p in before}

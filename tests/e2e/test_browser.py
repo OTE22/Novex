@@ -345,3 +345,125 @@ def test_a_message_sent_while_the_saved_sign_in_loads_is_delivered_without_a_tok
         finally:
             release.set()
             browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_the_task_step_lists_each_helper_with_its_role_and_result(tmp_path):
+    from tests.integration.test_delegation import Counting, Lead, Registry
+    from voice_agent.application.harness.subagent_manager import DelegatingRegistry
+    token = "helpers-fixture" * 3
+    harness = build_harness(tmp_path)
+    harness.model = Lead(Counting(tokens=40), [{"objective": "audit login", "role": "security"}, "check prices"])
+    harness.registry = DelegatingRegistry(Registry(), harness.model, reads=2,
+                                          roles={"security": {"instructions": "Injection first."}})
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("Split this work")
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            # The worker publishes helper results and the lead's answer in separate journal updates.
+            conversation = page.locator("#conversation")
+            expect(conversation).to_contain_text("2 of 2 helpers answered", timeout=15000)
+            helpers = page.get_by_label("Helpers")
+            expect(helpers.locator("li")).to_have_count(2)
+            expect(helpers).to_contain_text("security")
+            expect(helpers).to_contain_text("audit login")
+            expect(helpers).to_contain_text("check prices")
+            expect(helpers).to_contain_text("2 reads")
+            expect(conversation).to_contain_text("Combined.", timeout=10000)
+            if os.environ.get("HARNESS_TEST_SCREENSHOT"):
+                page.screenshot(path=os.environ["HARNESS_TEST_SCREENSHOT"], full_page=True)
+        finally:
+            browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_helper_proposals_wait_on_the_approval_card_and_skip_moves_to_the_next(tmp_path):
+    from tests.integration.test_delegation import AREAS, CHANGES, Proposer
+    from voice_agent.application.harness.subagent_manager import DelegatingRegistry
+    config = tmp_path / "profile.json"
+    config.write_text('{"chat_file_browsing":true,"chat_file_editing":true,'
+                      '"verify":{"image":"python:3.12-slim","commands":{"test":"pytest -q"},"network":true}}')
+    project = tmp_path / "project"
+    (project / "web").mkdir(parents=True)
+    (project / "api").mkdir()
+    (project / "web" / "app.js").write_text("const title = 'Old';\n")
+    (project / "api" / "server.py").write_text("PORT = 80\n")
+    token = "helper-proposals" * 3
+    harness = build_harness(tmp_path / "data", config)
+    harness.model = Proposer(AREAS, CHANGES)
+    harness.registry = DelegatingRegistry(harness.registry, harness.model, reads=3)
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill(f'/repo "{project}"')
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            expect(page.locator("#conversation")).to_contain_text("Shared folder")
+            draft.fill("Fix the title and the port")
+            draft.press("Enter")
+            card = page.get_by_role("group", name="Approval request")
+            expect(card).to_contain_text("Proposed by helper 1")
+            expect(card).to_contain_text("web/app.js")
+            expect(page.get_by_label("Helpers")).to_contain_text("2 changes proposed")
+            if os.environ.get("HARNESS_TEST_SCREENSHOT"):
+                page.screenshot(path=os.environ["HARNESS_TEST_SCREENSHOT"], full_page=True)
+            card.get_by_role("button", name="Skip this one").click()
+            expect(card).to_contain_text("web/notes.md")
+            card.get_by_role("button", name="No, tell Novex what to do").click()
+            expect(card).to_have_count(0)
+            assert (project / "web" / "app.js").read_text() == "const title = 'Old';\n"
+            assert not (project / "web" / "notes.md").exists()
+            draft.fill('/tool repo__verify {"check":"test"}')
+            draft.press("Enter")
+            expect(card).to_contain_text("Verify in Docker")
+            expect(card).to_contain_text("pytest -q")
+            expect(card).to_contain_text("network on")
+            expect(card).to_contain_text("python:3.12-slim")
+            expect(card).not_to_contain_text("Runs on your computer")
+            card.get_by_role("button", name="Skip this one").click()
+            expect(card).to_have_count(0)
+        finally:
+            browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_operator_reconciles_an_interrupted_edit_in_the_dashboard(tmp_path):
+    from tests.integration.test_permission_modes import Scripted, editing_harness, turn
+
+    h, sid, root = editing_harness(tmp_path, Scripted())
+    turn(h, sid, '/tool repo__edit {"path":"app.py","old_text":"old","new_text":"new"}')
+    assert h.dispatch_one()
+    state = h.decide("local", sid, "approve", h.get("local", sid)["revision"], "approved")
+    state["status"] = "executing"
+    assert h.store.advance("local", state, state["sequence"], "tool_started")
+    h.store.recover()
+    token = "recovery-browser-fixture" * 2
+    with serve(create_app(h, {"local": token}, worker=False)) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base + "/?session=" + sid)
+            page.get_by_role("textbox", name="Message", exact=True).fill("review")
+            page.get_by_role("textbox", name="Message", exact=True).press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            button = page.get_by_role("button", name="I checked the outcome. Continue without retrying")
+            button.click(timeout=12000)
+            expect(button).to_have_count(0)
+            assert h.get("local", sid)["status"] == "done" and "old" in (root / "app.py").read_text()
+        finally:
+            browser.close()

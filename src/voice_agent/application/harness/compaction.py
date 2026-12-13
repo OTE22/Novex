@@ -30,7 +30,7 @@ def compaction_span(state, keep_current=False):
     through = len(history)
     if groups and (keep_current or state["status"] in {"awaiting_approval", "uncertain"}):
         through -= len(groups.pop())
-    start = state.get("compaction", {}).get("through", 0)
+    start = state.get("compaction", {}).get("through", state.get("context_start", 0))
     return (start, through) if through > start else None
 
 
@@ -74,11 +74,11 @@ def compact_history(state, keep_current=False, summary=None):
     """
     history = state["history"]
     span = compaction_span(state, keep_current)
-    previous = state.setdefault("compaction", {"through": 0, "excerpts": []})
+    previous = state.setdefault("compaction", {"through": state.get("context_start", 0), "excerpts": []})
     if span is None:
         return False
     through = span[1]
-    groups = _exchanges(history[:through])
+    groups = _exchanges(history[state.get("context_start", 0):through])
 
     excerpts = []
     for group in groups[-8:]:
@@ -166,7 +166,7 @@ def _excerpt(group):
 def context_messages(state, budget=DEFAULT_CONTEXT_CHARACTERS):
     """Keep recent whole exchanges within a character budget; preserve live instructions."""
     checkpoint = state.get("compaction", {})
-    groups = _exchanges(state["history"][checkpoint.get("through", 0):])
+    groups = _exchanges(state["history"][checkpoint.get("through", state.get("context_start", 0)):])
     retained = []
     size = 0
     for group in reversed(groups):

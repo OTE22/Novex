@@ -1,6 +1,8 @@
-"""Exercise the Modal adapter's SDK calls, limits and cleanup without a hosted account."""
+"""Check the Modal adapter offline, with a separate opt-in hosted worker regression."""
 import asyncio
 import json
+import os
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -55,3 +57,30 @@ def test_modal_bash_transfers_workspace_without_host_mounts(monkeypatch):
     stdin.write_eof.assert_called_once()
     stdin.drain.aio.assert_awaited_once()
     box.terminate.aio.assert_awaited_once()
+
+
+@pytest.mark.skipif(os.getenv("HARNESS_TEST_MODAL") != "1", reason="requires an authenticated Modal workspace")
+def test_hosted_modal_worker_obeys_approvals_and_returns_the_actual_result(tmp_path):
+    """Send only the fixed arithmetic probe through the same loopback MCP path as a deployed worker."""
+    from tests.conftest import serve
+    from voice_agent.bootstrap import build_agent
+    from voice_agent.config import AgentConfig
+    from voice_agent.evaluation import run_cases, validate_grants
+    from voice_agent.infrastructure.sandbox.server import SandboxJobs, create_worker
+
+    jobs = SandboxJobs(modal_run)
+    cases = json.loads(Path("evals/regression/sandbox.json").read_bytes())
+    with serve(create_worker(jobs).streamable_http_app()) as url:
+        config = AgentConfig(everyday_tools=False, user_skills=False, servers={"worker": {
+            "url": url + "/mcp", "tools": {"run_python": "confirm"}, "tool_timeout_seconds": 120}})
+        validate_grants(config, sandbox_check=True)
+        harness = build_agent(config, database=tmp_path / "modal-test.db", config_dir=tmp_path)
+        try:
+            before = run_cases(cases[:2], harness, sandbox_check=True)
+            assert all(case["passed"] for case in before) and not jobs.tasks
+            approved, = run_cases(cases[2:], harness, sandbox_check=True)
+            assert approved["passed"], approved
+            assert len(jobs.tasks) == 1 and approved["sandbox"]["stdout"] == "55\n"
+            assert approved["sandbox"]["exit_code"] == 0
+        finally:
+            harness.store.close()

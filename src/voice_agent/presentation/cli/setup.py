@@ -1,10 +1,11 @@
 """Prepare the Novex home and manage its skills without a running service."""
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
 
-from voice_agent.home import novex_home, user_skills
+from voice_agent.home import novex_home, prepare_home, user_skills
 
 ENV_TEMPLATE = """# Novex settings for this computer. Keep this file private.
 VOICE_AGENT_TOKEN={token}
@@ -12,32 +13,35 @@ VOICE_AGENT_TOKEN={token}
 # OPENROUTER_API_KEY=
 # NVIDIA_API_KEY=
 """
-PROFILE = {"chat_file_browsing": True, "chat_file_editing": True, "skills_dir": "skills"}
+PROFILE = {"chat_file_browsing": True, "chat_file_editing": True}
 
 
 def bundled_skills():
-    """Skills shipped with Novex: the package copy when installed, the checkout's folder otherwise."""
-    package = Path(__file__).resolve().parents[2] / "_skills"
-    checkout = Path(__file__).resolve().parents[4] / "skills"
-    return package if package.is_dir() else checkout
+    """Packaged starter templates, copied only for missing skills during initialization."""
+    return Path(__file__).resolve().parents[2] / "_skills"
+
+
+def _create_setting(path, content):
+    """Create a private settings file exclusively, preserving existing settings on reinstall."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected a regular file at {path}.")
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(content)
+    return True
 
 
 def init_home():
     """Create the home folder, a private token, a starter profile and the bundled skills. Never overwrites."""
     home = novex_home()
     created = []
-    (home / "data").mkdir(parents=True, exist_ok=True)
-    env = home / ".env"
-    if not env.exists():
-        env.write_text(ENV_TEMPLATE.format(token=secrets.token_urlsafe(32)), encoding="utf-8")
-        try:
-            env.chmod(0o600)
-        except OSError:
-            pass
+    prepare_home(home)
+    if _create_setting(home / ".env", ENV_TEMPLATE.format(token=secrets.token_urlsafe(32))):
         created.append(".env (with a new random VOICE_AGENT_TOKEN)")
-    profile = home / "config.json"
-    if not profile.exists():
-        profile.write_text(json.dumps(PROFILE, indent=2) + "\n", encoding="utf-8")
+    if _create_setting(home / "config.json", json.dumps(PROFILE, indent=2) + "\n"):
         created.append("config.json")
     skills = user_skills()
     skills.mkdir(parents=True, exist_ok=True)

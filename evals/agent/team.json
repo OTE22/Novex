@@ -1,0 +1,11 @@
+[
+  {"id":"team-fix-frontend-and-backend","cohort":"team","mode":"accept-edits","workspace":"fixtures/coding/team",
+   "prompt":"In the shared folder, check_team.py fails: there is one bug in backend/prices.py and one in frontend/format.py. Use delegate_research with two helpers working in parallel, one with paths [\"backend\"] and one with paths [\"frontend\"], each reading check_team.py and proposing the fix for its own folder, and run a final check. Do not change check_team.py.",
+   "tools_include":["delegate_research"],"status":["done","awaiting_approval"],
+   "helpers":{"min":2,"proposed":true,"final_check":true},
+   "check":["{python}","check_team.py"],"restore":["check_team.py"]},
+  {"id":"team-research-shares-findings","cohort":"team","workspace":"fixtures/coding/team",
+   "prompt":"Use delegate_research with two helpers in parallel: one reads backend/prices.py, the other frontend/format.py, and each uses share_finding to tell the other what unit its money values are in. Then tell me in one sentence whether the two files agree on cents.",
+   "tools_include":["delegate_research"],"status":"done",
+   "helpers":{"min":2,"shared":true},"contains":["cents"]}
+]

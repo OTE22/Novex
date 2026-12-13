@@ -1,61 +1,65 @@
 """Decide whether a session's standing approval mode grants a proposed confirm-policy call."""
-import re
-
+from urllib.parse import urlsplit
 
 MODES = ("manual", "accept-edits", "plan", "auto")
-EDIT_TOOLS = ("__write", "__edit")
-# Workspace tools act on the shared folder or the isolated sandbox. Other connectors can reach people and accounts.
-WORKSPACE_PREFIXES = ("repo__", "worker__")
-LOCAL_COMMAND_TOOLS = {"repo__shell"}
-RISKY_COMMAND = re.compile("|".join([
-    r"\brm\s+-[a-z]*[rf]", r"\brmdir\b", r"\brd\s+/s", r"\bdel\s+/[sq]", r"\bremove-item\b", r"\bri\s+-r",
-    r"\bformat(-volume)?\b", r"\bmkfs", r"\bdd\s+if=", r"\bdiskpart\b", r"\bcipher\s+/w",
-    r"\bshutdown\b", r"\brestart-computer\b", r"\bstop-computer\b", r"\breg(\.exe)?\s+(delete|add)\b",
-    r"\bset-executionpolicy\b", r"\btakeown\b", r"\bicacls\b", r"\bnet\s+(user|localgroup)\b",
-    r"\bsudo\b", r"\brunas\b", r"\bchmod\s+-r", r"\bchown\s+-r",
-    r"\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--|rebase|filter-branch|branch\s+-d)",
-    r"\b(npm|pnpm|yarn)\s+publish\b", r"\btwine\s+upload\b", r"\buv\s+publish\b",
-    r"\b(curl|wget|scp|sftp|ssh|ftp|nc|ncat|telnet)\b", r"\binvoke-(webrequest|restmethod|expression)\b",
-    r"\b(iwr|irm|iex)\b", r"\bstart-bitstransfer\b",
-    r"\bstop-process\b", r"\btaskkill\b", r"\bkill\s+-9", r"\bpkill\b",
-    r":\(\)\s*\{", r">\s*/dev/sd", r"\bsetx\b", r"\$env:path\s*=",
-    # Inline code and nested shells hide what they do from this check, so they always ask.
-    r"\b(python[0-9.]*|py|node|deno|bun|ruby|perl|php)(\.exe)?\s+(-[a-z]*[ce]\b|-(?=\s|$))", r"-enc(odedcommand)?\b",
-    # Installers fetch and run third-party code.
-    r"\b(npm|pnpm|yarn|bun)\s+(install|i|add|ci)\b", r"\bpip[0-9.]*(\.exe)?\s+install\b",
-    r"\buv\s+(add|sync|pip\s+install|tool\s+install)\b", r"\b(cargo|go|gem)\s+install\b", r"\b(npx|uvx|pipx)\b",
-    r"\b(powershell|pwsh|cmd|bash|sh|zsh|wsl)(\.exe)?\s+(-|/c\b)", r"\bstart-process\b", r"\binvoke-command\b",
-    r"\bset-content\b.*\$profile", r"\bschtasks\b", r"\bcrontab\b",
-]), re.IGNORECASE)
+EDIT_TOOLS = {"repo__write", "repo__edit", "worker__write", "worker__edit"}
+EXECUTION_TOOLS = {"worker__run_python", "worker__start_python", "worker__bash", "worker__cancel_job"}
 NEXT_MODE = dict(zip(MODES, MODES[1:] + MODES[:1]))
 
 
 def is_edit(name):
-    return name.startswith(WORKSPACE_PREFIXES) and name.endswith(EDIT_TOOLS)
+    return name in EDIT_TOOLS
 
 
 def risky_command(command):
-    """Flag destructive, privileged, publishing or network commands that auto mode still asks about."""
-    return not isinstance(command, str) or bool(RISKY_COMMAND.search(command))
+    """Only exact informational commands have standing approval. Scripts and compound commands ask."""
+    return not isinstance(command, str) or command not in ("git --version", "pwd")
 
 
 def standing_approval(state, proposal, local_tools=frozenset()):
-    """Return the mode that approves this proposal, or None when the operator must decide.
-
-    local_tools are confirm tools of operator-configured local servers (a test browser, for example)
-    that auto mode may run like workspace tools."""
+    """Grant one known operation at its registered boundary, or require an individual decision."""
     if proposal["policy"] == "read":
         return "read"
-    if state.get("remote_turn"):
-        # A request that arrived over the internet never runs an action unattended, whatever the mode.
+    if state.get("remote_turn") or state.get("plan_mode") or state.get("read_only"):
         return None
     mode = state.get("approval_mode", "manual")
+    if mode not in {"accept-edits", "auto"}:
+        return None
     name = proposal["tool"]
-    if mode == "accept-edits" and is_edit(name):
-        return mode
-    if mode == "auto" and (name.startswith(WORKSPACE_PREFIXES) or name in local_tools):
-        if name in LOCAL_COMMAND_TOOLS and risky_command(proposal["arguments"].get("command")):
+    if name.startswith("knowledge__") or state.get("compiled_selection", {}).get("pages"):
+        return None
+    boundary = proposal.get("boundary")
+    if name in EXECUTION_TOOLS or name in {"wiki__propose", "wiki__promote"} or boundary in {"network", "modal"}:
+        return None
+    if name == "repo__verify" and boundary == "docker":
+        review = proposal.get("verification") or {}
+        if (set(proposal["arguments"]) == {"check"} and review.get("network") is False
+                and review.get("setup") is False):
+            return mode
+        return None
+    if name.startswith("repo__"):
+        if boundary != "checkout":
             return None
+        path = proposal["arguments"].get("path", "").replace("\\", "/").casefold()
+        if any(part.rstrip(" .") == ".novex" for part in path.split("/")):
+            return None
+        if is_edit(name) or (mode == "auto" and name == "repo__shell"
+                             and not risky_command(proposal["arguments"].get("command"))):
+            return mode
+        return None
+    if name.startswith("worker__"):
+        if boundary == "sandbox" and (is_edit(name) or (name == "worker__cd" and mode == "auto")):
+            return mode
+        return None
+    if name.endswith(("__browser_navigate", "__navigate_page")):
+        try:
+            url = urlsplit(proposal["arguments"].get("url", ""))
+            if (url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+                    or url.username is not None or url.password is not None):
+                return None
+        except (TypeError, ValueError):
+            return None
+    if mode == "auto" and name in local_tools and boundary in {"local process", "external", None}:
         return mode
     return None
 

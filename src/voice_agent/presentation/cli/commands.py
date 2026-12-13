@@ -26,8 +26,13 @@ def parser():
     root = argparse.ArgumentParser(prog=prog, description=__doc__ + " Run without arguments to open the terminal.")
     sub = root.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="serve the local API and agent worker")
-    serve.add_argument("--data", default=".voice-agent")
-    serve.add_argument("--config", default=os.environ.get("VOICE_AGENT_CONFIG"))
+    serve.add_argument("--data", help="override the service data directory (default NOVEX_HOME/data)")
+    serve.add_argument("--config", help="override the profile (default NOVEX_HOME/config.json)")
+    migrate = sub.add_parser("migrate-home", help="preview or copy legacy checkout data into the Novex home")
+    migrate.add_argument("checkout", type=Path)
+    migrate.add_argument("--apply", action="store_true", help="copy verified data after stopping the service and worker")
+    where = sub.add_parser("home", help="show the shared home and the private storage path for a project")
+    where.add_argument("project", nargs="?", type=Path, default=Path.cwd())
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--no-access-log", action="store_true", help="omit routine HTTP requests from the service log")
@@ -43,6 +48,13 @@ def parser():
     web.add_argument("--print", action="store_true", help="print the two-minute sign-in link instead of opening it")
     web.add_argument("--qr", action="store_true", help="print the sign-in link as a QR code to scan with a phone")
     sub.add_parser("tools", help="discover authorized external tools")
+    knowledge = sub.add_parser("knowledge", help="manage compiled knowledge for the current project")
+    knowledge.add_argument("action", nargs="?", default="status", choices=(
+        "status", "init", "ingest", "jobs", "cancel", "retry", "search", "inspect", "read", "related",
+        "remember", "resolve", "gaps", "share", "delete", "convert", "rebuild-index", "rebuild", "explain"))
+    knowledge.add_argument("arguments", nargs="*")
+    knowledge.add_argument("--command-id")
+    knowledge.set_defaults(timezone="UTC", timeout=120)
     skills = sub.add_parser("skills", help="list loaded skills; add, scan or remove skills in the Novex home")
     skills.add_argument("action", nargs="?", choices=["add", "scan", "remove", "path"],
                         help="add/scan: a folder or GitHub URL, checked with SkillSpector first; remove: a skill name")
@@ -100,14 +112,14 @@ def parser():
     start = sub.add_parser("start", help="open an agent session")
     start.add_argument("--timezone", default="UTC")
     start.add_argument("--command-id")
-    for name in ("show", "turn", "approve", "cancel", "end", "compact", "events"):
+    for name in ("show", "turn", "approve", "skip", "cancel", "reconcile", "end", "compact", "events"):
         cmd = sub.add_parser(name, aliases=["queue"] if name == "turn" else [])
         cmd.add_argument("session")
         if name == "events":
             cmd.add_argument("--after", type=int, default=0)
         if name == "turn":
             cmd.add_argument("text")
-        if name in {"turn", "approve", "cancel", "end", "compact"}:
+        if name in {"turn", "approve", "skip", "cancel", "reconcile", "end", "compact"}:
             cmd.add_argument("--revision", type=int, required=True)
             cmd.add_argument("--command-id")
     return root
@@ -140,7 +152,7 @@ def client_request(args):
         elif name in {"end", "compact"}:
             path += "/" + name
             body = {"revision": args.revision}
-        elif name in {"approve", "cancel"}:
+        elif name in {"approve", "skip", "cancel", "reconcile"}:
             path += "/decisions"
             body = {"action": name, "revision": args.revision}
     if body is not None:
@@ -156,7 +168,9 @@ def execute_prompt(request, args):
     operation = args.command
     source_path = None
     scope = getattr(args, "path", "")
-    if operation in {"exec", "e"} and args.prompt in {"resume", "fork"} and args.arguments:
+    if operation == "knowledge":
+        prompt = " ".join(["/knowledge", args.action, *args.arguments])
+    elif operation in {"exec", "e"} and args.prompt in {"resume", "fork"} and args.arguments:
         if len(args.arguments) != 2 or args.revision is None:
             raise ValueError("Use exec resume|fork ID PROMPT --revision N.")
         operation = args.prompt
@@ -197,6 +211,10 @@ def execute_prompt(request, args):
             else:
                 session = request("/sessions", {"command_id": "exec-start-" + key, "timezone": args.timezone})
             path, revision = "/sessions/" + session["id"], session["revision"]
+        if operation == "knowledge":
+            shared = request(path + "/turns", {"command_id": "exec-scope-" + key, "revision": revision,
+                                               "text": "/repo " + str(Path.cwd())})
+            revision = shared["revision"]
         state = request(path + "/turns", {"command_id": "exec-turn-" + key, "revision": revision, "text": prompt})
     except RuntimeError as exc:
         raise RuntimeError(f"{str(exc).split(' Retry with --command-id')[0]} Run key: {run_key}") from exc
@@ -217,7 +235,16 @@ def execute_prompt(request, args):
             state = event["state"]
             if state["status"] not in active:
                 break
-    print(json.dumps(state, ensure_ascii=True, indent=2))
+    if operation == "knowledge":
+        from .render import wiki_display
+        from .terminal import terminal_text
+        if state["status"] == "awaiting_approval":
+            print(json.dumps(state["pending"], indent=2))
+            print("Review and decide with novex resume " + state["id"])
+        else:
+            print(terminal_text(wiki_display(state)))
+    else:
+        print(json.dumps(state, ensure_ascii=True, indent=2))
     if state["status"] != "done":
         raise SystemExit(2 if state["status"] == "awaiting_approval" else 1)
 
@@ -244,6 +271,17 @@ def main(argv=None):
             print(f"Register-ArgumentCompleter -Native -CommandName {root.prog} -ScriptBlock {{ param($wordToComplete) "
                   f"'{words}'.Split(' ') | Where-Object {{ $_.StartsWith($wordToComplete) }} }}")
         return
+    if args.command == "home":
+        from voice_agent.home import novex_home, project_home
+        print(f"Novex home: {novex_home()}\nProject storage: {project_home(args.project)}")
+        return
+    if args.command == "migrate-home":
+        from voice_agent.infrastructure.home_migration import migrate_home
+        try:
+            print(json.dumps(migrate_home(args.checkout, apply=args.apply), indent=2))
+        except (ValueError, RuntimeError, OSError) as exc:
+            sys.exit(f"Migration stopped: {exc}")
+        return
     if args.command == "init" and args.project:
         from .setup import init_project
         folder, created = init_project(Path.cwd())
@@ -264,7 +302,8 @@ def main(argv=None):
     checkout = launch_root()
     base, token = client_settings(checkout)
     if args.command == "serve":
-        token = os.environ.get("VOICE_AGENT_TOKEN")
+        from voice_agent.home import service_environment
+        token = service_environment(checkout).get("VOICE_AGENT_TOKEN")
     if not token:
         sys.exit("Run `novex init` once, or set VOICE_AGENT_TOKEN to a random credential shared by server and client.")
     if args.command == "serve":
@@ -315,6 +354,12 @@ def main(argv=None):
             share = (Path.cwd() if args.command == "tui" and base == LOCAL_URL
                      and not getattr(args, "no_share", False) else None)
             run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"), share)
+        elif args.command == "knowledge":
+            if base != LOCAL_URL:
+                raise RuntimeError("Use a local service for project knowledge.")
+            if checkout:
+                ensure_local_service(checkout)
+            execute_prompt(request_json, args)
         elif args.command in {"exec", "e", "review", "sandbox"}:
             execute_prompt(request_json, args)
         elif args.command == "models":

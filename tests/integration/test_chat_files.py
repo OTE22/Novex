@@ -37,7 +37,8 @@ def test_operator_shares_switches_and_clears_one_chat(tmp_path, monkeypatch):
         assert json.loads(h.get("local", sid)["message"])["text"] == "print(42)"
         folder_message = str(directory) if os.name == "nt" else "/repo " + str(directory)
         assert send(folder_message).json()["shared_path"]["kind"] == "folder"
-        assert catalog(sid) == {"repo__ls": "read", "repo__read": "read"}
+        assert catalog(sid) == {"repo__ls": "read", "repo__read": "read", "wiki__search": "read",
+                                "wiki__read": "read", "wiki__links": "read", "wiki__lint": "read"}
         assert send("/tool repo__ls {}").is_success
         assert h.dispatch_one() and h.dispatch_one()
         assert "demo.py" in json.dumps(json.loads(h.get("local", sid)["message"])["entries"])

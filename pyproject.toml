@@ -47,7 +47,6 @@ packages = ["src/voice_agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "frontend" = "voice_agent/_frontend"
-"skills" = "voice_agent/_skills"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "playwright==1.62.0"]

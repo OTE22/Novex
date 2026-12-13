@@ -78,7 +78,7 @@ def test_the_image_is_rebuilt_only_when_its_inputs_change(tmp_path):
     assert plain.image_tag(root)[0] == "python:3.12-slim"
 
 
-def test_the_tool_is_offered_only_for_shared_folders_and_is_read_only(tmp_path):
+def test_the_tool_is_offered_only_for_shared_folders_and_requires_confirmation(tmp_path):
     root = project(tmp_path)
     config = tmp_path / "profile.json"
     config.write_text(json.dumps({"chat_file_browsing": True, "chat_file_editing": True,
@@ -87,7 +87,7 @@ def test_the_tool_is_offered_only_for_shared_folders_and_is_read_only(tmp_path):
     sid = h.start("local", "UTC", "s")["id"]
     h.share_repository("local", sid, str(root), 0, "share")
     tools = {t["name"]: t for t in h.tools("local", sid)}
-    assert tools["repo__verify"]["policy"] == "read"
+    assert tools["repo__verify"]["policy"] == "confirm"
     assert tools["repo__verify"]["schema"]["properties"]["check"]["enum"] == ["test"]
     single = h.start("local", "UTC", "s2")["id"]
     h.share_repository("local", single, str(root / "test_app.py"), 0, "share2")
@@ -124,3 +124,124 @@ def test_checks_run_isolated_in_a_real_container(tmp_path):
     names = subprocess.run(["docker", "ps", "-a", "--filter", "label=novex.verify=1", "--format", "{{.Names}}"],
                            capture_output=True, text=True).stdout
     assert "novex-verify-" not in names
+
+
+@pytest.mark.parametrize("mode,remote,options,arguments,expected", [
+    ("manual", False, {}, {"command": "echo safe"}, "awaiting_approval"),
+    ("manual", False, {}, {"check": "test"}, "awaiting_approval"),
+    ("auto", False, {}, {"command": "echo safe"}, "awaiting_approval"),
+    ("auto", False, {}, {"check": "test", "files": [{"path": "x", "text": "a"}]}, "awaiting_approval"),
+    ("accept-edits", False, {}, {"check": "test"}, "approved"),
+    ("auto", False, {}, {"check": "test"}, "approved"),
+    ("auto", False, {"network": True}, {"check": "test"}, "awaiting_approval"),
+    ("auto", False, {"setup": ["echo setup"]}, {"check": "test"}, "awaiting_approval"),
+    ("auto", True, {}, {"command": "echo safe"}, "awaiting_approval"),
+    ("auto", True, {}, {"check": "test"}, "awaiting_approval"),
+    ("plan", False, {}, {"command": "echo safe"}, "failed"),
+    ("read-only", False, {}, {"check": "test"}, "failed"),
+])
+def test_verification_approval_boundary(tmp_path, mode, remote, options, arguments, expected):
+    from unittest.mock import Mock
+    from voice_agent.domain import Conflict
+
+    config = tmp_path / "profile.json"
+    config.write_text(json.dumps({"chat_file_browsing": True, "verify": {
+        "image": "python:3.12-slim", "commands": {"test": "pytest -q"}, **options}}))
+    h = build_harness(tmp_path / "data", config)
+    runner = h.chat_files.verifier.run = Mock(return_value={"passed": True})
+    try:
+        sid = h.start("local", "UTC", "s")["id"]
+        h.share_repository("local", sid, str(project(tmp_path)), 0, "share")
+        state = h.manage("local", sid, "permissions" if mode == "read-only" else "mode", mode, 1, "mode")
+        h.turn("local", sid, "/tool repo__verify " + json.dumps(arguments), state["revision"], "turn", remote=remote)
+        assert h.dispatch_one()
+        state = h.get("local", sid)
+        assert state["status"] == expected and not runner.called
+        if expected == "failed":
+            assert "unauthorized" in state["message"] and not h.dispatch_one()
+            return
+        pending = state["pending"]
+        assert pending["policy"] == "confirm"
+        assert pending["verification"] == {"command": arguments.get("command", "pytest -q"),
+            "network": bool(options.get("network")), "setup": bool(options.get("setup")), "image": "python:3.12-slim"}
+        if expected == "awaiting_approval":
+            assert not h.dispatch_one()
+            if remote or "command" in arguments or options:
+                assert "upgrade" not in pending
+            with pytest.raises(Conflict):
+                h.decide("local", sid, "approve", state["revision"] - 1, "old")
+            first = h.decide("local", sid, "approve", state["revision"], "ok")
+            assert h.decide("local", sid, "approve", state["revision"], "ok") == first
+        assert h.dispatch_one() and not h.dispatch_one()
+        runner.assert_called_once_with((tmp_path / "project").resolve(), arguments)
+    finally:
+        h.store.close()
+
+
+def test_old_read_grant_and_changed_verify_settings_cannot_execute(tmp_path):
+    from unittest.mock import Mock
+    config = tmp_path / "profile.json"
+    config.write_text(json.dumps({"chat_file_browsing": True, "verify": {
+        "image": "python:3.12-slim", "commands": {"test": "pytest -q"}}}))
+    h = build_harness(tmp_path / "data", config)
+    runner = h.chat_files.verifier.run = Mock()
+    try:
+        root = project(tmp_path)
+        for n, change in enumerate(("policy", "network")):
+            sid = h.start("local", "UTC", f"s{n}")["id"]
+            h.share_repository("local", sid, str(root), 0, f"share{n}")
+            h.turn("local", sid, '/tool repo__verify {"check":"test"}', 1, f"turn{n}")
+            assert h.dispatch_one()
+            state = h.get("local", sid)
+            state = h.decide("local", sid, "approve", state["revision"], f"approve{n}")
+            if change == "policy":
+                state["pending"]["policy"] = "read"
+                assert h.store.advance("local", state, state["sequence"], "approved")
+            else:
+                h.chat_files.verifier.config.network = True
+            assert h.dispatch_one() and h.get("local", sid)["status"] == "failed"
+            runner.assert_not_called()
+    finally:
+        h.store.close()
+
+
+@pytest.mark.skipif(not docker_ready(), reason="requires a local python:3.12-slim image and HARNESS_TEST_DOCKER=1")
+def test_team_evaluation_runs_real_final_check_in_docker(tmp_path):
+    from tests.unit.test_agent_evaluation import AGENT, TeamLead, team_harness
+    from voice_agent.evaluation import run_cases
+
+    harness = team_harness(tmp_path, TeamLead())
+    harness.chat_files.verifier = DockerVerifier(
+        VerifyConfig(image="python:3.12-slim", commands={"test": "python check_team.py"}), tmp_path / "scratch")
+    try:
+        case = json.loads((AGENT / "team.json").read_text())[0]
+        score, = run_cases([case], harness, live=True, base=AGENT, check_image="python:3.12-slim")
+        assert score["passed"] and score["helpers"]["final_check_passed"], score
+        assert score["check"]["environment"] == "docker" and score["check"]["sandbox"]["network"] == "off"
+        assert score["helpers"]["changes_queued"] == 2 and score["tool_calls"][-1] == "repo__verify"
+    finally:
+        harness.store.close()
+
+
+def test_interrupted_legacy_verification_is_not_replayed_as_a_read(tmp_path):
+    h = build_harness(tmp_path / "data")
+    try:
+        state = h.start("local", "UTC", "start")
+        state.update(status="executing", pending={"tool": "repo__verify", "policy": "read", "id": "legacy"})
+        assert h.store.advance("local", state, state["sequence"], "tool_started")
+        h.store.recover()
+        assert h.get("local", state["id"])["status"] == "uncertain" and not h.dispatch_one()
+    finally:
+        h.store.close()
+
+
+def test_offline_verification_never_fetches_a_missing_image(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from voice_agent.config import VerifyConfig
+    from voice_agent.infrastructure.verification import DockerVerifier
+    verifier = DockerVerifier(VerifyConfig(image="python:3.12-slim", commands={"test": "true"}), tmp_path)
+    command = Mock(return_value=Mock(returncode=1))
+    monkeypatch.setattr(verifier, "_docker", command)
+    image, error = verifier.prepare(tmp_path)
+    assert image is None and "Preload" in error
+    command.assert_called_once_with("image", "inspect", "python:3.12-slim")

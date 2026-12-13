@@ -123,7 +123,7 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 75;
   }}><div id="conversation" className="thread" aria-label="Conversation" role="log" aria-live="polite">
     {conversation.map((m, i) => m.type === "user" ? <article className="user-message" aria-label="You" key={i}>{m.text}</article> :
-      m.type === "tool" ? <ToolStep row={m} key={m.id || i}/> :
+      m.type === "tool" ? <ToolStep row={m} helpers={session.helpers} findings={session.findings} key={m.id || i}/> :
       <article className="assistant-message" key={i}><div className="speaker"><Mark/>{name}</div><div className="prose"><Markdown components={markdownComponents}>{m.text}</Markdown></div></article>)}
     {!replay && <Thinking progress={progress} thought={thought} live={!!progress?.active}/>}
     {session.fragment && session.status === "queued" && <div className="prose"><Markdown components={markdownComponents}>{session.fragment}</Markdown></div>}
@@ -134,6 +134,11 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     {session.artifacts?.filter(ws.isImage).map(a => <ArtifactImage key={"img" + a.id} sid={session.id} artifact={a}/>)}
     {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
       <ArrowDownToLine size={16}/>Download {a.name}</button>)}
+    {!replay && session.status === "uncertain" && <div className="approval-card">
+      <strong>Check the outcome of {session.pending?.tool} before continuing.</strong>
+      <pre>{JSON.stringify(session.pending?.arguments, null, 2)}</pre>
+      <button className="secondary" onClick={() => onAction("reconcile")}>I checked the outcome. Continue without retrying</button>
+    </div>}
     {!replay && session.status === "awaiting_approval" && <ApprovalCard session={session} onAction={onAction}/>}
   </div></div>;
 }

@@ -62,10 +62,10 @@ class RevisionRequest(BaseModel):
 
 
 class DecisionRequest(RevisionRequest):
-    """Approves or cancels the exact revision displayed to the caller."""
+    """Approves, skips (declines only this action) or cancels the exact revision displayed to the caller."""
 
     model_config = ConfigDict(extra="forbid")
-    action: Literal["approve", "cancel"]
+    action: Literal["approve", "skip", "cancel", "reconcile"]
 
 
 class SessionControl(RevisionRequest):
@@ -404,8 +404,8 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         return harness.list_skills(actor, session) if session else harness.list_skills()
 
     @app.post("/sessions")
-    def start(body: StartRequest, actor: str = actor_dep):
-        return harness.start(actor, body.timezone, body.command_id)
+    def start(body: StartRequest, request: Request, actor: str = actor_dep):
+        return harness.start(actor, body.timezone, body.command_id, remote=bool(getattr(request.state, "remote", False)))
 
     @app.get("/sessions")
     def sessions(actor: str = actor_dep, archived: bool = False):

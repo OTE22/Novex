@@ -194,15 +194,39 @@ class SessionStore:
 
     def recover(self):
         # Called once by the single service that owns this data directory.
+        recovered = []
         with self._connection(write=True) as db:
             rows = db.execute("SELECT owner,state FROM sessions WHERE status='executing'").fetchall()
             for row in rows:
                 state = json.loads(row["state"])
-                if state["pending"]["policy"] == "read":
+                pending = state["pending"]
+                if pending["tool"] == "repo__verify" and pending["policy"] == "read":
+                    # An older version treated verification as a read. Never replay it without review.
+                    state.update(status="uncertain", message="Check the previous Docker run before retrying.")
+                elif pending["policy"] == "read":
+                    if pending["tool"] == "delegate_research":
+                        # Restart the interrupted delegation with a clean board. Preserve previous teams,
+                        # already charged usage and the immutable journal of the interrupted attempt.
+                        call_id = pending["id"]
+                        for key, helper in list(state.get("helpers", {}).items()):
+                            if helper.get("call") == call_id:
+                                del state["helpers"][key]
+                                state.get("children", {}).pop(key, None)
+                        state["findings"] = [item for item in state.get("findings", []) if item["call"] != call_id]
                     state.update(status="approved", message="Retrying interrupted read.")
                 else:
                     state.update(status="uncertain", message="Check the external outcome before retrying.")
+                if state["status"] == "uncertain":
+                    state.pop("tool_batch", None)
+                    state["revision"] += 1
                 self._save(db, row["owner"], state, state["status"])
+                recovered.append(state)
+        if self.on_command_committed:
+            for state in recovered:
+                try:
+                    self.on_command_committed(state, "uncertain" if state["status"] == "uncertain" else "read_recovered")
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Recovery telemetry failed (%s)", type(exc).__name__)
 
     def notes(self, owner):
         with self._connection() as db:

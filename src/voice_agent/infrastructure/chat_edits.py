@@ -1,5 +1,6 @@
 """Change files in, and run approved commands from, the local folder shared with a chat."""
 from collections import deque
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ class Unchanged(ValueError):
     """Signals a refused change that left the shared selection untouched."""
 
 
-def write_bytes(target, data, *, create_only):
+def write_bytes(target, data, *, create_only, expected=None):
     """Replace or create one regular file while its ancestors are held, refusing links and special files."""
     with open_target(target.parent, True) as directory:
         if os.name == "nt":
@@ -33,7 +34,7 @@ def write_bytes(target, data, *, create_only):
 
             try:
                 handle = win32file.CreateFile(str(target), win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
-                    win32con.CREATE_NEW if create_only else win32con.OPEN_ALWAYS,
+                    win32con.CREATE_NEW if create_only else (win32con.OPEN_EXISTING if expected is not None else win32con.OPEN_ALWAYS),
                     win32con.FILE_ATTRIBUTE_NORMAL | win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
             except pywintypes.error as exc:
                 if exc.winerror in (80, 183):
@@ -49,7 +50,9 @@ def write_bytes(target, data, *, create_only):
                 handle.Close()
                 raise
         else:
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_EXCL if create_only else 0)
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_EXCL if create_only else 0)
+            if expected is None:
+                flags |= os.O_CREAT
             try:
                 fd = os.open(target.name, flags, 0o666, dir_fd=directory)
             except FileExistsError:
@@ -61,6 +64,10 @@ def write_bytes(target, data, *, create_only):
                 raise Unchanged("Choose a regular file inside the shared selection.")
             os.set_blocking(fd, True)
         with os.fdopen(fd, "r+b") as stream:
+            if expected is not None:
+                if stream.read(MAX_FILE_BYTES + 1) != expected:
+                    raise Unchanged("The file changed while preparing the edit. Read it again.")
+                stream.seek(0)
             stream.truncate(0)
             stream.write(data)
 
@@ -166,7 +173,7 @@ class EditableChatFileRegistry(ChatFileRegistry):
                 "description": "Relative path inside the shared selection."}
         def tool(name, description, properties, required):
             schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
-            return Tool(name, description, schema, "confirm", f"chat-edits-v1:{identity}:{name}")
+            return Tool(name, description, schema, "confirm", f"chat-edits-v1:{identity}:{name}", "checkout")
         self.edit_tools = {
             "repo__write": tool("repo__write", "Create a UTF-8 text file in the user's shared selection, creating missing "
                 "folders. Set overwrite to replace an existing file. Waits for the user's approval.",
@@ -185,23 +192,27 @@ class EditableChatFileRegistry(ChatFileRegistry):
                  "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}}, ["command"])
         self.tools.update(self.edit_tools)
 
-    def _create_folders(self, target):
+    def _create_folders(self, target, *, base=None):
         if not self.is_folder:
             return
-        current = self.root
-        for part in target.relative_to(self.root).parts[:-1]:
+        current = base or self.root
+        for part in target.relative_to(current).parts[:-1]:
             # Hold the validated parent so a link cannot redirect the new folder outside the selection.
             with open_target(current, True) as parent:
                 try:
                     if os.name == "nt":
                         os.mkdir(current / part)
                     else:
-                        os.mkdir(part, dir_fd=parent)
+                        os.mkdir(part, mode=0o700 if base else 0o755, dir_fd=parent)
                 except FileExistsError:
                     pass
                 except OSError:
                     raise ValueError(f"Could not create the folder {part!r} inside the shared selection.") from None
             current = current / part
+
+    def edit_version(self, path):
+        """Fingerprint the reviewed file using the same checked path and size limits as the edit."""
+        return sha256(read_text(self._target(path)).encode("utf-8")).hexdigest()
 
     def invoke(self, tool, arguments):
         if tool.name not in self.edit_tools:
@@ -225,7 +236,7 @@ class EditableChatFileRegistry(ChatFileRegistry):
                 raise Unchanged("old_text was not found. Read the file and copy the exact text.")
             if count > 1 and not arguments.get("replace_all"):
                 raise Unchanged(f"old_text matches {count} times. Add surrounding text or set replace_all.")
-            write_bytes(target, text.replace(old, new).encode("utf-8"), create_only=False)
+            write_bytes(target, text.replace(old, new).encode("utf-8"), create_only=False, expected=text.encode("utf-8"))
             return {"path": label, "edited": True, "replacements": count}
         except ValueError as exc:
             # Path checks and refused writes fail before any byte changes. OSError during a write still

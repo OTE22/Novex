@@ -15,4 +15,4 @@ class ToolCall:
 
     @classmethod
     def propose(cls, tool, arguments):
-        return asdict(cls(tool.name, arguments, tool.identity, tool.policy))
+        return {**asdict(cls(tool.name, arguments, tool.identity, tool.policy)), "boundary": tool.boundary}

@@ -43,7 +43,7 @@ def manage_session(store, owner, sid, action, value, revision, key):
             raise Conflict("Unarchive this session first.")
         if action == "fork":
             branch = VoiceSession(state["timezone"]).snapshot()
-            for field in ("history", "compaction", "goal", "plan_mode", "read_only", "approval_mode"):
+            for field in ("history", "compaction", "context_start", "goal", "plan_mode", "read_only", "approval_mode"):
                 if field in state:
                     branch[field] = state[field]
             branch["forked_from"] = sid

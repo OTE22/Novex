@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+from types import SimpleNamespace
 
 from pydantic import ValidationError
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from voice_agent.application.artifacts import extract_artifacts
 from voice_agent.application.harness.agent_loop import verify_request
 from voice_agent.application.harness.permission_modes import standing_approval, upgrade_mode
+from voice_agent.application.harness.tool_executor import validate_call
 from voice_agent.config import ServerConfig
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
 
@@ -104,6 +106,20 @@ def test_verify_expands_to_an_instruction():
     assert "http://127.0.0.1:5173/" in page and "screenshot" in page and "Do not change any files" in page
 
 
+def test_playwright_screenshots_remain_inline_on_discovery_and_dispatch(monkeypatch):
+    schema = {"type": "object", "properties": {"filename": {"type": "string"}, "type": {"type": "string"}}}
+    entry = SimpleNamespace(name="browser_take_screenshot", inputSchema=schema, description="Capture", annotations=None)
+    config = ServerConfig(command=["fixture"], tools={entry.name: "read"})
+    registry = MCPRegistry({"browser": config})
+    monkeypatch.setattr(registry.stdio, "call", lambda *args: [entry])
+    tool = registry.discover()["browser__browser_take_screenshot"]
+    assert "filename" not in tool.schema["properties"] and "filename" in schema["properties"]
+    assert registry.discover_call(tool.name)[tool.name] == tool
+    validate_call(tool, {"type": "png"})
+    with pytest.raises(ValueError, match="additionalProperties"):
+        validate_call(tool, {"filename": "page.png"})
+
+
 def browser_ready():
     return os.environ.get("HARNESS_TEST_BROWSER_MCP") == "1" and shutil.which("npx")
 
@@ -130,7 +146,9 @@ def test_playwright_mcp_drives_a_real_page_and_takes_a_screenshot(tmp_path):
         ref = snapshot.split('button \\"Go\\" [ref=')[1].split("]")[0]
         registry.invoke(tools["browser__browser_click"], {"element": "Go button", "target": ref})
         assert "clicked" in json.dumps(registry.invoke(tools["browser__browser_console_messages"], {"level": "error"}))
-        shot = registry.invoke(tools["browser__browser_take_screenshot"], {"type": "png"})
+        screenshot = tools["browser__browser_take_screenshot"]
+        assert "filename" not in screenshot.schema["properties"]
+        shot = registry.invoke(screenshot, {"type": "png"})
         _, records = extract_artifacts(shot, "shot")
         assert records and base64.b64decode(records[0][2]).startswith(b"\x89PNG")
     finally:

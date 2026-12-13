@@ -200,3 +200,18 @@ def test_sign_in_links_can_be_shown_as_a_qr_code():
     loopback = local_launch.show_link("http://127.0.0.1:8765/auth/open?code=abc", False, None, qr=True)
     assert "VOICE_AGENT_PUBLIC_URL" in loopback
     assert local_launch.show_link(url, True, PUBLIC).startswith("Opened " + PUBLIC)
+
+
+def test_public_sessions_do_not_inherit_the_checkout_before_or_after_the_first_turn(tmp_path):
+    h, _, project = editing_harness(tmp_path, Scripted())
+    h.workspace_folder = str(project)
+    assert "shared_path" in h.start("local", "UTC", "local-new")
+    assert "shared_path" not in RemoteHarness(h).start("local", "UTC", "remote-new")
+    auth = {"Authorization": "Bearer " + TOKEN}
+    app = create_app(h, {"local": TOKEN}, worker=False, public_url=PUBLIC, restrict_hosts=True)
+    with TestClient(app, base_url=PUBLIC) as client:
+        session = client.post("/sessions", headers=auth, json={"timezone": "UTC", "command_id": "edge-new"}).json()
+        assert "shared_path" not in session
+        path = f"/sessions/{session['id']}/turns"
+        turn = client.post(path, headers=auth, json={"text": "hello", "revision": 0, "command_id": "hello"}).json()
+        assert turn["remote_turn"] and "shared_path" not in turn

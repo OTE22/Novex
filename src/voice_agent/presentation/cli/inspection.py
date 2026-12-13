@@ -39,6 +39,27 @@ def model_catalog_path(provider="", search=""):
     return "/models/" + provider + ("?" + urlencode({"search": search}) if search else "")
 
 
+def helper_line(row):
+    """One delegated assistant: number, status, role, objective, reads, tokens, seconds and any stop or error."""
+    parts = [f"{row.get('index', '?')}. {row.get('status', '?')}"]
+    if row.get("role"):
+        parts.append(str(row["role"]))
+    parts.append(" ".join(str(row.get("objective", "")).split())[:70])
+    if isinstance(row.get("reads"), int):
+        parts.append(f"{row['reads']} read{'s' if row['reads'] != 1 else ''}")
+    if row.get("tokens"):
+        parts.append(f"{row['tokens']:,} tokens")
+    if row.get("proposed"):
+        parts.append(f"{row['proposed']} change{'s' if row['proposed'] != 1 else ''} proposed")
+    if isinstance(row.get("seconds"), (int, float)):
+        parts.append(f"{row['seconds']:.1f}s")
+    if row.get("stopped"):
+        parts.append(f"stopped at its {row['stopped']} limit")
+    if row.get("error"):
+        parts.append(str(row["error"])[:120])
+    return " · ".join(parts)
+
+
 def inspect_command(command, arg, path, request, workspace, output):
     sid = path.rsplit("/", 1)[-1]
     root = workspace.root(sid)
@@ -52,7 +73,12 @@ def inspect_command(command, arg, path, request, workspace, output):
         tools = request("/tools")
         output(tools if arg else [item["name"] for item in tools])
     elif command == "/subagents" and not arg:
-        output(request(path).get("children") or "No child tasks recorded.")
+        state = request(path)
+        rows = list((state.get("helpers") or {}).values())
+        findings = [f"   shared by {item.get('helper')}: {' '.join(str(item.get('text', '')).split())[:160]}"
+                    for item in state.get("findings") or []]
+        output("\n".join([helper_line(row) for row in rows] + (["Findings:"] + findings if findings else []))
+               if rows else state.get("children") or "No child tasks recorded.")
     elif command == "/memories":
         action, _, rest = arg.partition(" ")
         label, _, value = rest.partition(" ")

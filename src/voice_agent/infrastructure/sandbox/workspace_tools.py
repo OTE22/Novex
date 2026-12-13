@@ -6,7 +6,7 @@ from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
 
-def install_workspace(service, workspace):
+def install_workspace(service, workspace, *, meta=None):
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
     change = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
 
@@ -55,7 +55,7 @@ def install_workspace(service, workspace):
         """Replace one exact, unique piece of text and report syntax diagnostics for the resulting file."""
         return await asyncio.to_thread(apply_change, workspace.write, scope(ctx), path, new_text, find=old_text)
 
-    @service.tool(annotations=change)
+    @service.tool(annotations=change, meta=meta)
     async def bash(ctx: Context, command: str) -> dict[str, Any]:
         """Run a Bash script with installed Linux commands in the session workspace. Files persist. Use cd as a separate tool to persist cwd."""
         try:

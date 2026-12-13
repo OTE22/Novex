@@ -12,16 +12,17 @@ from voice_agent.presentation.api import create_app
 
 
 def proposal(tool, policy="confirm", **arguments):
-    return {"tool": tool, "policy": policy, "arguments": arguments}
+    boundary = {"repo": "checkout", "worker": "sandbox"}.get(tool.split("__")[0], "network")
+    return {"tool": tool, "policy": policy, "arguments": arguments, "boundary": boundary}
 
 
 @pytest.mark.parametrize("command", [
     "git status", "git diff --stat", "uv run --frozen pytest -q", "python -m pytest tests", "npm test",
     "Get-ChildItem src", "ls -la", "python scripts/check.py", "cargo build", "git add -A", "git commit -m fix",
 ])
-def test_routine_commands_run_in_auto_mode(command):
-    assert not risky_command(command)
-    assert standing_approval({"approval_mode": "auto"}, proposal("repo__shell", command=command)) == "auto"
+def test_checkout_scripts_and_commands_require_individual_review(command):
+    assert risky_command(command)
+    assert standing_approval({"approval_mode": "auto"}, proposal("repo__shell", command=command)) is None
 
 
 @pytest.mark.parametrize("command", [
@@ -51,7 +52,7 @@ def test_each_mode_grants_only_its_scope():
     auto = {"approval_mode": "auto"}
     # Third-party connectors can reach people and accounts, so no mode approves them.
     assert [standing_approval(auto, call) for call in (edit, write, shell, sandbox, connector)] == [
-        "auto", "auto", "auto", "auto", None]
+        "auto", "auto", None, None, None]
     assert standing_approval(auto, proposal("repo__shell", command=["rm", "-rf"])) is None
     assert standing_approval(auto, proposal("repo__shell")) is None
     assert [NEXT_MODE[m] for m in MODES] == ["accept-edits", "plan", "auto", "manual"]
@@ -138,13 +139,14 @@ def test_plan_mode_offers_only_read_tools_and_changes_nothing(tmp_path):
     turn(h, sid, "plan the rename")
     assert h.dispatch_one() and h.get("local", sid)["status"] == "approved"
     assert h.dispatch_one() and h.dispatch_one()
-    assert model.seen[0] == ["repo__ls", "repo__read"]
+    expected = ["repo__ls", "repo__read", "wiki__links", "wiki__lint", "wiki__read", "wiki__search"]
+    assert model.seen[0] == expected
     state = h.get("local", sid)
     # The write tool is unavailable, so the model is asked to correct the call instead of running it.
     assert state["status"] == "queued" and "error" in json.loads(state["history"][-1]["content"])
     assert (project / "app.py").read_text() == "value = 'old'\n"
     assert h.dispatch_one() and h.get("local", sid)["status"] == "done"
-    assert model.seen[-1] == ["repo__ls", "repo__read"]
+    assert model.seen[-1] == expected
     set_mode(h, sid, "auto")
     state = h.get("local", sid)
     assert not state["plan_mode"] and state["approval_mode"] == "auto"
@@ -221,3 +223,51 @@ def test_mode_over_http(tmp_path):
         assert client.post(f"/sessions/{sid}/manage", json={**body, "command_id": "n"}).status_code == 409
         bad = {**body, "command_id": "o", "value": "everything", "revision": h.get("local", sid)["revision"]}
         assert client.post(f"/sessions/{sid}/manage", json=bad).status_code in {400, 422}
+
+
+@pytest.mark.parametrize("name,boundary", [
+    ("worker__bash", "docker"), ("worker__run_python", "modal"), ("worker__run_python", "sandbox"),
+    ("worker__write", "network"), ("repo__edit", "network"), ("worker__anything", "sandbox"),
+    ("remote__send", "network"), ("worker__edit", "local process"), ("repo__edit", "external"),
+])
+def test_auto_does_not_infer_grants_from_a_connector_name(name, boundary):
+    call = {**proposal(name), "boundary": boundary}
+    assert standing_approval({"approval_mode": "auto"}, call, {name}) is None
+
+
+def test_browser_navigation_is_limited_to_explicit_local_targets_in_auto():
+    name = "browser__browser_navigate"
+    for url, grant in [("http://127.0.0.1:8192/", "auto"), ("https://example.org/", None),
+                       ("file:///local", None), ("https://localhost@outside.invalid/", None)]:
+        call = {**proposal(name, url=url), "boundary": "local process"}
+        assert standing_approval({"approval_mode": "auto"}, call, {name}) == grant
+
+
+def test_revoking_auto_before_dispatch_stops_a_queued_edit(tmp_path):
+    h, sid, root = editing_harness(tmp_path, Scripted())
+    try:
+        set_mode(h, sid, "auto")
+        turn(h, sid, '/tool repo__edit {"path":"app.py","old_text":"old","new_text":"new"}')
+        assert h.dispatch_one()
+        before = h.get("local", sid)
+        assert before["status"] == "approved" and before["pending"]["boundary"] == "checkout"
+        set_mode(h, sid, "manual")
+        assert h.dispatch_one()
+        after = h.get("local", sid)
+        assert after["status"] == "awaiting_approval" and "approval" not in after["pending"]
+        assert "old" in (root / "app.py").read_text()
+        with pytest.raises(Conflict):
+            h.decide("local", sid, "approve", before["revision"], "stale")
+        h.decide("local", sid, "approve", after["revision"], "approved")
+        assert h.dispatch_one() and "new" in (root / "app.py").read_text()
+    finally:
+        h.store.close()
+
+
+def test_public_turn_cannot_select_a_new_checkout(tmp_path):
+    h, sid, _ = editing_harness(tmp_path, Scripted())
+    try:
+        with pytest.raises(Conflict, match="local"):
+            h.submit("local", sid, "/repo " + str(tmp_path), h.get("local", sid)["revision"], "remote", remote=True)
+    finally:
+        h.store.close()

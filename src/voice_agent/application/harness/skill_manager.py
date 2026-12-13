@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 
 from voice_agent.application.ports import Tool
+from voice_agent.home import novex_home
+from .retrieval import PAGE_ARGS, page, rank
+from .knowledge import ranked, record_selection
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Skills without a description (legacy) are added whole to every prompt, within these limits.
@@ -107,7 +110,8 @@ class SkillManager:
     so an installed or edited skill applies from the next model call. ``for_project`` gives the view for one
     shared project folder: its ``.novex/skills`` first, filtered by its ``.novex/settings.json``."""
 
-    def __init__(self, *roots, home=None):
+    def __init__(self, *roots, home=None, vectors=None):
+        self.vectors = vectors
         self.roots = []
         for root in [*roots, *([home] if home else [])]:
             path = Path(root).expanduser().resolve()
@@ -121,6 +125,8 @@ class SkillManager:
 
     def for_project(self, folder):
         """The skills seen in a chat that shares ``folder``. Shares the file cache with this manager."""
+        if Path(folder) / PROJECT_DIR == novex_home():
+            return self
         settings = project_settings(folder)
         view = copy(self)
         project = project_skills_root(folder)
@@ -190,14 +196,27 @@ class SkillManager:
         inline = {name for name, _ in self._inline(skills)}
         return [name for name, entry in skills.items() if entry["description"] or name in inline]
 
-    def instructions(self):
+    def instructions(self, query=None, report=None):
         skills = self._skills()
         text = "".join(f"\nSkill {name}:\n{body}" for name, body in self._inline(skills))
         pinned = {name for name, _ in self._inline(skills)}
         described = [(name + (" (project)" if entry["project"] else ""), entry["description"])
                      for name, entry in skills.items() if entry["description"] and name not in pinned]
+        if report is not None:
+            report.update(inline_skills=sorted(pinned), skills_available=len(described), skills_matched=0)
         if not described:
             return text
+        total = len(described)
+        if query is not None:
+            entries = {name: entry["description"] for name, entry in skills.items()
+                       if name not in pinned and entry["description"]}
+            matches, result = self.find(query, entries)
+            selected = matches[:4]
+            described = [(name + (" (project)" if skills[name]["project"] else ""), entries[name])
+                         for name in selected]
+            if report is not None:
+                report.update(skills_matched=len(selected), selected_skills=selected)
+                record_selection(report, "skill", result, len(selected))
         lines, size = [], 0
         for name, description in described:
             line = f"\n- {name}: {description}"
@@ -205,24 +224,23 @@ class SkillManager:
                 break
             lines.append(line)
             size += len(line)
-        more = len(described) - len(lines)
+        more = total - len(lines)
         tail = f"\n({more} more skills: use skill__search.)" if more else ""
         guide = GUIDE.replace("\nSkills:", PROJECT_NOTE + "\nSkills:") if self.project else GUIDE
         return text + guide + "".join(lines) + tail
 
-    def search(self, query, limit=10):
-        terms = [term for term in re.findall(r"[a-z0-9]+", query.lower()) if len(term) > 1]
-        scored = []
-        for name, entry in self._skills().items():
-            if not entry["description"]:
-                continue
-            haystack = name.lower() + " " + entry["description"].lower()
-            score = sum(3 if term in name.lower() else 1 for term in terms if term in haystack)
-            if score:
-                scored.append((-score, name, entry["description"]))
-        return [{"name": name, "description": description} for _, name, description in sorted(scored)[:limit]]
+    def find(self, query, entries=None, action="search"):
+        if entries is None:
+            entries = {n: e["description"] for n, e in self._skills().items() if e["description"]}
+        keywords = rank(query, entries.items()) if action == "search" else []
+        return ranked(entries, keywords, query, self.vectors, action)
 
-    def load(self, name, file=None):
+    def search(self, query, limit=10):
+        entries = {n: e["description"] for n, e in self._skills().items() if e["description"]}
+        names, _ = self.find(query, entries)
+        return [{"name": n, "description": entries[n]} for n in names[:limit]]
+
+    def load(self, name, file=None, *, section=None, offset=0, limit=None):
         # The index marks project skills with a suffix that the model may copy into the name.
         name = name.removesuffix(" (project)").strip()
         entry = self._skills().get(name)
@@ -236,7 +254,11 @@ class SkillManager:
                 if len(files) >= LISTED_FILES:
                     break
                 if path.is_file() and path.name != "SKILL.md" and not path.is_symlink():
-                    files.append(path.relative_to(folder).as_posix())
+                    label = path.relative_to(folder).as_posix()
+                    if len(label) <= 256 and len(json.dumps(files + [label])) <= 2400:
+                        files.append(label)
+            if limit or section or offset:
+                return page(text, "instructions", section, offset, limit or 4000, skill=name, files=files)
             return {"skill": name, "instructions": text[:LOAD_CHARS], "truncated": len(text) > LOAD_CHARS,
                     "files": files}
         target = (folder / file).resolve()
@@ -244,7 +266,9 @@ class SkillManager:
                 or target.suffix.lower() not in TEXT_SUFFIXES):
             raise ValueError("Name a text file inside the skill's folder, as listed by skill__load.")
         with target.open("rb") as handle:
-            text = handle.read(LOAD_CHARS + 1).decode("utf-8", errors="replace")
+            text = handle.read(SKILL_FILE).decode("utf-8", errors="replace")
+        if limit or section or offset:
+            return page(text, "text", section, offset, limit or 4000, skill=name, file=file)
         return {"skill": name, "file": file, "text": text[:LOAD_CHARS], "truncated": len(text) > LOAD_CHARS}
 
     def tools(self):
@@ -257,12 +281,13 @@ class SkillManager:
             return Tool(name, description, schema, "read", identity)
         skill = {"type": "string", "minLength": 1, "maxLength": 80}
         return {
-            "skill__load": (tool("skill__load", "Load an installed skill's full instructions, or one of its "
-                                 "reference files, before doing the work it covers.",
-                                 {"name": skill, "file": {"type": "string", "minLength": 1, "maxLength": 256}},
+            "skill__load": (tool("skill__load", "Read a skill or reference file. Select a Markdown heading with "
+                                 "section. Continue with offset=next_offset until you have the required steps.",
+                                 {"name": skill, "file": {"type": "string", "minLength": 1, "maxLength": 256},
+                                  **PAGE_ARGS},
                                  ["name"]),
-                            lambda name, file=None: self.load(name, file)),
-            "skill__search": (tool("skill__search", "Find installed skills by keywords, e.g. 'react performance' "
+                            lambda name, file=None, limit=4000, **kw: self.load(name, file, limit=limit, **kw)),
+            "skill__search": (tool("skill__search", "Find installed skills by topic, e.g. 'react performance' "
                                    "or 'sql injection'. Returns names and descriptions.",
                                    {"query": {"type": "string", "minLength": 1, "maxLength": 200}}, ["query"]),
                               lambda query: {"skills": self.search(query)}),

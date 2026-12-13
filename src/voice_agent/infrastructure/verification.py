@@ -13,6 +13,7 @@ from time import monotonic
 from uuid import uuid4
 
 from voice_agent.infrastructure.chat_edits import run_process
+from voice_agent.home import novex_home
 
 # Folders that are rebuilt by tools, belong to the service, or hold version-control internals.
 SKIPPED_FOLDERS = {".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache",
@@ -35,6 +36,9 @@ def _secret(name):
 
 def copy_project(root, dest, extra_exclude=()):
     """Copy the shared folder's regular files, skipping links, tool caches, the service data and credential files."""
+    home = novex_home()
+    if Path(root).resolve().is_relative_to(home):
+        raise VerifyRefused("The Novex home cannot be copied into a sandbox.")
     files = size = 0
     stack = [(Path(root), Path(dest))]
     while stack:
@@ -49,7 +53,7 @@ def copy_project(root, dest, extra_exclude=()):
                 if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if name not in SKIPPED_FOLDERS:
+                    if name not in SKIPPED_FOLDERS and Path(entry.path).absolute() != home:
                         stack.append((Path(entry.path), target / name))
                 elif entry.is_file(follow_symlinks=False) and not _secret(name):
                     files += 1
@@ -161,6 +165,8 @@ class DockerVerifier:
             if self._docker("image", "inspect", tag).returncode == 0:
                 return tag, None
             if tag == self.config.image:
+                if not self.config.network:
+                    return None, f"Image {tag} is unavailable locally. Preload it with docker pull {tag}."
                 pulled = self._docker("pull", tag, timeout=BUILD_SECONDS)
                 return (tag, None) if pulled.returncode == 0 else (None, pulled.stdout[-3000:] + pulled.stderr[-3000:])
             context = Path(mkdtemp(prefix="build-", dir=self.scratch))
@@ -202,7 +208,7 @@ class DockerVerifier:
             changed = apply_changes(copy, arguments.get("edits", ()), arguments.get("files", ()))
             if "," in str(copy):
                 raise VerifyRefused("The service data folder path contains a comma, which Docker mounts cannot use.")
-            args = [self.docker, "run", "--rm", "--name", name, "--label", "novex.verify=1",
+            args = [self.docker, "run", "--rm", "--pull=never", "--name", name, "--label", "novex.verify=1",
                     "--network", "bridge" if self.config.network else "none",
                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512",
                     "--memory", f"{self.config.memory_mb}m", "--memory-swap", f"{self.config.memory_mb}m",

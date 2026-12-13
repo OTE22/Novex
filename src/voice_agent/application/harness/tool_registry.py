@@ -12,6 +12,7 @@ class Tool:
     schema: dict
     policy: str
     identity: str
+    boundary: str = "external"
 
 
 class ToolRegistry(Protocol):

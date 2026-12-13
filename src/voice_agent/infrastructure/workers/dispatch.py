@@ -11,6 +11,22 @@ async def dispatch_jobs(harness, stop, check_lease):
     next_lease_check = 0
     next_schedule = 0
     scheduler = getattr(harness, "scheduler", None)
+    knowledge = getattr(harness, "knowledge", None)
+    lane = None
+    next_import = 0
+
+    async def compile_next():
+        await asyncio.to_thread(knowledge.run_one)
+
+    async def wake(sid):
+        try:
+            await notify(harness.redis, sid)
+        except Exception:
+            logging.getLogger(__name__).warning("Knowledge notification unavailable. Read the durable journal.")
+
+    if knowledge and harness.redis:
+        loop = asyncio.get_running_loop()
+        knowledge.jobs.wake = lambda sid: asyncio.run_coroutine_threadsafe(wake(sid), loop)
 
     async def run(job):
         await asyncio.to_thread(harness.dispatch_one, job)
@@ -26,6 +42,13 @@ async def dispatch_jobs(harness, stop, check_lease):
             if now >= next_lease_check:
                 await asyncio.to_thread(check_lease)
                 next_lease_check = now + 1
+            if knowledge and now >= next_import and (lane is None or lane.done()):
+                if lane is None:
+                    await asyncio.to_thread(knowledge.jobs.recover)
+                elif lane.exception():
+                    logging.getLogger(__name__).warning("Knowledge dispatcher failed (%s)", type(lane.exception()).__name__)
+                lane = asyncio.create_task(compile_next())
+                next_import = now + 0.75
             if harness.retention_days and now >= next_expiry:
                 expired = await asyncio.to_thread(harness.store.expire, harness.retention_days)
                 harness.forget_memory(expired or ())
@@ -55,4 +78,8 @@ async def dispatch_jobs(harness, stop, check_lease):
             except TimeoutError:
                 pass
     finally:
+        if knowledge:
+            knowledge.jobs.wake = None
+        if lane:
+            await asyncio.gather(lane, return_exceptions=True)
         await asyncio.gather(*active.values(), return_exceptions=True)

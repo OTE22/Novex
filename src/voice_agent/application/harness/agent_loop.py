@@ -18,8 +18,13 @@ from voice_agent.application.harness.compaction import (AUTO_COMPACT_AT, DEFAULT
                                                         compaction_span, context_messages, summary_request,
                                                          context_gauge, effective_budget)
 from voice_agent.application.harness.live_progress import LiveProgress
+from voice_agent.application.helper_tasks import record_finding, track_helper
+from voice_agent.application.harness.subagent_manager import default_check, verify_checks
 from voice_agent.application.usage import budget_stop, record_call
 from voice_agent.application.harness.context_manager import build_messages
+from voice_agent.application.harness.knowledge import INSPECT, bounded_result, inspect_knowledge, knowledge_request
+from voice_agent.application.harness.retrieval import (SEARCH, add_guidance, matching_tools, objective,
+                                                       remember_read, schema_size, shortlist, wiki_request)
 from voice_agent.application.harness.permission_gate import check_revision
 from voice_agent.application.harness.permission_modes import standing_approval, upgrade_mode
 from voice_agent.application.harness.tool_executor import repair_arguments, resolve_tool, validate_call
@@ -57,7 +62,8 @@ def failure_types(exc):
     return type(exc).__name__
 
 
-EDIT_CHECKPOINTS = {"repo__write", "repo__edit"}
+WIKI_WRITES = {"wiki__propose", "wiki__promote"}
+EDIT_CHECKPOINTS = {"repo__write", "repo__edit"} | WIKI_WRITES
 
 
 def verify_request(text):
@@ -75,7 +81,7 @@ def verify_request(text):
             "screenshot, then read the console messages and the network requests. Report what works, what is broken "
             "(errors, failed requests, missing content) and what you would fix. Do not change any files.")
 MAX_CHECKPOINTS = 200
-IDLE_STATES = {"ready", "done", "failed", "cancelled", "uncertain"}
+IDLE_STATES = {"ready", "done", "failed", "cancelled"}
 
 
 class AgentHarness:
@@ -112,13 +118,22 @@ class AgentHarness:
         self.chat_files = chat_files
         self.max_tool_steps = max_tool_steps
         self.context_characters = context_characters
+        self.tool_limit = 24
+        self.knowledge = None
 
     def _session_registry(self, owner, state):
         bind = getattr(self.registry, "for_session", None)
         registry = bind(owner, state["id"]) if bind else self.registry
         if owner == "local" and self.chat_files and state.get("shared_path"):
             def share(inner):
-                return self.chat_files(inner, state["shared_path"])
+                files = self.chat_files(inner, state["shared_path"])
+                # No compiler schemas in a model-less checkout. Direct operator commands still work.
+                if (self.knowledge and files.is_folder and not state.get("remote_turn")
+                        and (state.get("direct") or getattr(self.model, "providers", ()))):
+                    files.tools.update(self.knowledge.tools(state))
+                if (state.get("pending") or {}).get("tool") in WIKI_WRITES:
+                    files.reviewed_sources = state["pending"].get("evidence")
+                return files
             # Delegated assistants receive the shared selection's read tools; write tools stay outside their grant.
             return registry.rewrap(share) if hasattr(registry, "rewrap") else share(registry)
         return registry
@@ -135,6 +150,7 @@ class AgentHarness:
             check_revision(state, revision)
             if state["status"] not in {"ready", "done", "failed", "cancelled"}:
                 raise Conflict("Finish the current turn or cancel its proposal before changing the shared path.")
+            previous = state.get("shared_path")
             if value == "--clear":
                 state.pop("shared_path", None)
                 # An explicit clear also stops the default workspace folder from coming back.
@@ -143,6 +159,11 @@ class AgentHarness:
                 state["shared_path"] = self.chat_files.select(value)
                 state.pop("share_cleared", None)
             selection = state.get("shared_path")
+            if previous and selection != previous:
+                for field in ("compiled_selection", "question_pointer", "knowledge_refs", "wiki_matches", "discovered_tools", "retrieval", "compaction",
+                              "last_verification", "verified_this_turn"):
+                    state.pop(field, None)
+                state["context_start"] = len(state["history"])
             answer = (f"Shared {selection['kind']} for {self._access()}: {selection['name']}."
                       if selection else "No file or folder shared. Use /repo followed by an absolute path.")
             label = selection["name"] if value and selection else value
@@ -232,6 +253,15 @@ class AgentHarness:
         else:
             state["last_call"] = last
 
+    def _record_helper_call(self, state, detail):
+        """Count a delegated assistant's model call in the session's usage and budgets, like a compaction call,
+        without replacing the call the context gauge reads."""
+        selector, info = self._model_facts()
+        served = detail.get("served_by") if isinstance(detail.get("served_by"), str) else selector
+        self._record_summary(state, {"reply": {"usage": detail["usage"]}, "model": served,
+                                     "info": info if served == selector else self._model_facts(served)[1], "ms": 0})
+        state["usage"]["helper_calls"] = state["usage"].get("helper_calls", 0) + 1
+
     def _estimate_context(self, state):
         """Re-estimate the context gauge from the compacted history; the provider's count is from before it."""
         window = (self._model_facts()[1] or {}).get("context")
@@ -252,8 +282,8 @@ class AgentHarness:
         except (OSError, KeyError, TypeError) as exc:
             logging.getLogger(__name__).warning("Session memory file not written (%s).", type(exc).__name__)
 
-    def start(self, owner, timezone_name, key):
-        return start_session(self.store, owner, timezone_name, key, self._default_share(owner))
+    def start(self, owner, timezone_name, key, *, remote=False):
+        return start_session(self.store, owner, timezone_name, key, None if remote else self._default_share(owner))
 
     def _default_share(self, owner):
         """The configured workspace folder for a new operator session, or None when unset or unavailable."""
@@ -279,16 +309,20 @@ class AgentHarness:
             return text
         return None
 
-    def submit(self, owner, sid, text, revision, key, remote=False):
+    def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False):
         """Route typed text from any presentation adapter: /repo selections, else an ordinary turn.
 
         A typed request in an operator session without a grant (one created before workspace_folder was set,
         and not cleared with /repo --clear) adopts the default folder. Speech and webhook turns never do."""
         value = self.share_request(text)
         if value is not None:
+            # Only a typed command from a configured, authenticated messaging sender can
+            # explicitly share a path remotely. Voice transcripts always enter through turn().
+            if remote and not (linked_sender and text.strip().split(maxsplit=1)[0] == "/repo"):
+                raise Conflict("Select a checkout from a local Novex client or type /repo in your linked chat.")
             return self.share_repository(owner, sid, value, revision, key)
-        text = verify_request(text)
-        selection = self._default_share(owner)
+        text = knowledge_request(wiki_request(verify_request(text)))
+        selection = None if remote else self._default_share(owner)
         adopt = (selection, f"Shared {selection['kind']} for {self._access()}: {selection['name']}.") if selection else None
         return process_turn(self.store, owner, sid, text, revision, key, adopt, remote)
 
@@ -324,8 +358,17 @@ class AgentHarness:
                 or not state.get("shared_path")):
             return None
         try:
-            target = self.chat_files(None, state["shared_path"])._target(call["arguments"]["path"])
-            return target, self.checkpoints.capture(state["id"], target)
+            files = self.chat_files(None, state["shared_path"])
+            if call["tool"] in WIKI_WRITES:
+                target = files.wiki.destination(call["arguments"], call["tool"] == "wiki__promote")
+                if target.is_relative_to(files.wiki.home):
+                    path = "Novex home/" + target.relative_to(files.wiki.home).as_posix()
+                else:
+                    path = target.relative_to(files.root).as_posix()
+            else:
+                path = call["arguments"]["path"]
+                target = files._target(path)
+            return target, self.checkpoints.capture(state["id"], target), path
         except (ValueError, OSError, KeyError):
             # The edit tool refuses the same path itself; an unreadable file simply has no checkpoint.
             logging.getLogger(__name__).warning("No checkpoint for this edit.")
@@ -334,14 +377,14 @@ class AgentHarness:
     def _after_edit(self, state, call, before, result):
         if not before or not isinstance(result, dict) or "error" in result:
             return
-        target, digest = before
+        target, digest, path = before
         try:
             after = self.checkpoints.capture(state["id"], target)
         except (ValueError, OSError):
             return
         users = [m for m in state["history"] if m["role"] == "user"]
         entry = {"turn": len(users), "prompt": str(users[-1]["content"])[:120] if users else "", "call": call["id"],
-                 "path": call["arguments"]["path"], "target": str(target), "before": digest, "after": after}
+                 "path": path, "target": str(target), "before": digest, "after": after}
         state["checkpoints"] = [*state.get("checkpoints", []), entry][-MAX_CHECKPOINTS:]
 
     def checkpoint_turns(self, owner, sid):
@@ -423,6 +466,8 @@ class AgentHarness:
             parts = state["history"][-1]["content"].split(maxsplit=2)
             if len(parts) < 2:
                 raise ValueError("Use /tool NAME followed by a JSON object.")
+            if parts[1] == SEARCH.name and SEARCH.name not in tools:
+                tools = {**tools, SEARCH.name: SEARCH}
             proposal = self._propose(tools, parts[1], json.loads(parts[2]) if len(parts) == 3 else {})
         else:
             if self.model is None:
@@ -445,9 +490,16 @@ class AgentHarness:
                 state["history"].append({"role": "assistant", "content": answer})
                 state.update(status="done", message=answer, budget_paused=True)
                 return "budget_reached", None
-            messages = build_messages(state, owner, self.store, self._skills_view(owner, state), self.name, budget)
+            count = len(tools)
+            tools = shortlist(tools, objective(state), state.get("discovered_tools", ()), self.tool_limit)
+            schema_chars = schema_size(tools)
+            messages = build_messages(state, owner, self.store, self._skills_view(owner, state), self.name,
+                                      max(budget // 3, budget - schema_chars))
+            wiki = None
             if self.chat_files and owner == "local":
                 selection = state.get("shared_path")
+                if selection and any(t.identity.startswith("wiki-v2:") for t in tools.values()):
+                    wiki = self.chat_files(None, selection).wiki
                 if selection and getattr(self.chat_files, "editing", False):
                     messages[0]["content"] += (f"\nThe user shared a {selection['kind']} on their computer. "
                         "Use the repo tools with relative paths, starting at '.'. Read files before changing them. "
@@ -457,18 +509,36 @@ class AgentHarness:
                 elif selection:
                     messages[0]["content"] += (f"\nThe user shared a {selection['kind']} for reading. "
                         "Use the available repo tools with relative paths, starting at '.'. Worker tools use a separate sandbox.")
+                else:
+                    messages[0]["content"] += "\nFor code on the user's computer, ask them to type /repo followed by an absolute file or folder path."
                 read = getattr(self.chat_files, "instructions", None)
                 for name, text in (read(selection) if read and selection else []):
                     # Re-read before every call, so project rules survive compaction.
                     messages[0]["content"] += (f"\n\nProject instructions from {name} in the shared folder. Follow "
                         f"them for work in this project unless the user says otherwise:\n{text}")
-                else:
-                    messages[0]["content"] += "\nFor code on the user's computer, ask them to type /repo followed by an absolute file or folder path."
+            add_guidance(state, messages, tools, wiki)
+            if (self.knowledge and owner == "local" and not state.get("remote_turn")
+                    and (state.get("shared_path") or {}).get("kind") == "folder"):
+                try:
+                    self.knowledge.guide(state, messages, objective(state), budget // 5)
+                except (ValueError, OSError, KeyError, IndexError):
+                    state["retrieval"]["compiled_error"] = 1
+            if "delegate_research" in tools and "repo__edit" in tools:
+                messages[0]["content"] += (
+                    "\nFor delegated changes, use one delegate_research call with an object per helper. "
+                    "Give each helper its own paths array and explicitly ask it to call propose_edit or "
+                    "propose_create. Without paths a helper cannot submit a fix. For research, comparisons "
+                    "or explanations, omit paths entirely and keep the task read-only.")
+            if "browser__browser_take_screenshot" in tools:
+                messages[0]["content"] += (
+                    "\nWhen testing a web page end to end, take a screenshot of the resulting page as evidence "
+                    "before your verdict. Use browser__browser_take_screenshot without a filename to view it.")
             finalizing = state.get("finalize_reason")
             if state["steps"] >= self.max_tool_steps:
                 finalizing = f"This turn reached the configured limit of {self.max_tool_steps} tool calls."
             if finalizing:
                 tools = {}
+                schema_chars = 0
                 messages.append({"role": "user", "content": f"{finalizing} Give your final answer now using the "
                                  "observed results. Explain what is still unknown. Do not request more tools."})
             state.pop("fragment", None)
@@ -480,7 +550,11 @@ class AgentHarness:
                     raise Conflict("Response superseded.")
                 state.update(sequence=frame["sequence"], streamed=True)
 
-            state["context_characters"] = len(json.dumps(messages, ensure_ascii=False))
+            message_chars = len(json.dumps(messages, ensure_ascii=False))
+            state["context_characters"] = message_chars + schema_chars
+            state["retrieval"].update(message_characters=message_chars, schema_characters=schema_chars,
+                                      tools_available=count, tools_sent=len(tools),
+                                      tool_result_characters=sum(len(m["content"]) for m in messages if m["role"] == "tool"))
             if self.vision != "off":
                 # Screenshots ride along with this call only; they are not counted in the context gauge or kept.
                 shown = screenshot_message(state["history"], partial(self.store.artifact, owner, state["id"]))
@@ -529,7 +603,10 @@ class AgentHarness:
             for c in calls:
                 name, raw = c["function"]["name"], c["function"].get("arguments") or "{}"
                 try:
-                    proposals.append(self._propose(tools, name, json.loads(raw)))
+                    proposed = self._propose(tools, name, json.loads(raw))
+                    if name in WIKI_WRITES and proposed["identity"].startswith("wiki-v2:"):
+                        proposed["evidence"] = wiki.review(proposed["arguments"], name == "wiki__promote")
+                    proposals.append(proposed)
                 except ValueError as exc:
                     rejected.append((name, raw, correction(tools, name, exc)))
             if rejected:
@@ -554,6 +631,15 @@ class AgentHarness:
             proposal = proposals[0]
             if len(proposals) > 1:
                 state["tool_batch"] = {"remaining": proposals[1:], "history_index": len(state["history"])}
+        if proposal["identity"].startswith("compiled-v1:") and proposal["policy"] == "confirm":
+            proposal["knowledge_review"] = self.knowledge.prepare(state, proposal)
+        if (proposal["tool"] in WIKI_WRITES and proposal["identity"].startswith("wiki-v2:")
+                and not proposal.get("evidence")):
+            proposal["evidence"] = self.chat_files(None, state["shared_path"]).wiki.review(
+                proposal["arguments"], proposal["tool"] == "wiki__promote")
+        if proposal["tool"] == "repo__edit" and proposal.get("boundary") == "checkout":
+            files = self.chat_files(None, state["shared_path"])
+            proposal["file_version"] = files.edit_version(proposal["arguments"]["path"])
         consume_step(state, self.max_tool_steps)
         # The policy stays "confirm" when a mode grants the call, so recovery and failure handling still
         # treat its outcome as an external effect.
@@ -595,19 +681,73 @@ class AgentHarness:
         except (TypeError, ValueError):
             return False
 
+    def _helper_changes(self, state, result, tools, delegation):
+        """Turn delegated assistants' proposals into edit and create calls, and leave a summary in their rows.
+        When any change is queued and the session has the sandbox ``repo__verify``, one final check (the
+        delegation's ``final_check``, else the project's test check) is queued after them on a disposable
+        copy, subject to the same permissions as a direct verification request.
+
+        Each becomes a normal ``repo__edit`` or ``repo__write`` proposal: validated against the session's current
+        tools, approved by the user or the standing mode one at a time, checkpointed and rewindable. An edit must
+        still match the file when it runs and a create refuses an existing file, so a change based on an older
+        version fails instead of overwriting newer work. Plan mode, a profile without editing, or the remaining tool
+        steps can stop a proposal from being queued; its row then says why."""
+        if not isinstance(result, list):
+            return []
+        remaining = state.get("tool_batch", {}).get("remaining", [])
+        changes, room = [], self.max_tool_steps - state["steps"] - len(remaining)
+        for number, row in enumerate(result, 1):
+            if not isinstance(row, dict) or not isinstance(row.get("proposals"), list):
+                continue
+            summary = []
+            for item in row.pop("proposals"):
+                arguments = item.get("arguments") or {}
+                entry = {"path": arguments.get("path"), "change": "edit" if item.get("tool") == "repo__edit" else "create"}
+                if item.get("tool") not in tools or tools[item["tool"]].policy != "confirm":
+                    entry["queued"] = "no: this mode or profile does not allow file changes"
+                elif len(changes) >= room:
+                    entry["queued"] = "no: the request has no tool steps left"
+                else:
+                    try:
+                        proposal = self._propose(tools, item["tool"], arguments)
+                    except ValueError as exc:
+                        entry["queued"] = f"no: {exc}"
+                    else:
+                        proposal["proposed_by"] = f"helper {number}" + (f" ({row['role']})" if row.get("role") else "")
+                        proposal.update(delegation_id=delegation["id"], helper_index=number)
+                        changes.append(proposal)
+                        entry["queued"] = "yes"
+                summary.append(entry)
+            row["changes"] = summary
+        checks = verify_checks(tools)
+        chosen = delegation["arguments"].get("final_check")
+        name = chosen if chosen in checks else None
+        name = name or default_check(checks)
+        if changes and name:
+            if len(changes) < room:
+                final = self._propose(tools, "repo__verify", {"check": name})
+                final["proposed_by"] = "final check of the helpers' combined changes"
+                final["delegation_id"] = delegation["id"]
+                changes.append(final)
+            else:
+                result[0]["final_check_skipped"] = "No tool steps left to verify the combined changes."
+        return changes
+
     @staticmethod
     def _request_final(state, reason):
         state.update(finalize_reason=reason, message="Preparing an answer from the available results.", status="queued")
         return "finalizing", None
 
-    @staticmethod
-    def _propose(tools, name, arguments):
+    def _propose(self, tools, name, arguments):
         tool = tools.get(name)
         if not tool:
             raise ValueError(f"Tool is unavailable or unauthorized: {name}")
         arguments = repair_arguments(tool, arguments)
         validate_call(tool, arguments)
-        return ToolCall.propose(tool, arguments)
+        proposal = ToolCall.propose(tool, arguments)
+        if name == "repo__verify" and getattr(self.chat_files, "verifier", None):
+            proposal["verification"] = self.chat_files.verification_details(arguments)
+        return proposal
 
     def dispatch_one(self, job=None):
         if job is None:
@@ -631,15 +771,26 @@ class AgentHarness:
         try:
             registry = self._session_registry(owner, state)
             known = state.get("pending") or next(iter(state.get("tool_batch", {}).get("remaining", [])), None)
+            direct = state["history"][-1]["content"].split(maxsplit=2) if state.get("direct") and not known else []
             if state.get("finalize_reason") or (not known and state["steps"] >= self.max_tool_steps):
                 tools = {}
-            elif known and hasattr(registry, "discover_call"):
+            elif (state.get("direct") and ((known and known["tool"] == INSPECT.name)
+                  or (len(direct) > 1 and direct[1] == INSPECT.name))):
+                # Operator diagnostics use the ordinary turn and receipt path without exposing maintenance
+                # operations to models, remote senders, or third-party tool servers.
+                tools = {INSPECT.name: INSPECT} if owner == "local" and not state.get("remote_turn") else {}
+            elif known and known["tool"] != SEARCH.name and hasattr(registry, "discover_call"):
                 tools = registry.discover_call(known["tool"])
+            elif (len(direct) > 1 and direct[1].startswith(("wiki__", "skill__", "knowledge__"))
+                  and hasattr(registry, "discover_call")):
+                tools = registry.discover_call(direct[1])
             else:
                 tools = registry.discover()
             # Plan mode researches with read tools only; nothing that changes state is offered or dispatched.
             if state.get("read_only") or state.get("plan_mode"):
                 tools = {name: tool for name, tool in tools.items() if tool.policy == "read"}
+            if known and known["tool"] == SEARCH.name and known["identity"] == SEARCH.identity:
+                tools[SEARCH.name] = SEARCH
             if state["status"] == "queued":
                 try:
                     kind, continuation = self._plan(owner, state, tools)
@@ -648,6 +799,23 @@ class AgentHarness:
             else:
                 call = state["pending"]
                 tool = resolve_tool(tools, call)
+                if tool.identity.startswith("compiled-v1:") and tool.policy == "confirm":
+                    if call.get("knowledge_review") != self.knowledge.prepare(state, call):
+                        raise ValueError("Approved source, provider or version changed. Review a fresh request.")
+                # A standing grant may have been revoked between planning and dispatch, including
+                # across an upgrade. Only an explicit decision can release a newly gated action.
+                if call.get("approval") and not standing_approval(state, call, self.auto_tools):
+                    call.pop("approval", None)
+                    call.pop("upgrade", None)
+                    state.update(status="awaiting_approval", message="Standing permission changed. Review this action.")
+                    state["revision"] += 1
+                    if self.store.advance(owner, state, expected, "tool_requested") and self.exporter:
+                        self.exporter.submit(state, "tool_requested")
+                    return True
+                if call.get("file_version"):
+                    files = self.chat_files(None, state["shared_path"])
+                    if files.edit_version(call["arguments"]["path"]) != call["file_version"]:
+                        raise ValueError("File changed after the edit was proposed. Review the latest file before retrying.")
                 state.update(status="executing", message="External tool in progress.")
                 if not self.store.advance(owner, state, expected, "tool_started"):
                     return True
@@ -656,15 +824,54 @@ class AgentHarness:
                     span = self.exporter.submit(state, "tool_started")
                 attempted = True
                 checkpoint = self._before_edit(owner, state, call)
-                if hasattr(registry, "invoke_with_progress"):
+                if tool is INSPECT:
+                    selection = state.get("shared_path")
+                    wiki = (self.chat_files(None, selection).wiki if self.chat_files and selection
+                            and selection["kind"] == "folder" else None)
+                    result = inspect_knowledge(self._skills_view(owner, state), wiki,
+                                               state.get("retrieval", {}), **call["arguments"])
+                    if self.knowledge and wiki and call["arguments"]["action"] in ("search", "status", "explain"):
+                        action = call["arguments"]["action"]
+                        if action == "search":
+                            data = self.knowledge.search(state, call["arguments"]["query"])
+                        elif action == "status":
+                            data = self.knowledge.invoke(state, {**call, "tool": "knowledge__status"})
+                        else:
+                            data = state.get("compiled_selection", {})
+                        if data.get("generation") or action == "status":
+                            result["compiled"] = data
+                elif tool.identity.startswith("compiled-v1:"):
+                    result = self.knowledge.invoke(state, call)
+                elif tool is SEARCH:
+                    result = matching_tools({k: v for k, v in tools.items() if k != SEARCH.name}, **call["arguments"])
+                    names = [item["name"] for item in result["tools"]]
+                    state["discovered_tools"] = list(dict.fromkeys(names + state.get("discovered_tools", [])))[:9]
+                elif hasattr(registry, "invoke_with_progress"):
                     reporting = Lock()
-                    def progress(child, phase):
+                    saved = [0.0]
+                    def progress(child, phase, detail=None):
+                        """Record one helper's task row and token use; returns a budget stop reason or None."""
                         nonlocal expected
                         with reporting:
-                            state.setdefault("children", {})[f"{call['id']}/{child}"] = phase
-                            if not self.store.advance(owner, state, expected, "subagent_" + phase):
+                            key = f"{call['id']}/{child}"
+                            state.setdefault("children", {})[key] = ("started" if phase in {"working", "shared"}
+                                                                     else phase)
+                            track_helper(state, key, call["id"], child, phase, detail or {})
+                            if phase == "shared":
+                                record_finding(state, call["id"], child, detail or {})
+                            usage = (detail or {}).get("usage")
+                            if phase == "working" and usage:
+                                self._record_helper_call(state, detail)
+                            # Working updates are saved at most once a second; in between, a cheap read of the
+                            # session still notices a cancel, so no helper starts another step after one.
+                            if phase != "working" or monotonic() - saved[0] >= 1:
+                                if not self.store.advance(owner, state, expected, "subagent_" + phase):
+                                    raise Conflict("Delegation superseded.")
+                                expected = state["sequence"]
+                                saved[0] = monotonic()
+                            elif self.get(owner, state["id"])["sequence"] != expected:
                                 raise Conflict("Delegation superseded.")
-                            expected = state["sequence"]
+                            return budget_stop(state, self.budget)
                     if span and hasattr(registry, "invoke_observed"):
                         observe_child = partial(self.exporter.observe_child, span)
                         observe_model = partial(self.exporter.observe_child_model, span)
@@ -675,13 +882,35 @@ class AgentHarness:
                 else:
                     result = registry.invoke(tool, call["arguments"])
                 self._after_edit(state, call, checkpoint, result)
+                if tool.name.startswith("knowledge__"):
+                    result = bounded_result(result)
+                remember_read(state, call, result)
+                if call["tool"] in WIKI_WRITES:
+                    state.pop("verified_this_turn", None)
+                    state.pop("wiki_matches", None)
+                if call["tool"] in {"repo__edit", "repo__write", "repo__shell"}:
+                    state.pop("verified_this_turn", None)
+                if call["tool"] == "repo__verify":
+                    # Preserve evidence independently of truncated output, compaction and later model claims.
+                    state["last_verification"] = {
+                        "id": call["id"], "check": call["arguments"].get("check", "custom"),
+                        "passed": isinstance(result, dict) and result.get("passed") is True,
+                    }
+                    state["verified_this_turn"] = state["last_verification"]["passed"]
                 result, artifacts = extract_artifacts(result, call["id"])
                 if artifacts:
                     state.setdefault("artifacts", []).extend(result["artifacts"])
+                changes = (self._helper_changes(state, result, tools, call)
+                           if call["tool"] == "delegate_research" else [])
                 content = record_result(state, call, result)
                 if not state.get("tool_batch", {}).get("remaining"):
                     state.pop("tool_batch", None)
-                state.update(status="done" if state["direct"] else "queued", pending=None, message=content)
+                if changes:
+                    # Helpers' proposals run as a batch after the delegation, each through the normal approval gate.
+                    batch = state.setdefault("tool_batch", {"remaining": [], "history_index": len(state["history"])})
+                    batch["remaining"].extend(changes)
+                complete = state["direct"] and not state.get("tool_batch")
+                state.update(status="done" if complete else "queued", pending=None, message=content)
                 kind = "tool_completed"
         except Exception as exc:
             # Connector failures may contain credentials or personal data in their URL/body.
@@ -695,6 +924,12 @@ class AgentHarness:
         if span:
             self.exporter.finish_tool(span, result, state["status"])
         state["last_step_ms"] = round((monotonic() - started) * 1000, 1)
-        if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation) and self.exporter:
-            self.exporter.submit(state, kind)
+        if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation):
+            if self.exporter:
+                self.exporter.submit(state, kind)
+            if self.knowledge and owner == "local" and state["status"] == "done" and state.get("question_pointer"):
+                try:
+                    self.knowledge.consolidate(state)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Knowledge pointer unavailable (%s)", type(exc).__name__)
         return True

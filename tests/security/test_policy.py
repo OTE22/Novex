@@ -27,9 +27,12 @@ def test_delegation_hides_write_tools():
     class Model:
         """Uses one authorized read, then synthesizes the returned evidence."""
         def respond(self,messages,tools,on_text=None):
-            if tools:
-                assert set(tools) == {"read"}
+            assert "confirm" not in tools
+            if not any(m["role"] == "tool" for m in messages):
+                assert set(tools) == {"read", "share_finding"}
                 return {"tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]}
+            # After the single authorized read the helper may still publish its evidence.
+            assert set(tools) == {"share_finding"}
             return {"content":"report"}
 
     registry = DelegatingRegistry(Registry(), Model())

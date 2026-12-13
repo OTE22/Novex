@@ -121,7 +121,9 @@ def test_edits_wait_for_revision_bound_approval_over_http(tmp_path, monkeypatch)
         assert "approved edits and commands" in shared["message"]
         catalog = {t["name"]: t["policy"] for t in client.get("/tools", params={"session": sid}).json()}
         assert catalog == {"repo__ls": "read", "repo__read": "read", "repo__write": "confirm",
-                           "repo__edit": "confirm", "repo__shell": "confirm"}
+                           "repo__edit": "confirm", "repo__shell": "confirm", "wiki__search": "read",
+                           "wiki__read": "read", "wiki__links": "read", "wiki__lint": "read",
+                           "wiki__propose": "confirm", "wiki__promote": "confirm"}
         arguments = {"path": "app.py", "old_text": "old", "new_text": "new"}
         assert send("/tool repo__edit " + json.dumps(arguments)).is_success
         assert h.dispatch_one()

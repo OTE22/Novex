@@ -21,6 +21,7 @@ from voice_agent.config import validate_endpoint
 from voice_agent import DEFAULT_AGENT_NAME
 from voice_agent.application.tool_activity import completed_tool, result_metrics
 from voice_agent.application.artifacts import tool_payload
+from voice_agent.application.harness.retrieval import schema_size
 
 
 def opik_id(nanoseconds, key):
@@ -129,6 +130,16 @@ class OpikExporter:
                 "start_time": iso(start_ns), "tags": ["runtime", kind],
                 "metadata": {"session": state["id"], "step": state.get("steps", 0)}}
 
+    def knowledge_event(self, event, turn_started_ns):
+        """Correlate job phases with the parent trace, using only identifiers and numbers."""
+        if not self.span_endpoint:
+            return
+        now = time_ns()
+        state = {"id": event.session, "turn_started_ns": turn_started_ns}
+        span = self._span(state, "knowledge." + event.kind, "general", now, f"knowledge/{event.job}/{now}")
+        span["metadata"].update(workspace=event.workspace.rsplit("-", 1)[-1], job=event.job, **event.metrics)
+        self._put("spans", {**span, "end_time": iso(time_ns()), "output": event.metrics})
+
     def model_call(self, state, start_ns, call=None, reply=None, messages=None, error=None, purpose="turn"):
         """Record one model request as an LLM span: model, tokens, cost, latency, outcome and, if enabled, content."""
         if not self.span_endpoint:
@@ -145,6 +156,8 @@ class OpikExporter:
         output = {"tool_calls": [c.get("function", {}).get("name") for c in calls],
                   "answer_characters": len(answer) if isinstance(answer, str) else 0}
         span["metadata"].update(purpose=purpose, message_count=len(messages or []))
+        if purpose == "turn":
+            span["metadata"].update({k: v for k, v in state.get("retrieval", {}).items() if type(v) is int})
         if isinstance((reply or {}).get("images_viewed"), bool):
             # Screenshots were attached; whether the model that answered could actually view them.
             span["metadata"]["images_viewed"] = reply["images_viewed"]
@@ -155,7 +168,7 @@ class OpikExporter:
                                                           "cost_source", "free", "reported") if k in call})
             if isinstance(call.get("cost"), (int, float)):
                 span["total_estimated_cost"] = call["cost"]
-        if self.content:
+        if self.content and not state.get("compiled_selection") and "knowledge__" not in str(messages):
             span["input"] = {"messages": bounded((messages or [])[-MESSAGE_LIMIT:])}
             output["content"] = bounded(answer) if isinstance(answer, str) else None
             output["tool_calls"] = [bounded({"name": c.get("function", {}).get("name"),
@@ -205,10 +218,25 @@ class OpikExporter:
         trace["id"] = opik_id(now, f"event/{state['id']}/{state['sequence']}")
         turn_start = state.get("turn_started_ns")
         turn_id = opik_id(turn_start, f"turn/{state['id']}/{turn_start}") if turn_start else None
+        if kind == "turn_submitted" and state.get("superseded_turn"):
+            prior = state["superseded_turn"]
+            self._put("traces", {"id": self.turn_id({"id": state["id"], "turn_started_ns": prior}),
+                       "name": "Novex turn", "project_name": self.project, "thread_id": state["id"],
+                       "tags": ["runtime", "turn"], "start_time": iso(prior), "end_time": iso(turn_start),
+                       "output": {"status": "superseded"}, "metadata": {"session": state["id"]}})
+        if turn_id and self.span_endpoint and kind in {"approved", "cancelled", "action_declined", "outcome_reconciled"}:
+            decision = state.get("last_decision") or {}
+            if decision.get("action") and decision.get("call_id"):
+                event = self._span(state, "approval/" + decision["action"], "general", now,
+                                   f"decision/{state['id']}/{state['sequence']}")
+                event["metadata"].update(decision)
+                event.update(end_time=iso(now), output={"status": state["status"]})
+                self._put("spans", event)
         if kind != "turn_submitted" or not turn_id:
             self._put("traces", trace)
-        if turn_id and (kind in {"turn_submitted", "answered", "failed", "cancelled", "uncertain"}
-                        or (kind == "tool_completed" and state.get("direct"))):
+        if turn_id and (kind in {"turn_submitted", "answered", "failed", "cancelled", "uncertain", "evaluation_stopped", "session_ended"}
+                        or (kind in {"tool_completed", "action_declined"} and state.get("direct")
+                            and state["status"] == "done")):
             root = {"id": turn_id, "name": "Novex turn", "project_name": self.project, "thread_id": state["id"],
                     "tags": ["runtime", "turn"], "start_time": datetime.fromtimestamp(turn_start / 1e9, timezone.utc).isoformat(),
                     "input": {"event": "turn_submitted"}, "metadata": {"session": state["id"]}}
@@ -219,10 +247,12 @@ class OpikExporter:
             span = {"id": opik_id(now, f"span/{pending['id']}/{state['sequence']}"), "trace_id": turn_id or trace["id"],
                     "project_name": self.project, "name": tool, "type": "tool", "start_time": end.isoformat(),
                     "tags": ["runtime", "tool"],
-                    "input": (bounded({"arguments": pending["arguments"]}) if self.content
+                    "input": (bounded({"arguments": pending["arguments"]}) if self.content and not tool.startswith("knowledge__")
                               else {"argument_count": len(pending["arguments"])}),
                     "metadata": {"session": state["id"], "step": state.get("steps", 0), "call_id": pending["id"],
-                                 "start_sequence": state["sequence"], "policy": pending["policy"]}}
+                                 "start_sequence": state["sequence"], "policy": pending["policy"],
+                                 "boundary": pending.get("boundary"), "delegation_id": pending.get("delegation_id"),
+                                 "approval": pending.get("approval") or ("read" if pending["policy"] == "read" else "manual")}}
             self._put("spans", span)
             return span
 
@@ -232,17 +262,24 @@ class OpikExporter:
         failed = status in {"failed", "uncertain"} or metrics.get("tool_error") or metrics.get("exit_code", 0) != 0
         outcome = "uncertain" if status == "uncertain" else ("error" if failed else "completed")
         output = {"outcome": outcome, **metrics}
-        if self.content and result is not None:
+        if self.content and result is not None and not span.get("name", "").startswith("knowledge__"):
             output["result"] = bounded(tool_payload(result))
         closed = {**span, "end_time": datetime.now(timezone.utc).isoformat(), "output": output}
+        if span.get("name") == "knowledge__inspect" and isinstance(result, dict) and result.get("action") != "explain":
+            metadata = dict(span["metadata"])
+            for kind in ("skill", "wiki"):
+                stats = result.get(kind, {}).get("stats", {})
+                metadata.update({kind + "_" + k: v for k, v in stats.items() if type(v) is int})
+                metadata[kind + "_fallback"] = int(bool(stats.get("problem")))
+            closed["metadata"] = metadata
         if failed:
             closed["error_info"] = {"exception_type": "ToolError", "message": "Tool execution reported " + outcome + "."}
         self._put("spans", closed)
 
     def observe_child(self, parent, index, tool, arguments, invoke):
-        """Trace a delegated read under its parent while preserving its result or exception."""
+        """Trace a delegated read, proposal or finding, including distinct calls within the same batch."""
         now = time_ns()
-        call_id = f"{parent['metadata']['call_id']}/{index}"
+        call_id = f"{parent['metadata']['call_id']}/{index}/{now}"
         span = {**parent, "id": opik_id(now, call_id), "parent_span_id": parent["id"], "name": tool.name,
                 "start_time": datetime.now(timezone.utc).isoformat(),
                 "input": bounded({"arguments": arguments}) if self.content else {"argument_count": len(arguments)},
@@ -262,6 +299,8 @@ class OpikExporter:
         span = {**parent, "id": opik_id(start, f"{parent['metadata']['call_id']}/{index}/llm/{len(messages)}"),
                 "parent_span_id": parent["id"], "name": f"delegate {index}: model", "type": "llm",
                 "start_time": iso(start), "metadata": {**parent["metadata"], "child": index, "purpose": "delegation"}}
+        span["metadata"].update(tools_sent=len(tools), schema_characters=schema_size(tools),
+                                message_characters=len(json.dumps(messages, ensure_ascii=False)))
         span["input"] = {"messages": bounded(messages[-MESSAGE_LIMIT:])} if self.content else {"message_count": len(messages)}
         try:
             reply = respond(messages, tools)
@@ -292,9 +331,11 @@ class OpikExporter:
             for start in range(0, len(cases), 100):
                 traces = [{"id": opik_id(int(timestamp * 1e9), f"eval/{report['dataset_sha256']}/{case.get('session')}/{index}"),
                            "name": "evaluation/" + case["case"], "project_name": self.project,
-                           "start_time": report["evaluated_at"], "tags": ["regression"],
+                           "start_time": report["evaluated_at"], "end_time": report["evaluated_at"], "tags": ["regression"],
+                           "thread_id": case.get("session"),
                            "metadata": {"dataset": report["dataset_sha256"], "model": report["model"],
-                                        "session": case.get("session"), "cohort": case.get("cohort"), "seconds": case["seconds"]},
+                                        "session": case.get("session"), "cohort": case.get("cohort"), "seconds": case["seconds"],
+                                        "turn_trace_id": case.get("turn_trace_id")},
                            "output": {"passed": case["passed"], "status": case["status"], "checks": case.get("checks", {})}}
                           for index, case in enumerate(cases[start:start + 100], start)]
                 if not self._send(client, self.endpoint, "traces", traces):

@@ -16,7 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from voice_agent.application.ports import Tool
 
 
-from voice_agent.config import AgentConfig, ModelConfig, ServerConfig, bearer_headers, validate_endpoint
+from voice_agent.config import AgentConfig, ModelConfig, ServerConfig, bearer_headers, loopback_endpoint, validate_endpoint
 
 
 class DiscoveryUnavailable(ValueError):
@@ -77,7 +77,8 @@ class MCPRegistry:
             from voice_agent.infrastructure.mcp.stdio import StdioSessions
             self.stdio = StdioSessions()
         # Confirm tools of local servers that the auto permission mode may run without asking.
-        self.auto_tools = frozenset(f"{server}__{name}" for server, config in servers.items() for name in config.auto_mode)
+        self.auto_tools = frozenset(f"{server}__{name}" for server, config in servers.items()
+                                    if config.command for name in config.auto_mode)
         for server, config in servers.items():
             for name in config.tools:
                 alias = f"{server}__{name}"
@@ -116,12 +117,30 @@ class MCPRegistry:
             policy = config.tools[entry.name]
             if entry.annotations and entry.annotations.destructiveHint is True:
                 policy = "confirm"
-            binding = [alias, config.url or config.command, config.token_env, entry.description, entry.inputSchema, policy]
+            # Never derive a standing grant from a server name alone. The transport, workspace
+            # binding and worker backend are part of the identity reviewed by the operator.
+            boundary = "local process" if config.command else "network"
+            backend = (getattr(entry, "meta", None) or {}).get("novex/backend")
+            if config.url and loopback_endpoint(config.url):
+                boundary = "sandbox" if config.session_workspace else "local MCP"
+                if backend in ("docker", "podman", "modal"):
+                    boundary = backend
+            if server == "worker" and entry.name in {"run_python", "start_python", "bash", "cancel_job"}:
+                policy = "confirm"
+            description, schema = entry.description or "", entry.inputSchema
+            if config.command and entry.name == "browser_take_screenshot" and "filename" in schema.get("properties", {}):
+                # Playwright returns only a filesystem link when filename is supplied. Keep screenshots
+                # in the authenticated artifact store and do not grant a read tool a model-chosen path.
+                properties = {k: v for k, v in schema["properties"].items() if k != "filename"}
+                schema = {**schema, "properties": properties, "additionalProperties": False}
+                description = ("Capture an inline screenshot for visual inspection and the session's artifacts. "
+                               "Omit filename. For browser tests, capture the final page before reporting. " + description)
+            binding = [alias, config.url or config.command, config.token_env, description, schema, policy,
+                       boundary, config.env, entry.name in config.auto_mode]
             if config.session_workspace:
                 binding.append("session_workspace")
             identity = json.dumps(binding, sort_keys=True)
-            tools[alias] = Tool(alias, entry.description or "", entry.inputSchema,
-                                policy, sha256(identity.encode()).hexdigest())
+            tools[alias] = Tool(alias, description, schema, policy, sha256(identity.encode()).hexdigest(), boundary)
         return tools
 
     async def _discover(self):

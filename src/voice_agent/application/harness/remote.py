@@ -14,6 +14,9 @@ class RemoteHarness:
     def __getattr__(self, name):
         return getattr(self._harness, name)
 
+    def start(self, owner, timezone_name, key):
+        return self._harness.start(owner, timezone_name, key, remote=True)
+
     def turn(self, owner, sid, text, revision, key, remote=True):
         return self._harness.turn(owner, sid, text, revision, key, remote=True)
 

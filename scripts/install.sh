@@ -9,12 +9,12 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   PATH="$HOME/.local/bin:$PATH"
 fi
-echo "Installing Novex from $SOURCE ..."
+echo "Installing Novex..."
 uv tool install --python 3.12 --force "$SOURCE"
 echo "Installing SkillSpector, which checks skills before they are added..."
 uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git || \
   echo "SkillSpector did not install; novex skills add will refuse skills until it does." >&2
-uv tool update-shell >/dev/null 2>&1 || true
-PATH="$HOME/.local/bin:$PATH"
-novex init
+bin=$(uv tool dir --bin)
+"$bin/novex" init
+uv tool update-shell >/dev/null 2>&1 || echo "Add $bin to PATH to use novex in future terminals." >&2
 echo "Done. Open a new terminal and run: novex web"

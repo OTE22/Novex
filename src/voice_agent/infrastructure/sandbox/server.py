@@ -77,7 +77,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=["docker", "podman", "modal"], required=True)
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--data", type=Path, default=Path(".voice-agent/sandbox"), help="worker-local job journal directory")
+    from voice_agent.home import novex_home
+    parser.add_argument("--data", type=Path, default=novex_home() / "data" / "sandbox", help="worker-local job journal directory")
     args = parser.parse_args()
     args.data.mkdir(parents=True, exist_ok=True)
     journal = args.data / "jobs.sqlite3"
@@ -86,22 +87,23 @@ def main():
         jobs = SandboxJobs(backend, JobJournal(journal))
         bash_backend = modal_bash if args.backend == "modal" else partial(oci_bash, args.backend)
         workspace = AgentWorkspace(args.data / "workspaces.sqlite3", bash_backend)
-        create_worker(jobs, args.port, workspace=workspace).run(transport="streamable-http")
+        create_worker(jobs, args.port, workspace=workspace, backend=args.backend).run(transport="streamable-http")
 
 
-def create_worker(jobs, port=8766, *, workspace=None):
+def create_worker(jobs, port=8766, *, workspace=None, backend=None):
     service = FastMCP("isolated-worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True)
     change = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+    meta = {"novex/backend": backend} if backend else None
     if workspace is not None:
-        install_workspace(service, workspace)
+        install_workspace(service, workspace, meta=meta)
 
-    @service.tool(annotations=change)
+    @service.tool(annotations=change, meta=meta)
     async def run_python(source: str, outputs: list[str] | None = None) -> dict:
         """Run bounded Python in an isolated worker and return its text output."""
         key = jobs.start(source, outputs or [])
         return await jobs.tasks[key]
 
-    @service.tool(annotations=change)
+    @service.tool(annotations=change, meta=meta)
     async def start_python(source: str, outputs: list[str] | None = None) -> dict:
         """Start isolated Python in the background and return the job handle."""
         return {"job_id":jobs.start(source, outputs or [])}
@@ -111,7 +113,7 @@ def create_worker(jobs, port=8766, *, workspace=None):
         """Read a previously started sandbox job's state and bounded output."""
         return jobs.status(job_id)
 
-    @service.tool(annotations=change)
+    @service.tool(annotations=change, meta=meta)
     async def cancel_job(job_id: str) -> dict:
         """Terminate a specific sandbox job and wait for cleanup."""
         return await jobs.cancel(job_id)

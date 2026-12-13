@@ -1,4 +1,4 @@
-"""Connect a terminal to its installed checkout without reading the caller's local files."""
+"""Connect source and installed terminals to the same user-owned runtime."""
 from contextlib import closing
 import os
 from pathlib import Path
@@ -9,23 +9,15 @@ import sys
 from time import monotonic, sleep
 
 from dotenv import dotenv_values
+from voice_agent.home import novex_home, prepare_home, service_environment
 
 
 LOCAL_URL = "http://127.0.0.1:8765"
 
 
-def installed_checkout():
-    source = Path(__file__).resolve()
-    for root in source.parents:
-        if (root / "src/voice_agent/presentation/cli/local_launch.py") == source and (root / "pyproject.toml").is_file():
-            return root
-    return None
-
-
 def launch_root():
-    """The source checkout when running from one, else the Novex home that ``novex init`` prepares."""
-    from voice_agent.home import novex_home
-    return installed_checkout() or novex_home()
+    """Resolve one Novex home regardless of the installation method."""
+    return novex_home()
 
 
 def client_settings(root):
@@ -37,7 +29,7 @@ def client_settings(root):
 
 
 def public_url(root):
-    """The operator's public HTTPS origin from the environment or the checkout's .env, or None."""
+    """The operator's public HTTPS origin from the environment or the Novex home's .env, or None."""
     from voice_agent.config import public_origin
     values = dotenv_values(root / ".env", interpolate=False) if root and (root / ".env").is_file() else {}
     return public_origin(os.environ.get("VOICE_AGENT_PUBLIC_URL") or values.get("VOICE_AGENT_PUBLIC_URL"))
@@ -93,23 +85,18 @@ def _listening():
 
 
 def ensure_local_service(root):
-    """Reuse the shared service or start one detached worker under the checkout or the Novex home."""
+    """Reuse the shared service or start one detached worker in the Novex home."""
     if _listening():
         return
-    from voice_agent.home import novex_home
-    home = root.resolve() == novex_home().resolve()
-    # A checkout keeps its data beside the code; an installed Novex keeps it in its home.
-    data = root / ("data" if home else ".voice-agent")
+    prepare_home(root)
+    env = service_environment(root)
+    data = Path(env["VOICE_AGENT_DATA"])
     data.mkdir(parents=True, exist_ok=True)
-    log = data / "service.log"
+    log = root / "logs" / "service.log"
     with closing(sqlite3.connect(data / "launch.sqlite3", timeout=40)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         if _listening():
             return
-        env = {key: value for key, value in dotenv_values(root / ".env", interpolate=False).items() if value is not None}
-        env.update(os.environ)
-        if home and "VOICE_AGENT_CONFIG" not in env and (root / "config.json").is_file():
-            env["VOICE_AGENT_CONFIG"] = str(root / "config.json")
         kwargs = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True})
         with log.open("ab") as output:
             process = subprocess.Popen([sys.executable, "-I", "-m", "voice_agent.cli", "serve", "--no-access-log",

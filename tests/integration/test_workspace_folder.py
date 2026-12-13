@@ -138,3 +138,26 @@ def test_older_operator_chats_adopt_the_folder_on_their_next_typed_request(tmp_p
     assert "shared_path" not in harness.submit("local", cleared, "hello", current["revision"], "hello")
     # Speech and webhook turns never grant files.
     assert "shared_path" not in harness.turn("local", spoken, "read the readme file", 0, "voice")
+
+
+def test_model_only_requests_repo_when_no_selection_is_shared(tmp_path):
+    from unittest.mock import Mock
+    config, project = profile(tmp_path)
+    h = build_harness(tmp_path / "data", config)
+    h.model = Mock(spec=["respond"])
+    h.model.respond.return_value = {"content": "ok"}
+    try:
+        sid = h.start("local", "UTC", "s")["id"]
+        source = project / "code.txt"
+        source.write_text("hello")
+        (project / "AGENTS.md").write_text("Use project conventions.")
+        for n, selection in enumerate((project, source, "--clear")):
+            state = h.share_repository("local", sid, str(selection), h.get("local", sid)["revision"], f"share{n}")
+            h.turn("local", sid, "explain it", state["revision"], f"turn{n}")
+            assert h.dispatch_one()
+            prompt = h.model.respond.call_args.args[0][0]["content"]
+            assert ("ask them to type /repo" in prompt) == (selection == "--clear")
+            if selection == project:
+                assert "Use project conventions." in prompt
+    finally:
+        h.store.close()

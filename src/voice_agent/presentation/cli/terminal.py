@@ -14,7 +14,7 @@ from voice_agent.application.harness.permission_modes import MODES, NEXT_MODE, u
 
 from .inspection import HELP as INSPECTION_HELP, inspect_command
 from .activity import activity_lines, describe_call, replay_steps
-from .render import Renderer, money, tokens
+from .render import Renderer, money, tokens, wiki_display
 from .editor import editor_command, make_editor
 from .model_picker import select_model
 from .preferences import settings
@@ -39,6 +39,7 @@ COMMANDS = {
     "/help [codex]": "List terminal commands. Add codex to include deferred integrations.",
     "/new, /clear": "Start a fresh session. The previous session stays available.",
     "/sessions": "List your sessions.",
+    "/reconcile": "Acknowledge a checked uncertain outcome without retrying the action.",
     "/resume [ID]": "List your sessions or switch to one by ID.",
     "/status": "Show the session status and any pending action.",
     "/history": "Show the recorded conversation and tool calls.",
@@ -68,9 +69,13 @@ COMMANDS = {
     "/tools": "List available tools and their approval policies.",
     "/repo [PATH | --clear]": "Share a file or folder for read-only browsing in this chat. New local chats share the launch folder.",
     "/tool NAME [JSON]": "Submit an explicit tool call through the harness.",
-    "/skills": "List loaded skills.",
+    "/skills [search WORDS | info NAME]": "List, search or inspect available skills.",
+    "/knowledge [status | init | ingest SOURCE | jobs | retry ID | cancel ID | search WORDS | inspect | read ID | related ID | gaps | remember TITLE | TEXT | resolve ID | TEXT | convert PAGE | share ID | delete ID | rebuild-index | rebuild | explain]":
+        "Inspect the local index, find skills and wiki pages, or explain the last model selection.",
+    "/wiki [search WORDS | read PAGE#HEADING | links PAGE | lint | rebuild | learn | promote PAGE]":
+        "Search knowledge, draft a private update or review a global promotion.",
     "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
-    "/cost, /context": "Show tokens, cost, the context gauge, budgets and provider credit.",
+    "/cost, /context [explain]": "Show usage or explain how skills, wiki and tools entered context.",
     "/web [qr]": "Open this session in the web workspace, already signed in, or show a QR code to scan with a phone.",
     "/verify [URL]": "Run the configured checks in the sandbox, or check a web page in the test browser.",
     "/checkpoints": "List the requests whose file edits can be rewound.",
@@ -153,9 +158,9 @@ def share_launch_folder(request, state, folder):
 
 MODE_NOTES = {
     "manual": "Manual: every change and command waits for your approval.",
-    "accept-edits": "Accept edits: file edits in the shared folder and sandbox run without asking; commands still ask.",
+    "accept-edits": "Accept edits mode allows file edits and named offline checks without setup. Other commands still ask.",
     "plan": "Plan: read-only research, then a plan. Nothing is changed.",
-    "auto": "Auto: workspace edits and safe commands run without asking; risky commands and connectors still ask.",
+    "auto": "Auto allows edits, offline checks and listed local tools. Scripts and sandbox execution still ask.",
 }
 
 
@@ -232,7 +237,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                                         current_live.get("elapsed_ms", 0) / 1000, current_live, detail)
                 return ANSI(f" {pet}{line}  {renderer.paint('step ' + str(step), 'gray')}{footer}")
             if status == "awaiting_approval":
-                return ANSI(f" {pet}{renderer.paint('Waiting for your approval', 'yellow', 'bold')}  ·  y yes  ·  a always  ·  n no{footer}")
+                return ANSI(f" {pet}{renderer.paint('Waiting for your approval', 'yellow', 'bold')}  ·  y yes  ·  a always  ·  s skip  ·  n no{footer}")
             shared = state.get("shared_path") or {}
             folder = f"{terminal_text(shared.get('name', ''))}  ·  " if shared else ""
             return ANSI(f" {pet}{renderer.paint(folder + '/ for commands  ·  shift+tab mode  ·  ctrl+o last thought', 'gray')}{footer}")
@@ -265,7 +270,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         colors = {"dark": "\033[96m", "light": "\033[34m"}
         if tty and prefix and prefs.get("theme") in colors:
             prefix = colors[prefs["theme"]] + prefix + "\033[0m"
-        print(prefix + terminal_text(current["message"]), flush=True)
+        print(prefix + terminal_text(current["message"] if raw else wiki_display(current)), flush=True)
         if current["pending"]:
             print(json.dumps(current["pending"], ensure_ascii=True, indent=2), flush=True)
 
@@ -276,7 +281,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         if status == "awaiting_approval" and pending:
             print("\n" + renderer.approval_card(pending, upgrade_for(current, pending)), flush=True)
         elif status == "done":
-            print("\n" + renderer.answer(message), flush=True)
+            print("\n" + renderer.answer(wiki_display(current)), flush=True)
             summary = renderer.turn_summary(current)
             print((summary + "\n") if summary else "", flush=True)
             if current.get("plan_mode"):
@@ -285,7 +290,9 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         elif status == "failed":
             print(renderer.notice("error", message), flush=True)
         elif status == "uncertain":
-            print(renderer.notice("warn", message), flush=True)
+            print(renderer.notice("warn", message + " After checking the result, use /reconcile."), flush=True)
+            if current.get("pending"):
+                output(current["pending"])
         elif status == "cancelled":
             print(renderer.notice("info", "Stopped."), flush=True)
         elif status == "deleted":
@@ -335,7 +342,8 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     if not in_toolbar:
                         print(terminal_text("\n".join(lines)), flush=True)
             if lines and current.get("direct") and kind == "tool_completed":
-                output(current["message"])
+                # A completed direct tool can have both a progress line and a human-readable final result.
+                print(terminal_text(wiki_display(current)), flush=True)
             if current["sequence"] > state["sequence"]:
                 if (current.get("compaction") or {}).get("auto") and (current.get("compaction") or {}).get("through", 0) > \
                         (state.get("compaction") or {}).get("through", 0) and fancy():
@@ -470,7 +478,9 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         with lock:
             current = state
             pending = current.get("pending") or {}
-            if action == "approve":
+            if action == "reconcile" and current["status"] != "uncertain":
+                raise ValueError("There is no uncertain action to reconcile.")
+            if action in {"approve", "skip"}:
                 if current["status"] != "awaiting_approval":
                     raise ValueError("Nothing is waiting for approval.")
                 if pending and shown.get("id") != pending.get("id"):
@@ -536,6 +546,8 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     awaiting = state["status"] == "awaiting_approval"
                 if awaiting and text.lower() in {"y", "yes"}:
                     text = command = "/approve"
+                elif awaiting and text.lower() in {"s", "skip"}:
+                    text = command = "/skip"
                 elif awaiting and text.lower() in {"n", "no"}:
                     text = command = "/cancel"
                 elif awaiting and text.lower() in {"a", "always"}:
@@ -571,6 +583,15 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     continue
                 if command in {"/cost", "/context"}:
                     snapshot = request(path)
+                    if command == "/context" and arg == "explain":
+                        report = snapshot.get("retrieval")
+                        if not report:
+                            print("No model request measured yet.")
+                        else:
+                            print("Matched against your latest request by name and description. Wiki pages use local search.")
+                            output({**report, "wiki_matches": snapshot.get("wiki_matches", []),
+                                    "recent_reads": snapshot.get("knowledge_refs", [])})
+                        continue
                     try:
                         accounts = request("/configuration/account")
                     except RuntimeError:
@@ -757,8 +778,20 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 if text == "/steps":
                     replay_steps(request, path, output)
                     continue
-                if text == "/skills":
+                if command == "/skills":
                     found = request("/skills?detail=true&session=" + state["id"])
+                    if arg:
+                        from voice_agent.application.harness.retrieval import rank
+                        action, _, query = arg.partition(" ")
+                        entries = {s["name"]: s for s in found["skills"]}
+                        if action == "info" and query in entries:
+                            output(entries[query])
+                        elif action == "search" and query:
+                            hits = rank(query, ((n, s.get("description", "")) for n, s in entries.items()))
+                            output([entries[name] for name in hits[:20]] or "No matching skills.")
+                        else:
+                            print("Check the skill name. Use /skills, /skills info NAME or /skills search WORDS.")
+                        continue
                     names = [item["name"] + (" (project)" if item.get("origin") == "project" else "")
                              for item in found["skills"]]
                     print(terminal_text("\n".join(names)) or "No skills loaded. Add one with: novex skills add SOURCE")
@@ -772,6 +805,11 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     else:
                         print("User turns:", sum(m["role"] == "user" for m in snapshot["history"]))
                         print("Last model context (characters):", snapshot.get("context_characters", "unreported"))
+                        if report := snapshot.get("retrieval"):
+                            print(f"Tool schemas: {report.get('tools_sent', 0)}/{report.get('tools_available', 0)} "
+                                  f"({report.get('schema_characters', 0)} characters). "
+                                  f"Skill instructions: {report.get('skill_characters', 0)} characters. "
+                                  f"Wiki matches: {report.get('wiki_candidates', 0)}. See /context explain.")
                         usage = snapshot.get("usage")
                         if usage:
                             cost = f" · {money(usage['cost'])}" if usage.get("cost") is not None else ""
@@ -806,7 +844,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 if text == "/end":
                     observe(request(path + "/end", body))
                     break
-                if text in {"/approve", "/cancel"}:
+                if text in {"/approve", "/skip", "/cancel", "/reconcile"}:
                     decide(text[1:], path)
                 else:
                     if command in {"/ps", "/stop", "/clean"}:
@@ -825,16 +863,16 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         text = "Review this Git diff and report issues:\n" + diff
                     elif text.startswith("//"):
                         text = text[1:]
-                    elif text.startswith("/") and not text.startswith("/tool ") and command not in {"/repo", "/verify"}:
+                    elif text.startswith("/") and not text.startswith("/tool ") and command not in {"/repo", "/verify", "/wiki", "/knowledge"}:
                         print("Unknown command or arguments. Use /help, or // to send a literal slash.", file=sys.stderr)
                         continue
                     sid = path.rsplit("/", 1)[-1]
-                    if command in {"/tool", "/repo", "/verify"}:
+                    if command in {"/tool", "/repo", "/verify", "/wiki", "/knowledge"}:
                         payload = text
                     else:
                         payload = workspace.compose(sid, text)
                     body["text"] = payload
-                    if not command.startswith("/") or command.startswith("//"):
+                    if command == "/knowledge" or not command.startswith("/") or command.startswith("//"):
                         receipt = submit_chat_text(request, path, body)
                     else:
                         receipt = request(path + "/turns", body)

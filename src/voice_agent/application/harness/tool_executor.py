@@ -33,12 +33,20 @@ def repair_arguments(tool, arguments):
             continue
         if isinstance(decoded, list if expected == "array" else dict):
             repaired[key] = decoded
+    if tool.name == "delegate_research" and isinstance(repaired.get("objectives"), list):
+        items = properties.get("objectives", {}).get("items", {})
+        if items.get("type") == "object":
+            # Older clients send plain questions. Never infer a path grant from their text.
+            repaired["objectives"] = [{"objective": item} if isinstance(item, str) else item
+                                      for item in repaired["objectives"]]
     return repaired
 
 
 def resolve_tool(tools, call):
     tool = tools.get(call["tool"])
-    if not tool or tool.identity != call["identity"]:
+    if not tool or tool.identity != call["identity"] or tool.policy != call["policy"]:
         raise ValueError("Tool configuration changed. Submit a fresh request.")
+    if call.get("boundary", tool.boundary) != tool.boundary:
+        raise ValueError("Tool execution boundary changed. Submit a fresh request.")
     validate_call(tool, call["arguments"])
     return tool

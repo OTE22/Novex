@@ -9,3 +9,6 @@ config/
 .env
 .env.*
 !.env.example
+
+# Local evaluation evidence from live services
+/reports/verification/

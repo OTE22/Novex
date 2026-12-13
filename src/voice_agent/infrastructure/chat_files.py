@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 import stat
 
 from voice_agent.application.ports import Tool
+from voice_agent.home import novex_home
 from voice_agent.infrastructure.mcp.registry import DiscoveryUnavailable
 
 
@@ -63,6 +64,8 @@ def select_path(value):
         raise ValueError("The selected path is unavailable to the Novex service.") from None
     if (os.name == "nt" and len(path.drive) != 2) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
         raise ValueError("Choose a local directory or regular file.")
+    if path.is_relative_to(novex_home()):
+        raise ValueError("The Novex home contains private runtime data. Share a project folder instead.")
     return {"path": str(path), "kind": "folder" if stat.S_ISDIR(mode) else "file", "name": path.name or path.anchor}
 
 
@@ -125,7 +128,7 @@ def open_target(target, directory):
 
 
 class ChatFileRegistry:
-    """Adds paginated read-only tools scoped to one operator-selected file or folder in one session."""
+    """Scope reads and optional approval-gated Docker checks to the selection in one session."""
 
     select = staticmethod(select_path)
     instructions = staticmethod(project_instructions)
@@ -133,6 +136,19 @@ class ChatFileRegistry:
     verifier = None
     # The service's SkillManager; a shared folder's .novex/skills and .novex/settings.json shape its skill tools.
     skills = None
+    wiki_index = None
+    wiki = None
+    reviewed_sources = None
+
+    @classmethod
+    def verification_details(cls, arguments):
+        """Build the review card from operator configuration. Model arguments cannot set these flags."""
+        config = cls.verifier.config
+        check = arguments.get("check")
+        if bool(check) == bool(arguments.get("command")):
+            raise ValueError("Choose exactly one configured check or custom command.")
+        return {"image": config.image, "network": config.network, "setup": bool(config.setup or config.setup_files),
+                "command": config.commands[check] if check else arguments["command"]}
 
     def __init__(self, base, selection):
         self.base = base
@@ -144,19 +160,25 @@ class ChatFileRegistry:
         path = {"type": "string", "maxLength": 1024, "description": "Relative path. Use . for the selected item."}
         def tool(name, description, properties):
             schema = {"type": "object", "properties": {"path": path, **properties}, "additionalProperties": False}
-            return Tool(name, description, schema, "read", f"chat-files-v1:{identity}:{name}")
+            return Tool(name, description, schema, "read", f"chat-files-v1:{identity}:{name}", "checkout")
         self.tools = {"repo__read": tool("repo__read", "Read a UTF-8 text file from the user's shared selection. "
             "Pass next_offset from the previous result to continue.", {"offset": {"type": "integer", "minimum": 0}})}
         if self.is_folder:
             self.tools["repo__ls"] = tool("repo__ls", "List files and directories in the user's shared folder. "
                 "Pass next_after from the previous result to continue.", {"after": {"type": "string", "maxLength": 1024}})
+            if self.wiki_index is not None:
+                from voice_agent.infrastructure.project_wiki import ProjectWiki
+                self.wiki = ProjectWiki(self, self.wiki_index)
+                self.tools.update(self.wiki.tools(identity))
         if self.is_folder and self.verifier:
-            setup = sha256(self.verifier.config.model_dump_json().encode()).hexdigest()[:16]
+            config = self.verifier.config
+            setup = sha256(config.model_dump_json().encode()).hexdigest()[:16]
+            network = "enabled" if config.network else "disabled"
             self.tools["repo__verify"] = Tool("repo__verify", "Run a configured check (tests, lint, build) or a shell "
-                "command on a disposable copy of the shared folder inside an isolated container with no network and no "
-                "credentials. Optional edits and files change only the copy, so a fix can be tested before it is "
-                "proposed. The user's files never change. Returns passed, exit code and bounded output.",
-                self.verifier.schema(), "read", f"chat-files-v1:{identity}:repo__verify:{setup}")
+                f"command on a disposable Docker copy of the shared folder. Container network is {network}. "
+                "Optional edits and files change only the copy. Custom commands require approval. "
+                "Returns passed, exit code and bounded output.",
+                self.verifier.schema(), "confirm", f"chat-files-v2:{identity}:repo__verify:{setup}", "docker")
 
     def discover(self):
         try:
@@ -183,6 +205,9 @@ class ChatFileRegistry:
         return self.base.discover_call(name) if hasattr(self.base, "discover_call") else self.discover()
 
     def _target(self, path):
+        home = novex_home()
+        if self.root.is_relative_to(home):
+            raise ValueError("The Novex home is private.")
         if path in {".", ""} or (not self.is_folder and path == self.root.name):
             return self.root
         relative = path.replace("\\", "/")
@@ -191,7 +216,10 @@ class ChatFileRegistry:
                 or (os.name == "nt" and (":" in part or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()))
                 for part in parts)):
             raise ValueError("Use a relative path inside the shared selection.")
-        return self.root.joinpath(*parts)
+        target = self.root.joinpath(*parts)
+        if target.is_relative_to(home):
+            raise ValueError("The Novex home is private.")
+        return target
 
     def invoke(self, tool, arguments):
         if self._own(tool.name) and tool.name not in self.tools:
@@ -203,6 +231,13 @@ class ChatFileRegistry:
                 return {"error": str(exc)[:500]}
         if tool.name not in self.tools:
             return self.base.invoke(tool, arguments)
+        if self.wiki and tool.name.startswith("wiki__"):
+            if tool.name in {"wiki__propose", "wiki__promote"}:
+                try:
+                    return self.wiki.save(arguments, self.reviewed_sources, tool.name == "wiki__promote")
+                except ValueError as exc:
+                    return {"error": str(exc)[:300], "saved": False}
+            return self.wiki.invoke(tool.name, arguments)
         if tool.name == "repo__verify":
             from voice_agent.infrastructure.verification import VerifyRefused
             try:

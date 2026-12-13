@@ -4,7 +4,7 @@ import {Brain, Check, ChevronRight, Gauge, ShieldAlert, Sparkles, TerminalSquare
 import * as ws from "./workspace.js";
 
 const VERBS = {
-  repo__ls: "List", repo__read: "Read", repo__write: "Write", repo__edit: "Update", repo__shell: "Bash",
+  repo__ls: "List", repo__read: "Read", repo__write: "Write", repo__edit: "Update", repo__shell: "Host shell", repo__verify: "Verify in Docker",
   worker__ls: "List", worker__read: "Read", worker__write: "Write", worker__edit: "Update", worker__bash: "Bash",
   worker__run_python: "Python", delegate_research: "Task", web__web_search_exa: "Web search", web__web_fetch_exa: "Fetch"
 };
@@ -37,8 +37,10 @@ function detail(name, args) {
   if (name.endsWith("__ls")) return ".";
   return "";
 }
-function summary(result) {
+function summary(result, name) {
   if (!result) return "";
+  if (name === "delegate_research" && Array.isArray(result))
+    return result.filter(r => r && r.answer !== undefined).length + " of " + result.length + " helpers answered";
   if (result.error) return "Error: " + result.error;
   if (Array.isArray(result)) return result.length + " results";
   if (typeof result.exit_code === "number") return "exit " + result.exit_code + (result.timed_out ? " · timed out" : "");
@@ -70,7 +72,7 @@ export function timeline(history) {
   return rows;
 }
 
-export function ToolStep({row}) {
+export function ToolStep({row, helpers, findings}) {
   const [open, setOpen] = useState(false);
   const failed = row.result?.error || (typeof row.result?.exit_code === "number" && row.result.exit_code !== 0);
   const done = row.raw !== undefined;
@@ -81,10 +83,30 @@ export function ToolStep({row}) {
       <i className="step-dot"/><b>{VERBS[row.name] || row.name}</b>
       <span className="tool-detail">{detail(row.name, row.args)}</span>
       <ChevronRight size={14} className={open ? "chev open" : "chev"}/></button>
-    {done && <div className="tool-result"><span className="branch">⎿</span>{summary(row.result)}</div>}
+    {done && <div className="tool-result"><span className="branch">⎿</span>{summary(row.result, row.name)}</div>}
+    {row.name === "delegate_research" && <Helpers row={row} helpers={helpers} findings={findings}/>}
     {open && <pre className="tool-output">{(row.name.endsWith("__edit") && row.args ?
       diffText(row.args) : "") + (output ? String(output).slice(0, 6000) : JSON.stringify(row.args, null, 2))}</pre>}
   </div>;
+}
+// One line per delegated assistant: live from the session's helper rows, or from the finished result.
+const HELPER_MARK = {working: "…", done: "✓", failed: "✕", cancelled: "–"};
+function Helpers({row, helpers, findings}) {
+  const live = Object.values(helpers || {}).filter(h => h.call === row.id).sort((a, b) => a.index - b.index);
+  const rows = live.length ? live : Array.isArray(row.result) ? row.result.map((r, i) => ({index: i + 1,
+    status: r.error ? "failed" : "done", objective: r.objective, role: r.role, reads: r.reads, error: r.error,
+    proposed: Array.isArray(r.changes) ? r.changes.length : 0, shared: Array.isArray(r.shared) ? r.shared.length : 0})) : [];
+  if (!rows.length) return null;
+  const shared = (findings || []).filter(f => f.call === row.id);
+  return <><ul className="helpers" aria-label="Helpers">{rows.map(h => <li key={h.index} className={"helper " + h.status}>
+    <span className="helper-mark" aria-label={h.status}>{HELPER_MARK[h.status] || "·"}</span>
+    {h.role && <b>{h.role}</b>}<span className="helper-topic">{h.objective}</span>
+    <small>{[typeof h.reads === "number" ? h.reads + " reads" : "", h.tokens ? tokens(h.tokens) + " tokens" : "", h.proposed ? h.proposed + " change" + (h.proposed === 1 ? "" : "s") + " proposed" : "",
+      h.shared ? "shared " + h.shared + " finding" + (h.shared === 1 ? "" : "s") : "",
+      typeof h.seconds === "number" ? h.seconds.toFixed(1) + "s" : "", h.stopped ? "stopped at " + h.stopped + " limit" : "",
+      h.error || ""].filter(Boolean).join(" · ")}</small></li>)}</ul>
+    {shared.length > 0 && <ul className="findings" aria-label="Shared findings">{shared.map((f, i) =>
+      <li key={i}><b>{f.role || "helper " + f.helper}</b> {f.text}</li>)}</ul>}</>;
 }
 function diffText(args) {
   const old = String(args.old_text || "").split("\n").map(l => "- " + l);
@@ -129,20 +151,33 @@ export function ApprovalCard({session, onAction}) {
   const [busy, setBusy] = useState(false);
   const run = async fn => { if (busy) return; setBusy(true); try { await fn(); } catch (e) { ws.warn(e); } finally { setBusy(false); } };
   let body;
-  if (call.tool?.endsWith("__edit")) body = <pre className="diff">{String(args.old_text || "").split("\n").map((l, i) =>
+  const verify = call.verification;
+  if (call.knowledge_review) body = <pre>{JSON.stringify({request: args, review: call.knowledge_review}, null, 2)}</pre>;
+  else if (call.tool === "repo__verify") body = <>
+    {args.check && <p>Configured check <strong>{args.check}</strong></p>}
+    <pre className="command"><TerminalSquare size={14}/> {verify?.command || args.command}</pre>
+    {(args.edits || args.files) && <pre>{JSON.stringify({edits: args.edits, files: args.files}, null, 2)}</pre>}
+  </>;
+  else if (call.tool?.endsWith("__edit")) body = <pre className="diff">{String(args.old_text || "").split("\n").map((l, i) =>
     <span key={"o" + i} className="del">- {l}{"\n"}</span>)}{String(args.new_text || "").split("\n").map((l, i) =>
     <span key={"n" + i} className="add">+ {l}{"\n"}</span>)}</pre>;
   else if (call.tool?.endsWith("__write")) body = <pre className="diff">{String(args.text || "").split("\n").slice(0, 40).map((l, i) =>
     <span key={i} className="add">+ {l}{"\n"}</span>)}</pre>;
   else if (typeof args.command === "string") body = <pre className="command"><TerminalSquare size={14}/> {args.command}</pre>;
   else body = <pre>{JSON.stringify(args, null, 2)}</pre>;
-  const where = call.tool?.startsWith("repo__") ? "Runs on your computer, in the shared folder." :
+  const where = call.knowledge_review ? call.knowledge_review.destination : call.tool === "repo__verify" ?
+    `Runs on a disposable Docker copy with network ${verify?.network ? "on" : "off"}. ` +
+    (verify?.network || verify?.setup ? "Docker may pull " : "Requires a preloaded image ") +
+    (verify?.image || "the image") + "." + (verify?.setup ? " Image setup may use the network." : "") :
+    call.tool?.startsWith("repo__") ? "Runs on your computer, in the shared folder." :
     call.tool?.startsWith("worker__") ? "Runs in the isolated sandbox." :
     /^(browser|devtools)__/.test(call.tool || "") ? "Acts in the local test browser, which has its own empty profile." :
     "Acts through an external connector.";
   const upgrade = call.upgrade;
   return <div className="approval-card" role="group" aria-label="Approval request">
     <h3><ShieldAlert size={17}/>{VERBS[call.tool] || call.tool}<span>{args.path || ""}</span></h3>
+    {call.boundary && <p className="subtle">Execution boundary: {call.boundary}</p>}
+    {call.proposed_by && <p className="subtle">Proposed by {call.proposed_by}</p>}
     <div id="proposal">{body}</div>
     <p className="subtle">{where}</p>
     {session.remote_turn && <p className="subtle">This request came through your public address, so Novex asks
@@ -151,6 +186,7 @@ export function ApprovalCard({session, onAction}) {
       <button className="primary" aria-label="Approve action" disabled={busy} onClick={() => run(() => onAction("approve"))}><Check size={15}/>Yes</button>
       {upgrade && <button className="secondary" disabled={busy} onClick={() => run(() => ws.approveAndSwitch(session, upgrade))}>
         Yes, and {upgrade === "accept-edits" ? "accept edits from now on" : "switch to auto mode"}</button>}
+      <button className="secondary" disabled={busy} onClick={() => run(() => onAction("skip"))}>Skip this one</button>
       <button className="secondary" disabled={busy} onClick={() => run(() => onAction("cancel"))}><X size={15}/>No, tell Novex what to do</button>
     </div>
   </div>;

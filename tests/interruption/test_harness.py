@@ -53,3 +53,34 @@ def test_recovery_never_replays_ambiguous_external_write(tmp_path, provider):
     assert not restarted.dispatch_one()
     assert restarted.get("u", sid)["status"] == "uncertain"
     assert calls == [("write", "one")]
+
+
+def test_restart_requires_revision_bound_reconciliation_and_drops_queued_actions(tmp_path, provider):
+    from voice_agent.domain import Conflict
+    import pytest
+    endpoint, calls = provider
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps({"servers": {"x": {"url": endpoint, "tools": {"add_note": "confirm"}}}}))
+    h = build_harness(tmp_path, config)
+    try:
+        sid = h.start("u", "UTC", "start")["id"]
+        h.turn("u", sid, '/tool x__add_note {"text":"one"}', 0, "turn")
+        assert h.dispatch_one()
+        active = h.decide("u", sid, "approve", h.get("u", sid)["revision"], "approve")
+        active.update(status="executing", tool_batch={"remaining": [active["pending"]]})
+        assert h.store.advance("u", active, active["sequence"], "tool_started")
+        h.store.recover()
+        state = h.get("u", sid)
+        assert state["status"] == "uncertain" and "tool_batch" not in state
+        assert state["revision"] > active["revision"] and not h.dispatch_one()
+        with pytest.raises(Conflict, match="reconcile"):
+            h.turn("u", sid, "try again", state["revision"], "unsafe")
+        with pytest.raises(Conflict):
+            h.decide("u", sid, "reconcile", active["revision"], "stale")
+        reviewed = h.decide("u", sid, "reconcile", state["revision"], "checked")
+        assert reviewed == h.decide("u", sid, "reconcile", state["revision"], "checked")
+        assert reviewed["status"] == "done" and reviewed["pending"] is None and not h.dispatch_one()
+        assert h.turn("u", sid, "new task", reviewed["revision"], "next")["status"] == "queued"
+        assert calls == []
+    finally:
+        h.store.close()

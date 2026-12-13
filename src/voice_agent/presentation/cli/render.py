@@ -15,7 +15,7 @@ VERBS = {
     "worker__start_python": "Python job (sandbox)", "worker__cd": "Change folder (sandbox)",
     "worker__pwd": "Folder (sandbox)", "worker__diagnostics": "Diagnostics (sandbox)",
     "utility__calculate": "Calculate", "utility__date_time": "Time", "utility__json_lookup": "JSON lookup",
-    "delegate_research": "Delegate research",
+    "delegate_research": "Delegate research", "repo__verify": "Verify in Docker",
 }
 SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ASCII_SPINNER = ("-", "\\", "|", "/")
@@ -31,6 +31,106 @@ def tokens(count):
     if count < 1_000_000:
         return f"{count / 1000:.1f}k".replace(".0k", "k")
     return f"{count / 1_000_000:.1f}M".replace(".0M", "M")
+
+
+def knowledge_display(result):
+    """Show retrieval health and per-hit evidence without printing documents, vectors or user queries."""
+    action = result.get("action", "status")
+    lines = ["Knowledge · " + ("last model selection" if action == "explain" else action)]
+    for kind, label in (("skill", "Skills"), ("wiki", "Wiki")):
+        if kind not in result:
+            continue
+        group = result[kind]
+        stats = group["stats"]
+        mode = stats["mode"]
+        if stats.get("model"):
+            mode += " · " + stats["model"]
+        lines.append(f"{label} · {stats.get('available', 0)} available · {mode} · {stats.get('elapsed_ms', 0)} ms")
+        if stats.get("problem"):
+            lines.append("  " + stats["problem"])
+        elif stats.get("model"):
+            lines.append(f"  {stats['cached']} cached · {stats['embedded']} embedded · {stats['pending']} pending"
+                         f" · {stats['embedding_tokens']} embedding tokens")
+        for hit in group["matches"]:
+            reasons = ["exact name"] if hit.get("exact") else []
+            if hit["keyword_rank"]:
+                reasons.append(f"keyword rank {hit['keyword_rank']}")
+            if hit["similarity"] is not None:
+                reasons.append(f"cosine {hit['similarity']:.3f}")
+            lines.append("  " + hit["name"] + " · " + ", ".join(reasons))
+    if action == "explain" and len(lines) == 1:
+        lines.append("No model selection recorded yet.")
+    elif action == "search" and not result.get("compiled", {}).get("pages") and not any(
+            result.get(k, {}).get("matches") for k in ("skill", "wiki")):
+        lines.append("No matching skills or pages.")
+    if action in {"status", "rebuild"}:
+        lines.append("Use /knowledge search WORDS or /knowledge explain.")
+    return "\n".join(lines)
+
+
+def wiki_display(current):
+    """Render direct wiki results for a person while retaining structured JSON in the journal."""
+    raw = current.get("message") or ""
+    if not current.get("direct") or current["status"] != "done":
+        return raw
+    history = current.get("history", [])
+    calls = history[-2].get("tool_calls") if len(history) >= 2 else None
+    if not calls or not calls[0]["function"]["name"].startswith(("wiki__", "knowledge__")):
+        return raw
+    fn = calls[0]["function"]
+    try:
+        result = json.loads(raw)
+        args = json.loads(fn["arguments"])
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(result, dict) or not isinstance(args, dict):
+        return raw
+    if fn["name"] == "knowledge__inspect":
+        if "error" in result:
+            return "Knowledge · " + str(result["error"])
+        compiled = result.get("compiled")
+        extra = "\n" + (compiled.get("context") or json.dumps(compiled, ensure_ascii=False, indent=2)) if compiled else ""
+        return knowledge_display(result) + extra
+    if fn["name"].startswith("knowledge__"):
+        if "jobs" in result:
+            lines = [f"{r['job']} · {r['status']} · {r.get('metrics', {})} {r.get('failures', [])}" for r in result["jobs"]]
+            lines.extend(f"{e['job'][:8]} · {e['kind']} {e['metrics']}" for e in result.get("events", [])[:10])
+            if result.get("truncated"):
+                lines.append("Showing recent activity. Use /knowledge jobs ID for one job.")
+            return "\n".join(lines) or "No knowledge jobs."
+        return result.get("context") or json.dumps(result, ensure_ascii=False, indent=2)
+    if "error" in result:
+        return "Wiki · " + str(result["error"])
+    name = fn["name"]
+    if name == "wiki__search" and isinstance(result.get("pages"), list):
+        if not result["pages"]:
+            return "No matching wiki pages." if args.get("query") else "No wiki pages yet. Try /wiki learn after verified work."
+        lines = [f"Project wiki · {result['total']} matching pages", *("  " + p for p in result["pages"]),
+                 "Use /wiki read PAGE or /wiki links PAGE."]
+    elif name == "wiki__read" and "text" in result:
+        text = result["text"]
+        lines = [result["page"] + " · " + result["version"][:12]]
+        if result.get("stale"):
+            lines.append("Warning · Evidence changed or is unavailable. Recheck the source files.")
+        if text.startswith("<!-- novex-evidence ") and " -->" in text:
+            header, _, text = text.partition(" -->")
+            try:
+                sources = json.loads(header.removeprefix("<!-- novex-evidence "))["sources"]
+                lines.append("Sources · " + ", ".join(sources))
+            except (KeyError, TypeError, ValueError):
+                pass
+        lines.append(text.lstrip("\r\n"))
+    elif name == "wiki__links" and "backlinks" in result:
+        lines = ["Links · " + (", ".join(result["links"]) or "none"),
+                 "Backlinks · " + (", ".join(result["backlinks"]) or "none")]
+    elif name == "wiki__lint" and "issue_count" in result:
+        lines = [f"Wiki · {result['pages']} pages · {result['issue_count']} issues · {result['skipped']} skipped",
+                 *("  " + " · ".join(issue) for issue in result["issues"])]
+    else:
+        return raw
+    if result.get("next_offset") is not None:
+        lines.append("Continue with /tool " + name + " " + json.dumps({**args, "offset": result["next_offset"]}))
+    return "\n".join(lines)
 
 
 def money(value):
@@ -315,6 +415,23 @@ class Renderer:
             summary = f"Edited · {count} replacement{'s' if count != 1 else ''}"
         elif isinstance(result, dict) and result.get("written"):
             summary = f"Wrote {result.get('bytes', 0)} bytes"
+        elif name == "delegate_research" and isinstance(result, list):
+            done = sum(isinstance(row, dict) and "answer" in row for row in result)
+            summary = f"{done} of {len(result)} helpers answered"
+            lines = [lead + summary + self.paint(timing, "gray")]
+            for number, row in enumerate(result[:6], 1):
+                if not isinstance(row, dict):
+                    continue
+                role = f"{clean(str(row['role']))} · " if row.get("role") else ""
+                topic = " ".join(clean(str(row.get("objective", ""))).split())[:self.width() - 30]
+                changes = row.get("changes") if isinstance(row.get("changes"), list) else []
+                proposed = f" · {len(changes)} change{'s' if len(changes) != 1 else ''} proposed" if changes else ""
+                if isinstance(row.get("shared"), list) and row["shared"]:
+                    proposed += f" · shared {len(row['shared'])} finding{'s' if len(row['shared']) != 1 else ''}"
+                mark = (self.paint("failed: " + clean(str(row["error"]))[:80], "red") if row.get("error")
+                        else self.paint(f"{row.get('reads', 0)} reads{proposed}", "gray"))
+                lines.append(f"     {number}. {role}{topic} · {mark}")
+            return [self.fit(line) for line in lines]
         elif name == "delegate_research":
             summary = "Research complete"
         else:
@@ -353,7 +470,43 @@ class Renderer:
             if len(text) > width - 2:
                 text = text[:width - 3] + "…"
             lines.append(self.paint(side, "yellow") + self.paint(text, *styles))
-        if name.endswith("__edit"):
+        if call.get("boundary"):
+            row("Execution boundary: " + call["boundary"], "gray")
+        if isinstance(call.get("proposed_by"), str):
+            row(f"Proposed by {call['proposed_by']}", "gray")
+        if call.get("knowledge_review"):
+            review = json.dumps({"request": arguments, "review": call["knowledge_review"]}, ensure_ascii=False, indent=2)
+            for line in review.splitlines():
+                for start in range(0, len(line), max(1, width - 2)):
+                    row(line[start:start + width - 2])
+        elif name in {"wiki__propose", "wiki__promote"}:
+            if name == "wiki__promote":
+                label = "Share with ALL projects. Review for private data. Source " + arguments["page"]
+            else:
+                mode = "Replace" if arguments.get("version") else "Create"
+                scope = "team checkout" if arguments["page"].startswith("@team/") else "private project wiki"
+                label = f"{mode} in {scope} · {arguments['page']}"
+            sources = arguments.get("sources", [])
+            for line in [label, *arguments["text"].splitlines(), *(["Sources", *sources] if sources else [])]:
+                for start in range(0, max(len(line), 1), max(1, width - 2)):
+                    row(line[start:start + width - 2])
+        elif name == "repo__verify":
+            review = call.get("verification") or {}
+            network = "on" if review.get("network") else "off"
+            row(f"Disposable Docker copy, network {network}.", "gray")
+            image_policy = "Docker may pull it" if review.get("network") or review.get("setup") else "preloaded image only"
+            row("Image: " + review.get("image", "unknown") + " (" + image_policy + ").", "gray")
+            if review.get("setup"):
+                row("Image setup may run with network access.", "yellow")
+            if "check" in arguments:
+                row("Configured check: " + arguments["check"])
+            command = review.get("command") or arguments.get("command", "")
+            for line in ("$ " + command).splitlines():
+                for start in range(0, len(line), width - 2):
+                    row(line[start:start + width - 2], "bold")
+            for item in [*arguments.get("edits", []), *arguments.get("files", [])]:
+                row("Candidate change in copy: " + item["path"], "yellow")
+        elif name.endswith("__edit"):
             old = str(arguments.get("old_text", "")).splitlines() or [""]
             new = str(arguments.get("new_text", "")).splitlines() or [""]
             for line in old[:20]:
@@ -391,6 +544,7 @@ class Renderer:
         if always:
             label = "yes, and accept edits from now on" if always == "accept-edits" else "yes, and switch to auto mode"
             choices += self.paint("a", "cyan", "bold") + f" {label}  "
+        choices += self.paint("s", "yellow", "bold") + " skip this one  "
         lines.append(choices + self.paint("n", "red", "bold") + " no")
         return self.fit("\n".join(lines))
 

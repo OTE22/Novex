@@ -1,7 +1,7 @@
 """Validated operator configuration shared by the composition root and providers."""
 import os
 import re
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 
 from voice_agent import DEFAULT_AGENT_NAME
 from voice_agent.domain.entities.agent_task import DEFAULT_TOOL_STEPS
+from voice_agent.domain.knowledge.models import KnowledgeConfig
 
 
 def loopback_endpoint(value):
@@ -217,6 +218,17 @@ class ScheduleConfig(BaseModel):
         return value
 
 
+class HelperRole(BaseModel):
+    """A named role for delegated assistants: extra instructions, installed skills loaded whole into the assistant's
+    prompt, and optionally its own read limit. The model picks a role per objective; roles never grant tools."""
+
+    model_config = ConfigDict(extra="forbid")
+    instructions: str = Field(default="", max_length=4000)
+    skills: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]] = Field(
+        default_factory=list, max_length=4)
+    reads: int | None = Field(default=None, ge=1, le=20)
+
+
 class BudgetConfig(BaseModel):
     """Caps model use per session or per request; the harness pauses before a call that would go past a cap."""
 
@@ -231,9 +243,11 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     name: str = Field(default=DEFAULT_AGENT_NAME, min_length=1, max_length=64)
+    knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     max_tool_steps: int = Field(default=DEFAULT_TOOL_STEPS, ge=1, le=256)
     # Characters of history sent to the model each step. Raise it for long coding turns on large-context models.
     context_characters: int = Field(default=32000, ge=8000, le=2000000)
+    context_tools: int = Field(default=24, ge=16, le=512)
     servers: dict[str, ServerConfig] = Field(default_factory=dict)
     everyday_tools: bool = Field(default_factory=lambda: os.environ.get("VOICE_AGENT_EVERYDAY_TOOLS") == "1")
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
@@ -243,9 +257,18 @@ class AgentConfig(BaseModel):
     skills_dir: str | None = None
     # Also load the skills in the Novex home (NOVEX_HOME or ~/.novex/skills), shared by every project.
     user_skills: bool = True
+    # Opt in at the operator profile, never through project settings.
+    embedding_model: Literal["nomic-embed-text", "embeddinggemma"] | None = None
+    embedding_threshold: float = Field(default=0.60, ge=0, le=1, allow_inf_nan=False)
     delegation: bool = False
     # Tool reads each delegated assistant may use before it must answer.
-    delegation_reads: int = Field(default=1, ge=1, le=8)
+    delegation_reads: int = Field(default=1, ge=1, le=20)
+    # Assistants one delegation may run at once, and each one's time and token limits (checked between steps).
+    delegation_helpers: int = Field(default=3, ge=1, le=6)
+    delegation_seconds: int = Field(default=300, ge=10, le=3600)
+    delegation_tokens: int | None = Field(default=None, ge=1000, le=2000000)
+    delegation_roles: dict[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")], HelperRole] = Field(
+        default_factory=dict, max_length=16)
     chat_file_browsing: bool = False
     chat_file_editing: bool = False
     # Folder every new operator session starts with shared; relative paths start at the profile's folder.

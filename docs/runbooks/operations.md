@@ -10,7 +10,7 @@ A connected service account in a chat client does not automatically supply crede
 - `skills_dir` is relative to the JSON configuration file. Install only operator-reviewed instructions. `delegation` enables bounded read-only child work. `retention_days` purges expired completed or idle session histories and receipts hourly. Linked chat sessions and uncertain writes remain available for reconciliation. Preferences remain until explicitly deleted. Configure backup, trace and external-provider retention separately.
 - Set `opik_endpoint` to the full Opik traces batch URL, for example `http://127.0.0.1:5173/api/v1/private/traces/batch`. The exporter sends model-call and tool spans to the sibling `spans/batch` endpoint using the same credentials. Optionally configure `OPIK_API_KEY` and `OPIK_WORKSPACE`. `opik_content: true` adds bounded, redacted prompts, answers, tool arguments and results; enable it only for an Opik you control. While Opik is unreachable the exporter logs one warning, holds the batch and retries with backoff up to 30 seconds, then logs when it delivers; records are dropped only when the 4,096-record queue overflows, Opik rejects them with a 4xx status, or the service stops during an outage.
 
-To test a local Docker Opik instance, run `uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --config examples/opik-local.json --baseline evals/regression/baseline.json --output .voice-agent/evaluations/opik-docker-smoke.json`. Check `opik_export_complete` in the report. In **Novex → Logs**, select **Traces** for individual tool events and evaluation cases. **Threads** groups runtime events by session. Runtime events carry the `runtime` tag and session thread ID. Evaluation cases carry the `regression` tag and dataset fingerprint. The project defaults to the agent profile name. Set the same `opik_project` in both profiles to override it. Earlier runs are still available under `voice-agent` and `voice-agent-evaluations`.
+To test a local Docker Opik instance, run `uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --config examples/opik-local.json --baseline evals/regression/baseline.json --output "$HOME/.novex/evaluations/opik-docker-smoke.json"`. Check `opik_export_complete` in the report. In **Novex → Logs**, select **Traces** for individual tool events and evaluation cases. **Threads** groups runtime events by session. Runtime events carry the `runtime` tag and session thread ID. Evaluation cases carry the `regression` tag and dataset fingerprint. The project defaults to the agent profile name. Set the same `opik_project` in both profiles to override it. Earlier runs are still available under `voice-agent` and `voice-agent-evaluations`.
 
 Open **Novex → Logs → Spans** to see tool invocations by name. They appear under the parent **Novex turn** trace. A proposal awaiting approval appears in **Traces**. Its tool span begins when the harness dispatches it. Delegated reads appear under the delegation span. The exporter records an argument count, timing, outcome and available counters such as characters read or process exit code. File contents, command text and stdout stay out of the exported span.
 
@@ -40,9 +40,31 @@ File checkpoints live in `<data>/checkpoints/<session>/` and are deleted with th
 
 Local MCP servers with `command` start on first use, one process each, in `<data>/mcp/<server>/`, with only a minimal environment plus the server's `env`. A call that times out or fails stops the process; the next call starts a new one. Stopping the service stops them. Pin each package version, as the example does, and download it once with `npx -y PACKAGE@VERSION --version` before the first call so it does not count against `tool_timeout_seconds`.
 
+## Local retrieval
+
+Use `/knowledge status` from a local operator session. Keyword mode without a model is the default for an unconfigured profile. Set `embedding_model` to `nomic-embed-text` or `embeddinggemma` in the operator profile, and restart the service. The default minimum cosine similarity is 0.60. Check `ollama list` and the local listener on port 11434 if the model is unavailable. Novex never starts a download. A provider error backs off for ten seconds. An explicit status or rebuild retries immediately.
+
+The index uses skill descriptions and up to four 1,200-character passages per page. FTS5 covers the complete eligible wiki. Ordinary queries process at most 32 missing vectors per catalog within a four-second inference budget. The explicit rebuild has a sixty-second budget per catalog. Check pending counts afterward. Subsequent searches fill missing entries. The cache keeps up to 24,000 rows. Changed, removed and hidden documents are excluded by constructing candidates from the current view at query time. Older unreferenced vectors can remain until eviction.
+
+If SQLite is damaged, stop the service, move only `memory/knowledge.sqlite3` and any of its SQLite sidecars together to a private backup directory and restart. Run `/knowledge rebuild`. The cache is derived from existing files. Keep the separate session journal and credential store intact.
+
+Opik model spans record numeric retrieval fields with `skill_` or `wiki_` prefixes, including `semantic_selected`, `keyword_hits`, `embedded`, `cached`, `fallback`, `embedding_tokens` and `elapsed_ms`. Embedding tokens are separate from billed chat usage. Retrieval metadata omits text and vectors. Existing `opik_content` settings govern message and tool content.
+
+## Home migration
+
+Use the same Windows account that saved the provider keys. DPAPI protects them for that account. Start with a trusted checkout. A profile can launch programs and access its configured workspace.
+
+1. Run `novex migrate-home PATH` to preview. The importer expects the checkout's `.env`, `.voice-agent/harness.sqlite3` and any profile referenced by `VOICE_AGENT_CONFIG`. Inspect conflicts before continuing. The preview makes no copies. Keep an existing home with conflicting data intact, or choose a separate `NOVEX_HOME`.
+2. Allow pending turns, decisions and sandbox jobs to finish. Stop the old service and worker. Keep API-only processes and other writers stopped during migration.
+3. Run `novex migrate-home PATH --apply`. The importer acquires both dispatcher leases where applicable, copies committed SQLite data using the backup API, checks integrity and table counts and verifies ordinary copies by digest. It publishes files using exclusive hard links within the home volume, with the service token last. A volume supporting hard links is required. No previous settings are overwritten. If interrupted, inspect partially published files before retrying.
+4. Review `~/.novex/config.json`. Workspace and profile skill directories have been rebased to absolute paths. Inspect any custom program arguments that rely on the old working directory. Start the worker and service using their ordinary commands. Confirm `novex list`, `novex skills`, `novex home PATH` and `/wiki lint`. Check the model and existing session history.
+5. Retain a private, access-controlled backup outside the workspace. The importer leaves the original files intact. Move retired runtime files, credentials and any migrated private wiki out of the repository once verified. An old project wiki left in place acts as a team override. Keep optional team skills and settings in the checkout.
+
+For rollback, stop the new service and worker first. Preserve any new session activity. Restore the old paths from the backup and use the prior release and its original launch command. The importer does not merge diverged journals.
+
 ## Novex home, installation and skills
 
-An installed Novex (no source checkout) keeps everything in `NOVEX_HOME`, default `~/.novex`: `.env`, `config.json`, `data/` (sessions, service log) and `skills/`. `novex init` creates them without overwriting anything. `novex web` and `novex` start the background service from there with `--data ~/.novex/data` and `VOICE_AGENT_CONFIG=~/.novex/config.json`. A source checkout keeps using its own `.env` and `.voice-agent`.
+Installed and source clients use `NOVEX_HOME`, default `~/.novex`. Run `novex home` for the selected checkout. The local operator owns the home. Keep it outside all projects and restrict its permissions. The CLI reads its token and profile from there. The launcher keeps the service log in `logs/service.log`, and `novex serve` defaults to `data/harness.sqlite3`. A custom data directory retains its separate provider-keys, sessions and evaluations subfolders.
 
 Skills load from the profile's `skills_dir` and from `~/.novex/skills` unless the profile sets `"user_skills": false`. Install skills only with `novex skills add <folder|GitHub URL>`; it needs NVIDIA SkillSpector on `PATH` (`uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git`) and refuses everything without it. Scores 0-20 install; 21-50 need `--accept-caution`; above 50 never install; incomplete scans are refused. Each installed skill keeps its report summary in `.skillspector.json`. To audit the installed set again, run `skillspector scan ~/.novex/skills --recursive --max-skills 500 --no-llm`.
 
@@ -124,36 +146,54 @@ The tool and conversation datasets expect a dedicated fixture that advertises th
 Browser and coding datasets measure the configured model, prompts and skills. They need `--live` and the operator profile; the runner approves nothing, so only each case's permission mode grants actions:
 
 ```sh
-uv run --frozen --env-file .env python -m voice_agent.evaluation evals/agent/browser.json --config config/novex-local.json --live --output reports/browser.json
-uv run --frozen --env-file .env python -m voice_agent.evaluation evals/agent/coding.json --config config/novex-local.json --live --output reports/coding.json
+uv run --frozen --env-file "$HOME/.novex/.env" python -m voice_agent.evaluation evals/agent/browser.json --config "$HOME/.novex/config.json" --live --output reports/browser.json
+uv run --frozen --env-file "$HOME/.novex/.env" python -m voice_agent.evaluation evals/agent/coding.json --config "$HOME/.novex/config.json" --live --check-image python:3.12-slim --output reports/coding.json
 ```
 
-Keep a passing report as the baseline and pass it with `--baseline` after a change to see `regressions`. Coding checks run the model-edited copy on the host with a minimal environment and a 120-second limit; protected files listed in `restore` are reset from the fixture first.
+Keep a passing report as the baseline and pass it with `--baseline` after a change to see `regressions`. Preload `python:3.12-slim` for the example. The runner restores protected files from the fixture and runs the check in a separate Docker copy with networking disabled and a 120-second limit. It never retries on the host if Docker fails. Only grant `--allow-host-check` for trusted code. With neither option the CLI rejects a workspace check before contacting the provider.
 
 Schedules (`schedules` in the profile) start only in the process that holds the dispatcher lease, checking every 30 seconds. Each step's command ID comes from the schedule name and its UTC slot, so a restart within the hour replays the stored steps. A slot missed by more than an hour is skipped and the next one runs. Check `novex features` for the configured schedules and the sidebar or Opik for each run.
 
 ### Verify approval and Python execution
 
-Start the Docker worker in one terminal with a preloaded image. The following PowerShell example uses the same image as the Windows verification script.
+Preload the default worker image with `docker pull python:3.13-alpine` or the verification image with `docker pull python:3.12-slim`. Start the Docker worker in one terminal. The following PowerShell example uses the same image as the Windows verification script.
 
 ```powershell
 $env:VOICE_AGENT_SANDBOX_IMAGE = "python:3.12-slim"
 uv run --frozen python -m voice_agent.infrastructure.sandbox_server --backend docker --port 8766
 ```
 
+Keep the worker running while using Novex. Starting the local Novex service alone does not start the worker. If `worker__run_python` or `worker__bash` is missing, check port 8766, the workspace setting and the configured tool policies. After the worker starts, allow up to 30 seconds for the service to refresh its tool list.
+
 Run the three gate cases from another terminal. The first leaves the proposal pending, the second cancels it, and the third approves the exact arithmetic probe. Only the third should start a job.
 
 ```powershell
-uv run --frozen python -m voice_agent.evaluation evals/regression/sandbox.json --sandbox-check --config examples/sandbox-evaluation.json --baseline evals/regression/sandbox-baseline.json --output .voice-agent/evaluations/sandbox-gate.json
+uv run --frozen python -m voice_agent.evaluation evals/regression/sandbox.json --sandbox-check --config examples/sandbox-evaluation.json --baseline evals/regression/sandbox-baseline.json --output ~/.novex/evaluations/sandbox-gate.json
 ```
 
-For a model-selected call, copy the evaluation profile, add your configured `model`, and run the same command with `evals/tool_accuracy/sandbox_model.json`. Provide the model credential through its environment variable or use `uv run --env-file .env`. A different proposed program stays pending and fails the case. The opt-in is limited to the loopback `worker__run_python` connector with a confirmation grant and the exact source `print(sum(range(1, 11)))`. Interactive sessions use their normal approval controls.
+For a model-selected call, copy the evaluation profile, add your configured `model`, and run the same command with `evals/tool_accuracy/sandbox_model.json`. Provide the model credential through its environment variable or use `uv run --env-file "$HOME/.novex/.env"`. A different proposed program stays pending and fails the case. The opt-in is limited to the loopback `worker__run_python` connector with a confirmation grant and the exact source `print(sum(range(1, 11)))`. Interactive sessions use their normal approval controls.
 
-The execution check follows the same call ID from proposal through approval, dispatch and completion. It requires a finished worker result, exit code 0 and the exact output `55\n`. The report includes the case checks, job counts, session ID and verified output. The evaluation database is disposable. Reports written under `.voice-agent/evaluations` appear under **Activity → Evaluations**. To publish case scores to self-hosted Opik, set `opik_endpoint` in the evaluation profile to the batch trace URL from the Opik example. The report records delivery separately from the case score. CI runs on pushes and pull requests. Chat turns do not automatically launch the regression suite. [Opik example](../../examples/opik-local.json)
+The execution check follows the same call ID from proposal through approval, dispatch and completion. It requires a finished worker result, exit code 0 and the exact output `55\n`. The report includes the case checks, job counts, session ID and verified output. The evaluation database is disposable. Reports written under `~/.novex/evaluations` appear under **Activity → Evaluations**. To publish case scores to self-hosted Opik, set `opik_endpoint` in the evaluation profile to the batch trace URL from the Opik example. The report records delivery separately from the case score. CI runs on pushes and pull requests. Chat turns do not automatically launch the regression suite. [Opik example](../../examples/opik-local.json)
+
+### Check the hosted Modal worker
+
+This optional test needs a Modal account and may consume workspace credits. Sign in once from a local terminal. The test uses a temporary loopback worker and sends only the fixed arithmetic program to Modal after approval. The pending and cancelled cases must start zero jobs.
+
+```powershell
+uv run --frozen --extra modal python -m modal token new
+$env:HARNESS_TEST_MODAL = "1"
+try {
+    uv run --frozen --extra modal pytest -q tests/contract/test_modal.py
+} finally {
+    Remove-Item Env:HARNESS_TEST_MODAL -ErrorAction SilentlyContinue
+}
+```
+
+The other Modal tests use a simulated SDK. They cover cleanup and workspace transfer even without credentials.
 
 For the container with optional provider SDKs, add `-f deploy/compose.providers.yaml` to the Compose invocation. Its build uses the hash-locked dependency export under `deploy/`.
 
-The sandbox worker keeps its last 64 completed job results in a local SQLite journal under `.voice-agent/sandbox`. Select a persistent directory with `--data`. A job that was in flight at process loss is reported as uncertain after restart. Recover its outcome at the worker or provider before submitting it again.
+The sandbox worker keeps its last 64 completed job results in a local SQLite journal under `~/.novex/data/sandbox`. Select a persistent directory with `--data`. A job that was in flight at process loss is reported as uncertain after restart. Recover its outcome at the worker or provider before submitting it again.
 
 ## Bash workspaces
 
@@ -180,3 +220,40 @@ The Docker and Podman launchers allow 60 seconds on the host for container start
 A signed WhatsApp correction appeared in the existing API session once under repeated delivery. The integrated worker regression confirmed an approved request traversed MCP, executed in Docker and returned 42. An earlier standalone smoke attempt produced an uncertain outcome. Its nested transport cause was unavailable. A fresh run completed successfully. The harness now logs nested exception types without request contents.
 
 The optional Linux provider image also built from the pinned dependency hashes. It loaded the native media libraries and Modal SDK, exposed WebRTC capability and handled a signed Twilio fixture callback with networking disabled and a read-only root filesystem.
+
+## Verify the approval and team workflow locally
+
+Run the following from the checkout. The Docker checks require a running engine and a local `python:3.12-slim` image. The Opik check writes a synthetic metadata-only turn to the local `Novex` project on port 5173 and reads back each span by ID. It does not use your model provider.
+
+```powershell
+$env:HARNESS_TEST_DOCKER = "1"
+$env:HARNESS_TEST_OPIK = "1"
+.\scripts\verify-local.ps1
+uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --baseline evals/regression/baseline.json --config examples/opik-local.json
+```
+
+A passing offline report contains no regressions and sets `opik_export_complete` to true when the local endpoint acknowledges delivery. The two baseline cases expect controlled failures. For a provider-backed run, use a separate team profile as described in the [evaluation instructions](../../README.md). Configure the named `test` check as `python check_team.py` without setup or container networking. The evaluation runner stops at approval requests. Only a matching, successful verification can satisfy `helpers.final_check`.
+
+To review command execution interactively, share a folder and choose `/mode manual`. Request `/tool repo__verify {"command":"pwd"}`. Check the Docker image, resolved command and network setting before approving or skipping. A host shell request uses `repo__shell` and runs with the service account's access. Keep untrusted projects on the disposable Docker path.
+
+## Phase 2 verification
+
+Run `uv run --frozen pytest -q` first. On Windows, `.\scripts\verify-local.ps1` uses temporary PostgreSQL and Redis containers and local Chrome. Set `HARNESS_TEST_BROWSER_MCP=1`, `HARNESS_TEST_DOCKER=1` and `HARNESS_TEST_OPIK=1` to include the two browser servers, real Docker checks and local Opik.
+
+For live regression runs, preload `python:3.13-alpine` and `python:3.12-slim`, start the loopback Docker worker on 8766, and configure the primary model with an environment credential. Install Chrome and cache the pinned server once with `npx -y @playwright/mcp@0.0.87 --help`. The browser fixture uses `npx --offline`, an isolated browser and the loopback host. The runner creates temporary profiles and stores reports outside the checkout under test. It does not import fallback models, shared folders, channels, scheduled work, user skills or additional MCP servers. The coding grader runs separately in Docker with networking disabled. Live model requests may cost money.
+
+```powershell
+uv run --frozen --env-file "$HOME/.novex/.env" python scripts/verify-live.py --config "$HOME/.novex/config.json" --live --require-opik --output-dir reports/verification/candidate
+$reports = Get-ChildItem reports/verification/candidate -Filter '*.json' | Select-Object -ExpandProperty FullName
+uv run --frozen --env-file "$HOME/.novex/.env" python scripts/check-opik.py --config "$HOME/.novex/config.json" $reports
+```
+
+Choose a new output directory for each run. Use `--baseline-dir` to compare against another directory with the same dataset versions. The runner exits nonzero for a failing case or required delivery failure. The readback command separately checks that each score links to the completed turn in the configured project. It compares model usage, helper parents, tool names and approval call IDs with the session report. It exits nonzero for missing evidence. Only metadata is exported by the CLI evaluator.
+
+### Recovery and permission review
+
+After a restart, an interrupted read can resume. For an interrupted action, inspect the pending tool and its original arguments. Check the actual file, worker journal or provider before using `/reconcile`, the review button, or `novex reconcile SESSION --revision N --command-id ID`. Acknowledgment never retries the action. Submit any subsequent work as a new request. Changing modes can revoke a queued standing permission. Any changed file or connector identity needs a fresh proposal.
+
+### Distribution
+
+Build with `uv build --wheel`. Run `uv run --frozen python scripts/check-wheel.py PATH_TO_WHEEL --previous PATH_TO_PREVIOUS_WHEEL` on each platform. This installs both local wheels in order into a temporary uv tool directory. It verifies CLI startup, bundled skills and retention of the token, profile and a locally edited skill. Without `--previous` it exercises a reinstall. The installers accept `NOVEX_SOURCE` for a pinned wheel or revision, and discover the executable using `uv tool dir --bin`. A running service keeps its loaded code until it restarts.

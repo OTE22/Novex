@@ -3,10 +3,11 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
+from voice_agent.home import novex_home
 
 
 def settings(group, name=None, value=None, *, remove=False):
-    directory = Path(os.environ.get("VOICE_AGENT_CLIENT_DATA") or Path.home() / ".voice-agent-client")
+    directory = Path(os.environ.get("VOICE_AGENT_CLIENT_DATA") or novex_home() / "memory")
     path = directory / "terminal.sqlite3"
     if value is None and not remove and not path.exists():
         return {}

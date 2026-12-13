@@ -138,5 +138,5 @@
       ]
     }
   },
-  "skills_dir": "../skills"
+  "skills_dir": "../src/voice_agent/_skills"
 }

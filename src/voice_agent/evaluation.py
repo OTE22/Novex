@@ -12,6 +12,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from voice_agent.application.artifacts import IMAGE_NAME, tool_payload
 from voice_agent.application.harness.permission_modes import MODES
 from voice_agent.application.replay import journal
 from voice_agent.bootstrap import build_agent
-from voice_agent.config import AgentConfig, loopback_endpoint
+from voice_agent.config import AgentConfig, VerifyConfig, loopback_endpoint
 
 
 SANDBOX_TOOL = "worker__run_python"
@@ -35,6 +36,12 @@ OUTPUT_TAIL = 2000
 # Modes under which the session itself may run actions; only a --live run may grant them.
 ACTING_MODES = {"accept-edits", "auto"}
 LIVE_FIELDS = ("fixture", "workspace", "check")
+# A case stops being dispatched after this many seconds; a case may set its own "seconds" up to the maximum.
+CASE_SECONDS = 600
+MAX_CASE_SECONDS = 3600
+HELPER_CHECKS = {"min": int, "proposed": bool, "shared": bool, "final_check": bool}
+FINAL_CHECK = "final check of the helpers' combined changes"
+ERROR_CHARS = 300
 
 
 def strings(value):
@@ -83,6 +90,87 @@ def validate_cases(cases, sandbox_check, live=False, base=Path(".")):
             raise ValueError(f"{name}: restore lists workspace files to reset before the check.")
         if "sandbox" in case and (not sandbox_check or case["sandbox"] not in ("pending", "cancel", "approve")):
             raise ValueError("Sandbox cases require --sandbox-check and a pending, cancel or approve expectation.")
+        if "seconds" in case and (type(case["seconds"]) is not int or not 1 <= case["seconds"] <= MAX_CASE_SECONDS):
+            raise ValueError(f"{name}: seconds must be a whole number from 1 to {MAX_CASE_SECONDS}.")
+        if "helpers" in case:
+            team = case["helpers"]
+            if (not isinstance(team, dict) or not team or set(team) - set(HELPER_CHECKS)
+                    or any(type(team[key]) is not kind for key, kind in HELPER_CHECKS.items() if key in team)
+                    or not 1 <= team.get("min", 1) <= 6):
+                raise ValueError(f"{name}: helpers may set min (1-6) and proposed, shared, final_check (true or false).")
+            if (team.get("proposed") or team.get("final_check")) and "workspace" not in case:
+                raise ValueError(f"{name}: helpers propose changes and run checks only in a workspace case.")
+
+
+def grade_helpers(state, events, expected):
+    """Grade teamwork from the session: how many helpers answered, whether they shared findings, whether their
+    proposals were queued as approval-gated changes and whether the final check completed successfully.
+    A pending, skipped or failed check cannot prove the combined result. Evidence contains no file content."""
+    rows = list((state.get("helpers") or {}).values())
+    queued = {}
+    for event in events:
+        pending = event["state"].get("pending")
+        if event["kind"] in {"tool_requested", "tool_started"} and isinstance(pending, dict):
+            if isinstance(pending.get("proposed_by"), str) and pending.get("id"):
+                queued.setdefault(pending["id"], pending)
+    changes = [call for call in queued.values() if call["proposed_by"].startswith("helper ")]
+    checks = [call for call in queued.values() if call["proposed_by"] == FINAL_CHECK and call["tool"] == "repo__verify"]
+    completed = {result["id"]: result["passed"] for event in events if event["kind"] == "tool_completed"
+                 and (result := event["state"].get("last_verification"))}
+    passed = bool(checks) and all(completed.get(call["id"]) is True for call in checks)
+    # Tie credit to distinct helpers in the same delegation. Two proposals or findings from
+    # one helper cannot stand in for a second helper. Names and role labels are display only.
+    answered = {(row.get("call"), row.get("index")) for row in rows if row.get("status") == "done"}
+    authors = {(call.get("delegation_id"), call.get("helper_index")) for call in changes} & answered
+    reporters = {(item.get("call"), item.get("helper")) for item in state.get("findings") or []} & answered
+    evidence = {"count": len(rows), "answered": len(answered),
+                "assigned_helpers": sum(row.get("assigned") is True for row in rows),
+                "queued_helpers": len(authors), "sharing_helpers": len(reporters),
+                "failed": sum(row.get("status") == "failed" for row in rows),
+                "proposals": sum(row.get("proposed", 0) for row in rows if type(row.get("proposed")) is int),
+                "proposing_helpers": sum(type(row.get("proposed")) is int and row["proposed"] > 0 for row in rows),
+                "findings": len(state.get("findings") or []), "changes_queued": len(changes),
+                "final_check": checks[-1]["arguments"].get("check") if checks else None,
+                "final_check_passed": passed}
+    stopped = sorted({row["stopped"] for row in rows if isinstance(row.get("stopped"), str)})
+    if stopped:
+        evidence["stopped"] = stopped
+    seconds = [row["seconds"] for row in rows if isinstance(row.get("seconds"), (int, float))]
+    if seconds:
+        evidence["slowest_seconds"] = round(max(seconds), 1)
+    minimum = expected.get("min", 1)
+
+    def teams(members):
+        counts = {}
+        for call_id, _ in members:
+            counts[call_id] = counts.get(call_id, 0) + 1
+        return {call_id for call_id, count in counts.items() if count >= minimum}
+
+    eligible = answered
+    graded = {"min": bool(teams(eligible))}
+    for key, contributors, seen in (("proposed", authors, changes), ("shared", reporters, evidence["findings"])):
+        if expected.get(key) is True:
+            eligible = eligible & contributors
+            graded[key] = bool(teams(eligible))
+        elif expected.get(key) is False:
+            graded[key] = not seen
+    if "final_check" in expected:
+        verified = {call.get("delegation_id") for call in checks}
+        graded["final_check"] = (passed and bool(teams(eligible) & verified)) if expected["final_check"] else not checks
+    return all(graded.values()), {**evidence, "checks": graded}
+
+
+def usage_evidence(state):
+    """The session's model use for the report: calls (helpers' included), tokens and, when priced, the cost."""
+    usage = state.get("usage") or {}
+    evidence = {field: usage.get(field, 0) for field in ("calls", "input", "output")}
+    if usage.get("helper_calls"):
+        evidence["helper_calls"] = usage["helper_calls"]
+    if isinstance(usage.get("cost"), (int, float)):
+        evidence["cost_usd"] = round(usage["cost"], 6)
+    if usage.get("unpriced_calls"):
+        evidence["unpriced_calls"] = usage["unpriced_calls"]
+    return evidence
 
 
 def validate_grants(config, sandbox_check, live=False):
@@ -186,13 +274,33 @@ def check_environment():
     return {name: os.environ[name] for name in keep if name in os.environ} | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def run_check(case, source, copy):
-    """Reset protected files from the fixture, then run the case's check command in the workspace copy."""
+def grading_config(case, image):
+    """Turn a trusted dataset's argument list into one named, network-disabled Docker check."""
+    command = shlex.join(["python" if part == "{python}" else part for part in case["check"]])
+    return VerifyConfig(image=image, commands={"grade": command}, timeout_seconds=CHECK_SECONDS)
+
+
+def run_check(case, source, copy, check_image=None):
+    """Restore the fixture tests and grade the edited copy in the selected environment.
+
+    A Docker grader is independent of tools the model can request. There is no host fallback when
+    that grader is selected, including when the engine is unavailable or the check times out.
+    """
     for name in case.get("restore", []):
         original = (source / name).resolve()
-        if not original.is_relative_to(source) or not original.is_file():
+        target = copy / name
+        if (not original.is_relative_to(source) or not original.is_file()
+                or not target.resolve().is_relative_to(copy.resolve()) or target.is_symlink()):
             return False, {"error": f"Cannot restore {name}."}
-        shutil.copyfile(original, copy / name)
+        shutil.copyfile(original, target)
+    if check_image is not None:
+        from voice_agent.infrastructure.verification import DockerVerifier
+        with TemporaryDirectory() as scratch:
+            grader = DockerVerifier(grading_config(case, check_image), Path(scratch))
+            result = grader.run(copy, {"check": "grade"})
+        return result["passed"], {"environment": "docker", "exit_code": result.get("exit_code"),
+            "output": result.get("output", "")[-OUTPUT_TAIL:], "sandbox": result.get("sandbox"),
+            "timed_out": result.get("timed_out", False)}
     command = [sys.executable if part == "{python}" else part for part in case["check"]]
     try:
         done = subprocess.run(command, cwd=copy, env=check_environment(), capture_output=True, text=True,
@@ -217,7 +325,8 @@ def prepare(harness, stack, case, base):
     sid, copy = state["id"], None
     if "workspace" in case:
         source = fixture_dir(base, case["workspace"])
-        copy = Path(stack.enter_context(TemporaryDirectory())) / source.name
+        # On Windows a check's process can hold a file briefly; cleanup must not fail the case.
+        copy = Path(stack.enter_context(TemporaryDirectory(ignore_cleanup_errors=True))) / source.name
         shutil.copytree(source, copy)
         state = harness.share_repository(owner, sid, str(copy), state["revision"], uuid4().hex)
         prompt = prompt.replace("{workspace}", str(copy))
@@ -227,73 +336,115 @@ def prepare(harness, stack, case, base):
     return owner, sid, copy
 
 
-def run_cases(cases, harness, *, sandbox_check=False, live=False, base=Path(".")):
+def validate_grading(cases, live, check_image):
+    """Reject an invalid grading image before the first external model call."""
+    if check_image is None:
+        return
+    if not live or not any("check" in case for case in cases):
+        raise ValueError("--check-image requires --live and a dataset with workspace checks.")
+    for case in cases:
+        if "check" in case:
+            grading_config(case, check_image)
+
+
+def run_cases(cases, harness, *, sandbox_check=False, live=False, base=Path("."), check_image=None):
+    """Run every case and grade it. A case that raises is reported as failed with its error type, so one
+    broken case or provider outage never loses the other cases' results."""
     validate_cases(cases, sandbox_check, live, base)
+    validate_grading(cases, live, check_image)
     scores = []
     for case in cases:
         start = monotonic()
-        with ExitStack() as stack:
-            owner, sid, copy = prepare(harness, stack, case, base)
-            state = harness.get(owner, sid)
-            expectation = case.get("sandbox")
-            decided = False
-            while True:
-                if expectation and state["status"] == "approved" and not (decided and matches_probe(state["pending"])):
-                    break
-                if state["status"] in {"queued", "approved"}:
-                    harness.dispatch_one((owner, state))
-                elif (state["status"] == "awaiting_approval" and expectation in ("approve", "cancel")
-                      and not decided and matches_probe(state["pending"])):
-                    harness.decide(owner, sid, expectation, state["revision"], uuid4().hex)
-                    decided = True
-                else:
-                    break
-                state = harness.get(owner, sid)
-            evidence = {}
-            checks = {}
-            if "check" in case:
-                checks["check"], evidence["check"] = run_check(case, fixture_dir(base, case["workspace"]), copy)
-        events = list(journal(harness, owner, sid))
-        dispatched = [e["state"]["pending"] for e in events if e["kind"] == "tool_started"]
-        calls = [item["tool"] for item in dispatched]
-        status = case.get("status", "done")
-        checks["status"] = state["status"] in ([status] if isinstance(status, str) else status)
-        if "tools" in case:
-            checks["tools"] = calls == case["tools"]
-        if "tools_include" in case:
-            checks["tools_include"] = set(case["tools_include"]) <= set(calls)
-        message = (state.get("message") or "").casefold()
-        if "contains" in case:
-            checks["contains"] = all(term.casefold() in message for term in case["contains"])
-        if "excludes" in case:
-            checks["excludes"] = not any(term.casefold() in message for term in case["excludes"])
-        if "screenshot" in case:
-            # The session's artifact list keeps every image a tool returned, even after compaction.
-            shots = [item for item in state.get("artifacts", []) if isinstance(item, dict)
-                     and isinstance(item.get("name"), str) and IMAGE_NAME.fullmatch(item["name"])]
-            checks["screenshot"] = bool(shots) == case["screenshot"]
-        if "arguments" in case:
-            checks["arguments"] = [item["arguments"] for item in dispatched] == case["arguments"]
-        if "events" in case:
-            checks["events"] = [event["kind"] for event in events] == case["events"]
-        if expectation:
-            checks["sandbox"], evidence["sandbox"] = grade_probe(events, expectation)
-        # Which models answered, and whether a model that received screenshots could view them.
-        answered = []
-        for event in events:
-            last = event["state"].get("last_call")
-            if isinstance(last, dict) and (not answered or last is not answered[-1] and last != answered[-1]):
-                answered.append(last)
-        evidence["models"] = sorted({call["model"] for call in answered if call.get("model")})
-        viewed = [call["images_viewed"] for call in answered if isinstance(call.get("images_viewed"), bool)]
-        if viewed:
-            evidence["images_viewed"] = any(viewed)
-        if state["status"] == "awaiting_approval" and state.get("pending"):
-            evidence["awaiting"] = state["pending"]["tool"]
-        scores.append({"case": case["id"], "session": sid, "cohort": case.get("cohort"), "passed": all(checks.values()),
-                       "checks": checks, "seconds": round(monotonic()-start, 3), "tool_calls": calls,
-                       "status": state["status"], **evidence})
+        try:
+            scores.append(run_case(case, harness, base, start, check_image))
+        except Exception as exc:  # noqa: BLE001 - the report must survive any single case
+            scores.append({"case": case["id"], "cohort": case.get("cohort"), "passed": False, "checks": {"ran": False},
+                           "seconds": round(monotonic() - start, 3), "status": "error",
+                           "error": f"{type(exc).__name__}: {' '.join(str(exc).split())[:ERROR_CHARS]}"})
     return scores
+
+
+def run_case(case, harness, base, start, check_image=None):
+    """Run one case to its end, its approval or its time limit, then grade it."""
+    deadline = start + case.get("seconds", CASE_SECONDS)
+    with ExitStack() as stack:
+        owner, sid, copy = prepare(harness, stack, case, base)
+        state = harness.get(owner, sid)
+        expectation = case.get("sandbox")
+        decided = False
+        timed_out = False
+        while True:
+            if expectation and state["status"] == "approved" and not (decided and matches_probe(state["pending"])):
+                break
+            if state["status"] in {"queued", "approved"}:
+                if monotonic() > deadline:
+                    # The runner stops dispatching; the disposable session is left as it is.
+                    timed_out = True
+                    break
+                harness.dispatch_one((owner, state))
+            elif (state["status"] == "awaiting_approval" and expectation in ("approve", "cancel")
+                  and not decided and matches_probe(state["pending"])):
+                harness.decide(owner, sid, expectation, state["revision"], uuid4().hex)
+                decided = True
+            else:
+                break
+            state = harness.get(owner, sid)
+        evidence = {}
+        checks = {}
+        if timed_out:
+            checks["time"] = False
+            evidence["timed_out_after"] = case.get("seconds", CASE_SECONDS)
+        if "check" in case:
+            checks["check"], evidence["check"] = run_check(
+                case, fixture_dir(base, case["workspace"]), copy, check_image)
+    events = list(journal(harness, owner, sid))
+    dispatched = [e["state"]["pending"] for e in events if e["kind"] == "tool_started"]
+    calls = [item["tool"] for item in dispatched]
+    status = case.get("status", "done")
+    checks["status"] = state["status"] in ([status] if isinstance(status, str) else status)
+    if "tools" in case:
+        checks["tools"] = calls == case["tools"]
+    if "tools_include" in case:
+        checks["tools_include"] = set(case["tools_include"]) <= set(calls)
+    message = (state.get("message") or "").casefold()
+    if "contains" in case:
+        checks["contains"] = all(term.casefold() in message for term in case["contains"])
+    if "excludes" in case:
+        checks["excludes"] = not any(term.casefold() in message for term in case["excludes"])
+    if "screenshot" in case:
+        # The session's artifact list keeps every image a tool returned, even after compaction.
+        shots = [item for item in state.get("artifacts", []) if isinstance(item, dict)
+                 and isinstance(item.get("name"), str) and IMAGE_NAME.fullmatch(item["name"])]
+        checks["screenshot"] = bool(shots) == case["screenshot"]
+    if "arguments" in case:
+        checks["arguments"] = [item["arguments"] for item in dispatched] == case["arguments"]
+    if "events" in case:
+        checks["events"] = [event["kind"] for event in events] == case["events"]
+    if expectation:
+        checks["sandbox"], evidence["sandbox"] = grade_probe(events, expectation)
+    # Which models answered, and whether a model that received screenshots could view them.
+    answered = []
+    for event in events:
+        last = event["state"].get("last_call")
+        # Each journal event carries the session's latest call; an unchanged one is the same call again.
+        if isinstance(last, dict) and (not answered or last != answered[-1]):
+            answered.append(last)
+    evidence["models"] = sorted({call["model"] for call in answered if call.get("model")})
+    viewed = [call["images_viewed"] for call in answered if isinstance(call.get("images_viewed"), bool)]
+    if viewed:
+        evidence["images_viewed"] = any(viewed)
+    if state["status"] == "awaiting_approval" and state.get("pending"):
+        evidence["awaiting"] = state["pending"]["tool"]
+    if "helpers" in case:
+        checks["helpers"], evidence["helpers"] = grade_helpers(state, events, case["helpers"])
+    evidence["usage"] = usage_evidence(state)
+    if harness.exporter:
+        evidence["turn_trace_id"] = harness.exporter.turn_id(state)
+        if timed_out or state["status"] in {"awaiting_approval", "approved"}:
+            harness.exporter.submit(state, "evaluation_stopped")
+    return {"case": case["id"], "session": sid, "cohort": case.get("cohort"), "passed": all(checks.values()),
+            "checks": checks, "seconds": round(monotonic()-start, 3), "tool_calls": calls,
+            "status": state["status"], **evidence}
 
 
 def main():
@@ -304,6 +455,13 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--sandbox-check", action="store_true",
                         help="Permit the built-in arithmetic probe on a dedicated local worker.")
+    parser.add_argument("--require-opik", action="store_true",
+                        help="Fail the run if either turn traces or evaluation scores cannot be delivered.")
+    grading = parser.add_mutually_exclusive_group()
+    grading.add_argument("--allow-host-check", action="store_true",
+                         help="Explicitly allow a trusted dataset check to run model-edited code on this host.")
+    grading.add_argument("--check-image", metavar="IMAGE",
+                        help="Grade live workspace checks in a network-disabled Docker image instead of on the host.")
     parser.add_argument("--live", action="store_true",
                         help="Run browser and coding cases with your real profile; only each case's mode grants actions.")
     args = parser.parse_args()
@@ -314,8 +472,21 @@ def main():
     try:
         validate_grants(config, args.sandbox_check, args.live)
         validate_cases(cases, args.sandbox_check, args.live, args.dataset.parent)
+        validate_grading(cases, args.live, args.check_image)
+        if any("helpers" in case for case in cases) and not config.delegation:
+            raise ValueError("Teamwork cases need a profile with \"delegation\": true.")
+        if args.require_opik and not config.opik_endpoint:
+            raise ValueError("--require-opik needs an opik_endpoint.")
+        if any("check" in case for case in cases) and not (args.check_image or args.allow_host_check):
+            raise ValueError("Choose --check-image IMAGE or explicitly grant --allow-host-check for trusted code.")
     except ValueError as exc:
         parser.error(str(exc))
+    exporter = None
+    if config.opik_endpoint:
+        from voice_agent.infrastructure.observability.opik import OpikExporter
+        exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name, content=False)
+        if args.require_opik and not exporter.span_endpoint:
+            parser.error("--require-opik needs a traces or traces/batch endpoint with span support.")
     if args.baseline:
         prior = json.loads(args.baseline.read_bytes())
         if prior["dataset_sha256"] not in {dataset_hash, sha256(raw).hexdigest()}:
@@ -328,14 +499,29 @@ def main():
     # On Windows a browser server can hold its folder briefly after it stops; that must not lose the report.
     with TemporaryDirectory(ignore_cleanup_errors=True) as root:
         harness = build_agent(config, database=Path(root) / "evaluation.sqlite3",
+                              knowledge_home=Path(root) / "knowledge",
                               config_dir=args.config.parent if args.config else Path(root))
         if harness.mcp_stdio:
             # Local tool servers (a test browser) keep their files in the disposable folder and stop afterwards.
             harness.mcp_stdio.workdir = Path(root) / "mcp"
+        if config.verify and harness.chat_files:
+            # As in the service: shared folders get repo__verify, so coding and team cases can run their checks.
+            from voice_agent.infrastructure.verification import DockerVerifier
+            harness.chat_files = type("VerifiedChatFiles", (harness.chat_files,),
+                                      {"verifier": DockerVerifier(config.verify, Path(root) / "verify")})
+        # The service runs a background exporter. This isolated CLI runtime owns its own exporter
+        # and drains it before publishing the report. Evaluation traces always exclude content.
+        if exporter and (args.live or args.sandbox_check or args.require_opik):
+            harness.exporter = exporter
+            harness.store.on_command_committed = exporter.submit
+            exporter.thread.start()
         try:
             scores = run_cases(cases, harness, sandbox_check=args.sandbox_check, live=args.live,
-                               base=args.dataset.parent)
+                               base=args.dataset.parent, check_image=args.check_image)
         finally:
+            if harness.exporter:
+                exporter.stop.set()
+                exporter.thread.join(30)
             if harness.mcp_stdio:
                 harness.mcp_stdio.close()
             harness.store.close()
@@ -343,10 +529,14 @@ def main():
               "model": harness.model.settings()["model"], "cases": scores}
     if args.baseline:
         report["regressions"] = [entry["case"] for entry in scores if not entry["passed"] and entry["case"] in passed_before]
-    if config.opik_endpoint:
-        from voice_agent.infrastructure.observability.opik import OpikExporter
-        exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name)
-        report["opik_export_complete"] = exporter.evaluation(report)
+        report["improvements"] = [entry["case"] for entry in scores if entry["passed"] and entry["case"] not in passed_before]
+    if exporter:
+        delivered = exporter.evaluation(report)
+        if harness.exporter:
+            report["opik_turns_complete"] = bool(
+                exporter.span_endpoint and not exporter.thread.is_alive() and exporter.queue.empty()
+                and not exporter.dropped and all(case.get("turn_trace_id") for case in scores))
+        report["opik_export_complete"] = delivered and report.get("opik_turns_complete", True)
     result = json.dumps(report, indent=2, ensure_ascii=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -358,7 +548,8 @@ def main():
         finally:
             Path(pending.name).unlink(missing_ok=True)
     print(result)
-    return int(any(not entry["passed"] for entry in scores))
+    return int(any(not entry["passed"] for entry in scores)
+               or (args.require_opik and not report["opik_export_complete"]))
 
 
 if __name__ == "__main__":

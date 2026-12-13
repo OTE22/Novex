@@ -49,7 +49,7 @@ class Channels:
                 self.harness.decide("local", link.session, parts[0][1:], int(parts[1]), key)
         elif allow_decision:
             # Typed messages share the harness entry point every adapter uses, including /repo.
-            self.harness.submit("local", link.session, text, state["revision"], key, remote=True)
+            self.harness.submit("local", link.session, text, state["revision"], key, remote=True, linked_sender=True)
         else:
             # Transcribed speech never selects files.
             self.harness.turn("local", link.session, text, state["revision"], key, remote=True)
