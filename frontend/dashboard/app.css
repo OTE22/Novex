@@ -10,6 +10,20 @@
   --rail: #f4f5f1;
 }
 * { box-sizing: border-box; }
+.session-feedback { margin: 12px 0 22px; border-top: 1px solid var(--faint); padding-top: 14px; font-size: 13px; }
+.session-feedback small { color: var(--muted); font-size: 12px; }
+.session-feedback form, .rating-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.session-feedback input, .session-feedback select, .session-feedback button {
+  border: 1px solid var(--faint); background: transparent; border-radius: 10px; padding: 7px 12px; max-width: 100%;
+}
+.session-feedback input { flex: 1 1 170px; min-width: 0; }
+.session-feedback button:hover, .session-feedback button[aria-pressed="true"], .session-feedback form button {
+  background: var(--green); border-color: var(--green); color: white;
+}
+.learning-report, .lesson { margin-top: 12px; overflow-wrap: anywhere; }
+.lesson { background: var(--rail); padding: 14px; border-radius: 13px; }
+.lesson p, .learning-report p { margin: 5px 0 9px; }
+.lesson button { margin: 4px 6px 0 0; background: white; }
 body { margin: 0; }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; }

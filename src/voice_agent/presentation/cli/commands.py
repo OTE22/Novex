@@ -235,6 +235,10 @@ def execute_prompt(request, args):
             state = event["state"]
             if state["status"] not in active:
                 break
+    if "learning_result" in state and state["learning_result"]["revision"] == state["revision"]:
+        from .feedback import format_result
+        print(format_result(state["learning_result"]))
+        return
     if operation == "knowledge":
         from .render import wiki_display
         from .terminal import terminal_text

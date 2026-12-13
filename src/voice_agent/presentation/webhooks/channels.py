@@ -149,7 +149,9 @@ class Channels:
                     except Missing:
                         continue
                     for event in events:
-                        if event["kind"] in {"context_compacted", "session_updated"}:
+                        if (event["kind"] in {"context_compacted", "session_updated", "session_rated",
+                                              "feedback_skipped", "learning_inspected"}
+                                or event["kind"].startswith("lesson_")):
                             self.harness.store.link_cursor(platform, link.sender, link.session, event["sequence"], advance=True)
                             continue
                         state = event["state"]

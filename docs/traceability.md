@@ -1,5 +1,20 @@
 # Requirements traceability
 
+## Session ratings and reviewed learning
+
+|Boundary|Verification|
+|---|---|
+|Feedback and privacy|[Harness tests](../tests/integration/test_learning.py) cover terminal exit, automatic classification, duplicate and stale requests, session deletion, owner and project isolation, discarded comments, linked chat delivery and repeat issues.|
+|Publication|The harness tests verify that only a tested version can be approved, that matching future turns receive its guidance and that rollback removes it. A stale rule or failed check cannot be activated. The Docker test requires `HARNESS_TEST_DOCKER=1` and the local `python:3.12-slim` image.|
+|Observability|An opt-in live test with `HARNESS_TEST_OPIK=1` checks that a saved rating links to the original turn and omits the optional explanation. The local Docker API listens on port 5173.|
+|Interfaces and persistence|[Mobile Chrome](../tests/e2e/test_browser.py) covers the survey, reload, rejection and isolation from model calls. [PostgreSQL and Redis](../tests/contract/test_deployment.py) exercise the same command path. See the [operator guide](learning.md).|
+
+On 13 December 2026 the final frozen run passed 425 tests with 32 skips. The full service run passed 452, skipped four and failed only the public GitHub fixture with HTTP 403 after its unauthenticated quota ran out. Both public-source fixtures passed on retry after the quota reset. The skips require a Modal account, public Exa access and Windows link privileges. Both suites reported the Starlette test-client deprecation. The offline baseline and denied-call replay passed.
+
+Live Chrome, Docker, PostgreSQL and Opik feedback checks passed. A disposable profile also tested five routing checks in Docker, approval, source-session deletion, a service rebuild using the same database and rollback. Reviewed guidance survived the restart and disappeared from the model input after rollback. The model in that probe was a fixture. These checks establish correct delivery of guidance, without measuring changes to model quality.
+
+The activated local service returned HTTP 200. Its React and CSS files matched the tested assets byte for byte. Inspection commands preserved chat history, the operator profile and all four existing wiki files. Temporary status sessions were removed. No lesson was approved in the operator's project.
+
 ## Compiled project knowledge
 
 See [architecture and reference parity](architecture/knowledge.md) and [operator and developer walkthrough](knowledge.md).
@@ -20,9 +35,11 @@ See [architecture and reference parity](architecture/knowledge.md) and [operator
 |Independent grading|With Llama 3.2 3B as judge, the same three Qwen answers passed. The judge rejected an additional deliberately incorrect answer. Opik returned all ten sampled results from this run. Both models ran on loopback with synthetic inputs. See [reproduction steps](knowledge.md).|
 |Snapshot readers|The [pointer and CLI regressions](../tests/integration/test_compiled_knowledge.py) exercise a transient mismatch during CURRENT resolution, a persistent unsafe path and the terminal polling an initial HTTP import. Readers try resolving the pointer at most three times and open only a validated path.|
 
-Verification on 13 December 2026 used the existing synchronized environment with UV_NO_SYNC=1 to avoid replacing the running Windows launcher. The full local script passed 422 tests with four skips for Modal, Exa and Windows link permissions. It included Chrome, Docker, PostgreSQL, Redis, local Opik and Ollama embeddings. The subsequent frozen run passed 400 with 27 skipped, including the newly added CLI replay and HTTP background dispatch case among the passes. Both emitted a Starlette test-client deprecation warning. The offline baseline passed twice across its two cases with no regressions and the denied-call replay passed. The dashboard bundle was rebuilt using npm run build:web. Run the local model smoke test separately from the heavy service suite to avoid CPU contention.
+Verification on 13 December 2026 used the existing synchronized environment with `UV_NO_SYNC=1` to preserve the running Windows launcher. The final `uv run --frozen pytest -q` passed 418 tests with 29 skips. The [full local script](../scripts/verify-local.ps1) passed 443 tests with four skips for authenticated Modal, public Exa and two Windows link permissions. These counts overlap. The full run exercised Chrome, browser MCP, Docker execution and cancellation, PostgreSQL, Redis, local Opik, Ollama embeddings, public HTTPS acquisition and English PDF OCR. Both runs emitted one Starlette test-client deprecation warning. The two offline baseline cases and the denied-call replay passed with no regressions. The dashboard bundle had already been rebuilt using `npm run build:web`.
 
-The local activation probe verified an idle service, an integrity-checked SQLite backup, a readiness response of HTTP 200, project tools and the installed CLI. All four previous project Markdown files and the operator profile matched the backup byte for byte. The active checkout had no compiled generation or queued imports. Both temporary probe sessions were removed.
+Earlier runs exposed duplicate span IDs during one clock tick, a transient path mismatch during the first import, and two Docker timeouts under memory pressure. The final run passed the same tests without increasing the sandbox time limits. Run model grading separately from the service suite on memory-constrained machines. The local Opik backend also reported recurring HTTP 503 health checks for ClickHouse and trace topology despite successful trace readback. A backend restart restored health temporarily. Sustained backend health remains unverified.
+
+The local activation probe verified an idle service, an integrity-checked SQLite backup, a readiness response of HTTP 200, 17 knowledge tools and 61 skills through the installed CLI and API. All four previous project Markdown files and the operator profile matched the backup byte for byte. The active checkout had no compiled generation or queued imports. Both temporary probe sessions were removed. After the final Opik backend restart, Docker reported healthy, the projects API returned HTTP 200 and readback matched ten stored evaluation results and both closed team and compiler traces.
 
 ## Unified home storage
 

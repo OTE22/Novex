@@ -12,6 +12,43 @@ from voice_agent.presentation.api import create_app
 
 
 @pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_survey_restores_an_inactive_draft_without_sending_feedback_to_chat(tmp_path):
+    token = "survey-token-fixture" * 3
+    h = build_harness(tmp_path)
+    calls = []
+    h.model = SimpleNamespace(respond=lambda *args: calls.append(args) or {"content": "Answer ready."})
+    with serve(create_app(h, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page(viewport={"width":390, "height":844})
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("Fix a bug")
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            card = page.get_by_role("region", name="Session feedback")
+            card.get_by_role("button", name="Bad").click()
+            card.get_by_label("Feedback reason").select_option("verify")
+            card.get_by_label("Optional feedback").fill("discard-me")
+            card.get_by_text("Save rating").click()
+            expect(card).to_contain_text("Recorded bad")
+            expect(card).to_contain_text("Run offline Docker checks")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.reload()
+            expect(card).to_contain_text("Recorded bad")
+            card.get_by_role("button", name="Reject").click()
+            expect(card).to_contain_text("rejected")
+            expect(page.locator("#conversation")).not_to_contain_text("discard-me")
+            assert len(calls) == 1
+        finally:
+            browser.close()
+            h.store.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
 def test_chat_shares_one_file_and_shows_its_read_tool(tmp_path):
     config = tmp_path / "profile.json"
     config.write_text('{"chat_file_browsing":true}')

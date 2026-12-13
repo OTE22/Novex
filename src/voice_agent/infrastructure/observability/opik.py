@@ -212,6 +212,13 @@ class OpikExporter:
             output.update(result_metrics(result))
         if kind == "answered":
             output["answer_characters"] = len(state.get("message", ""))
+        if kind == "session_rated" or kind.startswith("lesson_"):
+            learning = state["learning_result"]
+            output.update({k: learning[k] for k in ("rating", "reason", "facts") if k in learning})
+            if learning.get("items"):
+                item = learning["items"][0]
+                output.update(lesson=item["id"], reason=item["reason"], checks=item["checks"])
+            output["turn_trace_id"] = self.turn_id(state)
         trace = {"name": kind, "project_name": self.project, "tags": ["runtime"], "thread_id": state["id"],
                  "start_time": start.isoformat(), "end_time": end.isoformat(),
                  "input": {"event": kind, "step": state.get("steps", 0), "tool": tool}, "output": output,

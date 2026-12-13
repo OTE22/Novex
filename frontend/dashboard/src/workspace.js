@@ -66,7 +66,10 @@ async function command(path, body) {
   }
 }
 
-export const voice = createVoice({current: () => state.session, api, token: () => credential, submit: send, update, warn});
+const learningCommand = /^\/(rate|feedback|reflect|learn|learning|improvements|regressions|rollback)(\s|$)/;
+export const voice = createVoice({current: () => state.session, api, token: () => credential,
+  submit: text => learningCommand.test(text.trim()) ? Promise.reject(Error("Type learning commands to confirm them.")) : send(text),
+  update, warn});
 function invalidate() {
   generation++;
   stream?.abort();
@@ -225,11 +228,22 @@ export async function send(text) {
   if (!text.trim() || !state.connected || state.replay) return;
   const session = state.session || await newChat();
   if (!session || state.session?.id !== session.id) return;
+  if (learningCommand.test(text.trim())) {
+    await learning(session, text);
+    return session.id;
+  }
   voice.interrupt();
   const result = await command("/sessions/" + session.id + "/turns", {text, revision: session.revision});
   update({thought: null});
   apply(result);
   return session.id;
+}
+export async function learning(session, text) {
+  if (!learningCommand.test(text.trim()) || state.session?.id !== session.id ||
+      state.session.revision !== session.revision || state.replay) {
+    throw Error("This conversation changed. Review the latest session.");
+  }
+  apply(await command("/sessions/" + session.id + "/turns", {text, revision: session.revision}));
 }
 export async function refreshTools() {
   const id = state.session?.id;

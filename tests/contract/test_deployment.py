@@ -27,6 +27,10 @@ def test_postgres_and_redis_profile(tmp_path, monkeypatch):
     assert harness.dispatch_one()
     assert harness.get(actor, sid)["status"] == "failed"
     assert harness.events(actor, sid, 2)[0]["kind"] == "failed"
+    current = harness.get(actor, sid)
+    rating = harness.submit(actor, sid, "/rate bad tools", current["revision"], "rate")
+    assert rating["learning_result"]["items"][0]["status"] == "draft"
+    assert harness.submit(actor, sid, "/learning", rating["revision"], "stats")["learning_result"]["ratings"] == {"bad": 1}
     harness.store.note(actor, "pref", "value")
     assert harness.store.notes(actor) == {"pref": "value"}
     assert harness.store.link_cursor("telegram", actor, sid, 1) == 1

@@ -18,6 +18,7 @@ from voice_agent.application.harness.compaction import (AUTO_COMPACT_AT, DEFAULT
                                                         compaction_span, context_messages, summary_request,
                                                          context_gauge, effective_budget)
 from voice_agent.application.harness.live_progress import LiveProgress
+from voice_agent.application.harness import learning
 from voice_agent.application.helper_tasks import record_finding, track_helper
 from voice_agent.application.harness.subagent_manager import default_check, verify_checks
 from voice_agent.application.usage import budget_stop, record_call
@@ -85,7 +86,7 @@ IDLE_STATES = {"ready", "done", "failed", "cancelled"}
 
 
 class AgentHarness:
-    """Coordinates model turns, tool policy, steering, durable approvals and results."""
+    """Coordinate model turns, tool policy, steering and revision-bound reviews of actions and lessons."""
 
     def __init__(self, store, registry: ToolRegistry, model: LanguageModel | None = None, skills=None, *, name=DEFAULT_AGENT_NAME,
                  chat_files=None, max_tool_steps=DEFAULT_TOOL_STEPS, context_characters=DEFAULT_CONTEXT_CHARACTERS,
@@ -120,6 +121,8 @@ class AgentHarness:
         self.context_characters = context_characters
         self.tool_limit = 24
         self.knowledge = None
+        self.learning_test = None
+        self._learning_lock = Lock()
 
     def _session_registry(self, owner, state):
         bind = getattr(self.registry, "for_session", None)
@@ -159,6 +162,8 @@ class AgentHarness:
                 state["shared_path"] = self.chat_files.select(value)
                 state.pop("share_cleared", None)
             selection = state.get("shared_path")
+            state.pop("learning_result", None)
+            state["learning_detached"] = True
             if previous and selection != previous:
                 for field in ("compiled_selection", "question_pointer", "knowledge_refs", "wiki_matches", "discovered_tools", "retrieval", "compaction",
                               "last_verification", "verified_this_turn"):
@@ -310,10 +315,16 @@ class AgentHarness:
         return None
 
     def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False):
-        """Route typed text from any presentation adapter: /repo selections, else an ordinary turn.
+        """Route typed commands for learning and checkout selection separately from model turns.
 
         A typed request in an operator session without a grant (one created before workspace_folder was set,
         and not cleared with /repo --clear) adopts the default folder. Speech and webhook turns never do."""
+        parts = text.split(maxsplit=1)
+        if parts and parts[0] in learning.COMMANDS:
+            if parts[0] == "/learn" and len(parts) > 1 and parts[1].startswith("test "):
+                with self._learning_lock:
+                    return learning.execute(self, owner, sid, text, revision, key, remote)
+            return learning.execute(self, owner, sid, text, revision, key, remote)
         value = self.share_request(text)
         if value is not None:
             # Only a typed command from a configured, authenticated messaging sender can
@@ -517,6 +528,7 @@ class AgentHarness:
                     messages[0]["content"] += (f"\n\nProject instructions from {name} in the shared folder. Follow "
                         f"them for work in this project unless the user says otherwise:\n{text}")
             add_guidance(state, messages, tools, wiki)
+            messages[0]["content"] += learning.guidance(self.store, owner, state)
             if (self.knowledge and owner == "local" and not state.get("remote_turn")
                     and (state.get("shared_path") or {}).get("kind") == "folder"):
                 try:

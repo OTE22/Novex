@@ -111,6 +111,65 @@ function ArtifactImage({sid, artifact}) {
   return url ? <figure className="artifact-image"><img src={url} alt={"Screenshot " + artifact.name}/>
     <figcaption>{artifact.name}</figcaption></figure> : null;
 }
+function SessionFeedback({session}) {
+  const [rating, setRating] = useState("");
+  const [reason, setReason] = useState("");
+  const [detail, setDetail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const report = session.learning_result?.revision === session.revision ? session.learning_result : null;
+  const canRate = session.turn_started_ns && session.rated_turn !== session.turn_started_ns &&
+    !session.remote_turn && !session.learning_detached && !session.archived &&
+    ["done","failed","cancelled","ended"].includes(session.status);
+  async function send(text) {
+    if (busy) return;
+    setBusy(true);
+    try { await ws.learning(session, text); }
+    catch (e) { ws.warn(e); }
+    finally { setBusy(false); }
+  }
+  if (!report && !canRate) return null;
+  return <section aria-label="Session feedback" className="session-feedback">
+    {canRate && <>
+      <strong>How was this session?</strong>
+      <div className="rating-options">
+        {["bad", "fine", "good"].map(value => <button key={value} aria-pressed={rating === value}
+          disabled={busy} onClick={() => setRating(value)}>{value[0].toUpperCase() + value.slice(1)}</button>)}
+        <button disabled={busy} onClick={() => send("/rate skip")}>Skip</button>
+      </div>
+      {rating && <form onSubmit={e => {e.preventDefault(); send(["/rate", rating, reason, detail.trim()].filter(Boolean).join(" "));}}>
+        <select aria-label="Feedback reason" value={reason} onChange={e => setReason(e.target.value)}>
+          <option value="">Optional reason</option>
+          {Object.entries({accuracy:"Accuracy",tools:"Tool choice",execution:"Execution",instructions:"Following instructions",
+            speed:"Speed",tokens:"Token use",permissions:"Permissions",verify:"Verification",other:"Other"}).map(
+              ([key,label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+        <input aria-label="Optional feedback" maxLength={300} placeholder="Optional explanation" value={detail}
+          onChange={e => setDetail(e.target.value)}/>
+        <button disabled={busy}>Save rating</button>
+        <small>Your wording is discarded after classification. Only reviewed lessons change future guidance.</small>
+      </form>}
+    </>}
+    {report && <div className="learning-report">
+      <strong>{report.summary}</strong> <small>{report.scope}</small>
+      {["facts","ratings","issues"].map(k => report[k] && <p key={k}>{Object.entries(report[k]).map(
+        ([key,val]) => key.replaceAll("_"," ") + " " + val).join(" · ")}</p>)}
+      {report.recurring?.length > 0 && <p>Recurring · {report.recurring.join(", ")}</p>}
+      {report.history?.map(r => <p key={r.version}>v{r.version} · {r.rating || r.status} · {r.reason}</p>)}
+      {report.items.map(r => <div key={r.id} className="lesson">
+        <small>{r.reason} · {r.status} · v{r.version} · {r.id}</small>
+        <p>{r.advice}</p>
+        {Object.keys(r.checks).length > 0 && <p>Passed checks · {Object.keys(r.checks).join(", ")}</p>}
+        {r.status === "draft" && !r.stale && <button disabled={busy} onClick={() => send("/learn test " + r.id)}>
+          Run offline Docker checks · python:3.12-slim</button>}
+        {r.status === "tested" && !r.stale && <button disabled={busy} onClick={() => send("/learn approve " + r.id)}>
+          Approve guidance for matching tasks</button>}
+        {["draft","tested"].includes(r.status) && <button disabled={busy} onClick={() => send("/learn reject " + r.id)}>Reject</button>}
+        {r.status === "active" && <button disabled={busy} onClick={() => send("/rollback " + r.id)}>Roll back</button>}
+      </div>)}
+    </div>}
+  </section>;
+}
+
 function Transcript({session, replay, onAction, conversation, progress, thought}) {
   const stick = useRef(true);
   const log = useRef(null);
@@ -131,6 +190,7 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     {!replay && <TurnSummary session={session}/>}
     {["failed","uncertain"].includes(session.status) || (session.direct && session.status === "done") ?
       <div className="result-note">{session.message}</div> : null}
+    {!replay && <SessionFeedback key={session.id + "/" + session.turn_started_ns} session={session}/>}
     {session.artifacts?.filter(ws.isImage).map(a => <ArtifactImage key={"img" + a.id} sid={session.id} artifact={a}/>)}
     {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
       <ArrowDownToLine size={16}/>Download {a.name}</button>)}
@@ -153,7 +213,7 @@ function App() {
   const replay = state.replay;
   const session = replay?.rows[replay.index]?.state || state.session;
   const history = timeline(session?.history);
-  const empty = !replay && !history.length && !session?.fragment && !session?.pending && !session?.artifacts?.length &&
+  const empty = !replay && !history.length && !session?.learning_result && !session?.fragment && !session?.pending && !session?.artifacts?.length &&
     (!session || (!session.archived && ["ready","listening"].includes(session.status)));
   const canCompose = !replay && !session?.archived && session?.status !== "ended";
   useEffect(() => {

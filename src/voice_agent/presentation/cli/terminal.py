@@ -13,6 +13,8 @@ from voice_agent import DEFAULT_AGENT_NAME
 from voice_agent.application.harness.permission_modes import MODES, NEXT_MODE, upgrade_mode
 
 from .inspection import HELP as INSPECTION_HELP, inspect_command
+from . import feedback
+from voice_agent.application.harness.learning import eligible
 from .activity import activity_lines, describe_call, replay_steps
 from .render import Renderer, money, tokens, wiki_display
 from .editor import editor_command, make_editor
@@ -36,6 +38,7 @@ DEFERRED = {
 
 
 COMMANDS = {
+    **feedback.HELP,
     "/help [codex]": "List terminal commands. Add codex to include deferred integrations.",
     "/new, /clear": "Start a fresh session. The previous session stays available.",
     "/sessions": "List your sessions.",
@@ -349,7 +352,9 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         (state.get("compaction") or {}).get("through", 0) and fancy():
                     print(renderer.notice("info", "Context reached 85%, so earlier exchanges were compacted. "
                                           "Your current request is kept whole."), flush=True)
-                if kind == "context_compacted":
+                if (current.get("learning_result") or {}).get("revision") == current["revision"]:
+                    print(terminal_text(feedback.format_result(current["learning_result"])), flush=True)
+                elif kind == "context_compacted":
                     count = current["compaction"]["through"]
                     if count > state.get("compaction", {}).get("through", 0):
                         print(f"Context compacted through message {count}.", flush=True)
@@ -642,6 +647,20 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         print(renderer.notice("info", f"A tool is running. Switching to {value} when it finishes."),
                               flush=True)
                     continue
+                closing = text in {"/exit", "/quit", "/end"}
+                if feedback.is_learning(command, arg) or (closing and tty and sys.stdin.isatty() and eligible(state)):
+                    # The prompt may predate several tool steps. Bind a new survey when it
+                    # opens. Decisions keep the revision at which the operator saw the draft.
+                    decision = command == "/rollback" or (command == "/learn" and arg.startswith(("test ", "approve ", "reject ")))
+                    snapshot = None if decision else request(path)
+                    if not closing or eligible(snapshot):
+                        payload = feedback.survey() if closing or text in {"/rate", "/feedback"} else text
+                        receipt = request(path + "/turns", {"text": payload, "command_id": uuid4().hex,
+                                                           "revision": revision if decision else snapshot["revision"]})
+                        observe(receipt)
+                        revision = receipt["revision"]
+                    if not closing:
+                        continue
                 if text in {"/exit", "/quit"}:
                     break
                 if text in {"/", "/help", "/help codex"}:

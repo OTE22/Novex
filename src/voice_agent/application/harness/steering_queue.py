@@ -8,6 +8,8 @@ from voice_agent.domain.entities.conversation_turn import ConversationTurn
 def enqueue(state, text):
     message = ConversationTurn(text).message()
     state.pop("superseded_turn", None)
+    state.pop("learning_result", None)
+    state.pop("learning_detached", None)
     state.pop("last_decision", None)
     if state.get("turn_started_ns") and state["status"] in {"queued", "executing", "approved", "awaiting_approval"}:
         state["superseded_turn"] = state["turn_started_ns"]

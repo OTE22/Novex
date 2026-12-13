@@ -13,7 +13,7 @@ from voice_agent.infrastructure.persistence.storage import connection
 
 
 class SessionStore:
-    """Serializes commands per database and atomically records their resulting snapshots."""
+    """Serialize commands and commit snapshots, scoped learning records, events and receipts together."""
 
     def __init__(self, path):
         self.path = path
@@ -43,6 +43,11 @@ class SessionStore:
                     session TEXT, seq INTEGER, kind TEXT, state TEXT, PRIMARY KEY(session,seq));
                 CREATE TABLE IF NOT EXISTS receipts (
                     owner TEXT, key TEXT, request TEXT, response TEXT, PRIMARY KEY(owner,key));
+                CREATE TABLE IF NOT EXISTS learning_items (
+                    owner TEXT, scope TEXT, id TEXT, session TEXT, status TEXT, version BIGINT, data TEXT,
+                    PRIMARY KEY(owner,scope,id));
+                CREATE INDEX IF NOT EXISTS learning_lookup ON learning_items(owner,scope,status,version);
+                CREATE INDEX IF NOT EXISTS learning_source ON learning_items(session);
             """)
 
     @contextmanager
@@ -89,7 +94,24 @@ class SessionStore:
             (state["id"], owner, state["status"], value))
         db.execute("INSERT INTO events VALUES (?,?,?,?)", (state["id"], state["sequence"], kind, value))
 
-    def command(self, owner, session_id, key, request, transition):
+    @staticmethod
+    def _learning_rows(db, owner, scope, active=False):
+        rows = db.execute("""SELECT data FROM learning_items WHERE owner=? AND scope=? AND status='active'
+                           ORDER BY version DESC""", (owner, scope)).fetchall()
+        if not active:
+            for clause, limit in (("('draft','tested')", 32), ("('rating')", 50),
+                                  ("('rejected','rolled_back')", 30)):
+                rows += db.execute(f"""SELECT data FROM learning_items WHERE owner=? AND scope=?
+                                    AND status IN {clause} ORDER BY version DESC LIMIT ?""",
+                                   (owner, scope, limit)).fetchall()
+        return [json.loads(r["data"]) for r in rows]
+
+    def learning_items(self, owner, scope, *, active=False):
+        """Read bounded feedback or just the active guidance for one owner and project."""
+        with self._connection() as db:
+            return self._learning_rows(db, owner, scope, active)
+
+    def command(self, owner, session_id, key, request, transition, *, learning_scope=None):
         if not isinstance(key, str) or not key.strip() or len(key) > 128:
             raise ValueError("Supply a command ID of 1 to 128 characters.")
         signature = json.dumps(request)
@@ -100,7 +122,19 @@ class SessionStore:
                     raise Conflict("Command ID reused for a different request.")
                 return json.loads(row["response"])
             before = self._load(db, owner, session_id) if session_id else None
-            state, kind = transition(before)
+            if learning_scope is None:
+                state, kind = transition(before)
+            else:
+                items = self._learning_rows(db, owner, learning_scope)
+                state, kind, changes = transition(before, items)
+                for item in changes:
+                    # Approved guidance contains only a catalogue key and synthetic checks.
+                    # Disconnect it from session retention when the operator publishes it.
+                    source = None if item["status"] in {"active", "rolled_back"} else item["session"]
+                    db.execute("""INSERT INTO learning_items VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(owner,scope,id) DO UPDATE SET status=excluded.status,
+                        session=excluded.session, version=excluded.version, data=excluded.data""",
+                        (owner, learning_scope, item["id"], source, item["status"], item["version"], json.dumps(item)))
             self._save(db, owner, state, kind)
             if kind == "session_forked":
                 db.execute("""INSERT INTO model_continuations(session,id,content)
@@ -143,7 +177,7 @@ class SessionStore:
                 if json.loads(row["response"])["id"] == sid:
                     db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
                                (encoded, owner, row["key"]))
-            for table in ("events", "artifacts", "activity", "model_continuations"):
+            for table in ("events", "artifacts", "activity", "model_continuations", "learning_items"):
                 db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
             db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
             db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, encoded))
@@ -269,7 +303,7 @@ class SessionStore:
                 if json.loads(receipt["response"])["id"] in expired:
                     db.execute("DELETE FROM receipts WHERE owner=? AND key=?", (receipt["owner"], receipt["key"]))
             for sid in expired:
-                for table in ("deliveries", "events", "activity", "artifacts", "model_continuations"):
+                for table in ("deliveries", "events", "activity", "artifacts", "model_continuations", "learning_items"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         return expired

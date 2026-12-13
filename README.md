@@ -5,6 +5,9 @@ Novex is a tool-driven agent with CLI, interactive terminal, FastAPI, web and vo
 See [Project knowledge](docs/knowledge.md) for private, approval-gated imports, citations, reviewed findings,
 and recovery. Run `novex knowledge status` in a project or type `/knowledge` in the terminal.
 
+Use `/rate` or the web feedback card to rate a session. Review proposed lessons with `/improvements`.
+See [Session feedback and reviewed learning](docs/learning.md) for isolated tests, approval and rollback.
+
 ## Install
 
 Install Novex once and use it from any folder, like Claude Code or Codex. The installer adds [uv](https://docs.astral.sh/uv/) if it is missing, installs Novex and [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) as uv tools, and runs `novex init`:

@@ -4,6 +4,7 @@ import os
 
 from voice_agent.application.harness.subagent_manager import DelegatingRegistry
 from voice_agent.application.harness.skill_manager import SkillManager
+from voice_agent.infrastructure.sandbox.learning import test_guidance
 from voice_agent.infrastructure.observability.opik import OpikExporter
 from voice_agent.application.harness import AgentHarness
 from voice_agent.application.scheduler import Scheduler
@@ -63,6 +64,7 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
                            max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
                            budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
     harness.auto_tools, harness.mcp_stdio = auto_tools, stdio
+    harness.learning_test = test_guidance
     harness.tool_limit = config.context_tools
     if "knowledge" in config.servers:
         raise ValueError("The knowledge tool namespace is reserved.")
