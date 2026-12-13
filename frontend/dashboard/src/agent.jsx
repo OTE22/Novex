@@ -9,6 +9,8 @@ const VERBS = {
   worker__run_python: "Python", delegate_research: "Task", web__web_search_exa: "Web search", web__web_fetch_exa: "Fetch"
 };
 export const MODE_LABELS = {manual: "Ask before edits", "accept-edits": "Accept edits", plan: "Plan mode", auto: "Auto"};
+export const ROUTE_LABELS = {off: "Configured model", quality: "Auto · quality", balanced: "Auto · balanced",
+  economy: "Auto · economy", local: "Local models only"};
 
 export function tokens(n) {
   n = n || 0;
@@ -198,6 +200,17 @@ export function ModePicker({session, disabled}) {
   return <label className={"mode-picker mode-" + mode} title="Permission mode (Shift+Tab cycles)">
     <select aria-label="Permission mode" value={mode} disabled={disabled || !session} onChange={e => change(e.target.value)}>
       {ws.MODES.map(m => <option key={m} value={m}>{MODE_LABELS[m]}</option>)}</select></label>;
+}
+
+export function RoutingPicker({session, disabled}) {
+  const route = session?.routing || "off";
+  const busy = session && !["ready", "done", "failed", "cancelled"].includes(session.status);
+  const change = value => ws.setRouting(session, value).catch(ws.warn);
+  const title = route === "local" ? "Only models on this computer are used, including fallbacks." :
+    route === "off" ? "Model routing (/model auto)" : "Novex picks a model for each request from reviewed measurements.";
+  return <label className={"mode-picker routing-picker route-" + route} title={title}>
+    <select aria-label="Model routing" value={route} disabled={disabled || !session || busy} onChange={e => change(e.target.value)}>
+      {ws.ROUTES.map(r => <option key={r} value={r}>{ROUTE_LABELS[r]}</option>)}</select></label>;
 }
 
 export function ContextMeter({session, compact = false}) {

@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS quality_consent (
 CREATE TABLE IF NOT EXISTS quality_signals (
     session TEXT, seq BIGINT, owner TEXT, category TEXT, rating TEXT, verified INTEGER, failed INTEGER,
     PRIMARY KEY(session,seq));
+CREATE TABLE IF NOT EXISTS quality_outcomes (
+    session TEXT, seq BIGINT, owner TEXT, declined INTEGER, failed_last INTEGER, unverified INTEGER,
+    tokens BIGINT, model_ms BIGINT, PRIMARY KEY(session,seq));
 """
 
 
@@ -39,6 +42,7 @@ class Coordination:
             elif row["identity"] != identity:
                 raise ValueError("This database belongs to a different workspace or region.")
         self.store.command_limits = (limit, workspace_limit)
+        self.store.fenced = True
 
     @staticmethod
     def count(db, owner, limits):
@@ -75,6 +79,7 @@ class Coordination:
                               SET revision=excluded.revision,enabled=excluded.enabled""", (owner, version, int(enabled)))
                 if not enabled:
                     db.execute("DELETE FROM quality_signals WHERE owner=?", (owner,))
+                    db.execute("DELETE FROM quality_outcomes WHERE owner=?", (owner,))
                 old = enabled
             return {"enabled": old, "revision": version}
 
@@ -87,6 +92,10 @@ class Coordination:
         db.execute("INSERT INTO quality_signals VALUES(?,?,?,?,?,?,?)", (
             state["id"], state["sequence"], owner, result["reason"], result["rating"],
             int(facts["verified"]), int(facts["failures"] > 0)))
+        # Objective outcomes from the journal, recorded under the same consent. Counters only.
+        db.execute("INSERT INTO quality_outcomes VALUES(?,?,?,?,?,?,?,?)", (
+            state["id"], state["sequence"], owner, int(facts.get("declined", 0)), int(bool(facts.get("failed_last"))),
+            int(facts.get("unverified_edits", 0)), int(facts.get("tokens", 0)), int(facts.get("model_ms", 0))))
         return True
 
     def cursor(self, owner, device, session, sequence=None):

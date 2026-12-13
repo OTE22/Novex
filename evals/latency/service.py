@@ -31,10 +31,10 @@ class FixtureModel:
         return {"content": "ok"}
 
 
-async def exercise(count, delay):
+async def exercise(count, delay, slots=4):
     with TemporaryDirectory() as temp, socket.socket() as sock:
         root = Path(temp)
-        h = build_agent(AgentConfig(everyday_tools=False, user_skills=False), config_dir=root,
+        h = build_agent(AgentConfig(everyday_tools=False, user_skills=False, worker_slots=slots), config_dir=root,
                         database=root / "service.sqlite3")
         h.model = FixtureModel(delay)
         actors = {str(i): uuid4().hex for i in range(count)}
@@ -85,7 +85,7 @@ async def exercise(count, delay):
             thread.join(20)
             if thread.is_alive():
                 raise RuntimeError("Worker did not shut down cleanly.")
-    return {"sessions": count, "model": "fixture", "model_delay_ms": delay*1000,
+    return {"sessions": count, "model": "fixture", "model_delay_ms": delay*1000, "worker_slots": slots,
             **{name: {"p50": round(median(values)), "p95": round(sorted(values)[(95*count-1)//100])}
                for name, values in zip(("ack_ms", "completion_ms"), zip(*results))}}
 
@@ -94,7 +94,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sessions", type=int, default=100)
     parser.add_argument("--delay-ms", type=int, default=50)
+    parser.add_argument("--slots", type=int, default=4)
     args = parser.parse_args()
-    if not 1 <= args.sessions <= 500 or not 0 <= args.delay_ms <= 1000:
-        parser.error("Use 1-500 sessions and a delay of 0-1000 ms.")
-    print(json.dumps(asyncio.run(exercise(args.sessions, args.delay_ms / 1000))))
+    if not 1 <= args.sessions <= 500 or not 0 <= args.delay_ms <= 1000 or not 1 <= args.slots <= 64:
+        parser.error("Use 1-500 sessions, a delay of 0-1000 ms and 1-64 slots.")
+    print(json.dumps(asyncio.run(exercise(args.sessions, args.delay_ms / 1000, args.slots))))

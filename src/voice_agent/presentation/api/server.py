@@ -71,7 +71,8 @@ class DecisionRequest(RevisionRequest):
 class SessionControl(RevisionRequest):
     """Binds an explicit session-management action to its observed revision and retry key."""
 
-    action: Literal["rename", "archive", "unarchive", "fork", "delete", "permissions", "plan", "goal", "mode", "budget"]
+    action: Literal["rename", "archive", "unarchive", "fork", "delete", "permissions", "plan", "goal", "mode", "budget",
+                    "routing"]
     value: str = Field(default="", max_length=2000)
 
 
@@ -101,16 +102,18 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     @asynccontextmanager
     async def lifespan(app):
-        with (dispatcher_lease(harness.store.path) if worker and not regional else nullcontext()) as check_lease:
-            if worker and not regional:
+        # A worker pool replaces the single dispatcher lease with per-session fenced claims.
+        pooled = bool(regional) or harness.store.fenced
+        with (dispatcher_lease(harness.store.path) if worker and not pooled else nullcontext()) as check_lease:
+            if worker and not pooled:
                 harness.store.recover()
             if harness.exporter:
                 harness.exporter.thread.start()
             stop = asyncio.Event()
             delivery = asyncio.create_task(harness.channels.deliver(stop)) if harness.channels and worker else None
-            slots = regional.policy.slots if regional else 4
+            slots = regional.policy.slots if regional else getattr(harness, "worker_slots", 4)
             background = asyncio.create_task(dispatch_jobs(harness, stop, check_lease, slots=slots,
-                                                            distributed=bool(regional))) if worker else None
+                                                            distributed=pooled)) if worker else None
             app.state.dispatch = background
             app.state.delivery = delivery
             feedback = harness.store.feedback
@@ -215,6 +218,17 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     else:
         from voice_agent.presentation.api.feedback import install_feedback
         install_feedback(app, harness.store, authorize)
+        Device = Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{1,40}$")]
+
+        # Each client labels itself so a reconnect resumes from its own acknowledged journal position.
+        @app.get("/sessions/{sid}/cursor")
+        def local_cursor(sid: str, device: Device, actor: str = actor_dep):
+            return {"sequence": harness.store.coordination.cursor(actor, device, sid)}
+
+        @app.put("/sessions/{sid}/cursor")
+        def local_acknowledge(sid: str, device: Device, sequence: Annotated[int, Query(ge=0)],
+                              actor: str = actor_dep):
+            return {"sequence": harness.store.coordination.cursor(actor, device, sid, sequence)}
 
     @app.get("/quality/consent")
     def quality_consent(actor: str = actor_dep):

@@ -54,3 +54,14 @@ Exercise the 100-session load target with concurrent worker jobs and reconnects.
 ## Open review items
 
 Confirm initial calendar credentials and provider, consented speech corpus, hosted provider regions, retention periods and deployment recovery objectives before their respective integration gates. Hosted adapter costs, dialect performance, sandbox policy parity and realistic client latency remain unmeasured.
+
+## Deferred phases (TODO)
+
+The production plan of 13 December 2026 has seven phases. Phases 1, 3, 4 and 5 are implemented for a single workspace and verified locally (see [traceability](traceability.md#production-plan-phases-1-3-4-and-5)). The following phases are deferred by decision until their prerequisites exist.
+
+| Phase | Deferred work | Prerequisites before starting |
+|---|---|---|
+| 2 · Multi-user foundation | OIDC sign-in, organizations and roles, encrypted provider-credential vault, per-organization budgets, a guidance canary across users, tenant isolation across shared storage. | Choose an OIDC issuer. Decide the tenancy model: one database per workspace, which `regional.py` already enforces, or shared storage with row-level isolation. The existing [regional service](../src/voice_agent/regional.py) validates signed device tokens for one workspace and is the starting point. |
+| 6 · Multi-region deployment | Regional PostgreSQL, Redis, Opik and sandboxes, global routing, Terraform or OpenTofu, backup and failover drills, progressive delivery. | Choose a cloud and regions. Set retention, recovery point and recovery time objectives. Get a budget for duplicated regional infrastructure. One authoritative region per workspace stays the rule. |
+| 7 · Novex models | Permissioned training datasets, fine-tuning (SFT, DPO), distillation where licensed, a model registry and release gates. | A licensed base model, GPU compute, a consented and deduplicated dataset with a held-out split that development cannot read, and a recurring limitation that harness, prompt or routing changes have not fixed. [evaluate-candidate.py](../scripts/evaluate-candidate.py) is the gate a trained model must pass. |
+| Also deferred | Live Modal verification, live Telegram and WhatsApp delivery, WebRTC beyond 32 peers per service, device-targeted remote execution. | A Modal account, platform credentials, a media capacity plan, and the Phase 2 device identity. |

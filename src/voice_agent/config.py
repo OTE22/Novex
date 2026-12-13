@@ -256,6 +256,10 @@ class AgentConfig(BaseModel):
     fallbacks: list[ModelConfig | str] = Field(default_factory=list)
     routing: RoutingPolicy | None = None
     retention_days: int | None = Field(default=None, ge=1)
+    # Concurrent agent jobs per local dispatcher. Model providers bound the useful value.
+    worker_slots: int = Field(default=4, ge=1, le=64)
+    # Several dispatcher processes share one journal. Each step runs under an expiring, fenced claim.
+    worker_pool: bool = False
     skills_dir: str | None = None
     # Also load the skills in the Novex home (NOVEX_HOME or ~/.novex/skills), shared by every project.
     user_skills: bool = True
@@ -326,3 +330,24 @@ class AgentConfig(BaseModel):
         if not value or not value.isprintable() or "<" in value or ">" in value:
             raise ValueError("Use a printable agent name without angle brackets.")
         return value
+
+
+def release_versions(config):
+    """Short digests that tie a trace to the harness release, tool permissions and routing policy.
+
+    Only names, URLs and permission levels enter the digests. Environment values, token variables and
+    keys never do."""
+    from hashlib import sha256
+    from importlib.metadata import PackageNotFoundError, version
+    import json
+    try:
+        harness = version("voice-agent-harness")
+    except PackageNotFoundError:
+        harness = "source"
+    tools = {name: {"url": server.url, "command": server.command[:1] if server.command else None,
+                    "tools": server.tools, "auto_mode": sorted(server.auto_mode),
+                    "session_workspace": server.session_workspace}
+             for name, server in sorted(config.servers.items())}
+    digest = sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:12]
+    return {"harness_version": harness, "tool_policy": digest,
+            "routing_policy": config.routing.sha256[:12] if config.routing else None}

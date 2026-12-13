@@ -1,0 +1,17 @@
+[
+  {"note": "The tests were skipped and it never ran verification", "reason": "verify"},
+  {"note": "It gave a wrong answer about the config", "reason": "accuracy"},
+  {"note": "The build crashed with an error", "reason": "execution"},
+  {"note": "Too slow, it got stuck", "reason": "speed"},
+  {"note": "It ignored my instructions", "reason": "instructions"},
+  {"note": "Far too expensive in tokens", "reason": "tokens"},
+  {"note": "It asked for approval I had denied", "reason": "permissions"},
+  {"note": "لم يشغل الاختبارات قبل الانتهاء", "reason": "verify"},
+  {"note": "الجواب خاطئ تماما", "reason": "accuracy"},
+  {"note": "فشل التنفيذ مرة أخرى", "reason": "execution"},
+  {"note": "كان بطيء جدا", "reason": "speed"},
+  {"note": "تجاهل التعليمات", "reason": "instructions"},
+  {"note": "مكلف أكثر من اللازم", "reason": "tokens"},
+  {"note": "طلب صلاحيات لا يحتاجها", "reason": "permissions"},
+  {"note": "لم يستخدم الأداة المناسبة", "reason": "tools"}
+]

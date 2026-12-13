@@ -10,6 +10,7 @@ const initial = {
   progress: null, thought: null, account: null, restoring: false
 };
 export const MODES = ["manual", "accept-edits", "plan", "auto"];
+export const ROUTES = ["off", "quality", "balanced", "economy", "local"];
 export const modeOf = session => session?.plan_mode ? "plan" : session?.approval_mode || "manual";
 let state = initial, credential = "", generation = 0, stream, retry, loginAttempt = 0, restoring = null;
 const listeners = new Set();
@@ -228,6 +229,10 @@ export async function setMode(session, mode) {
   const result = await command("/sessions/" + session.id + "/manage", {action: "mode", value: mode, revision: session.revision});
   apply(result);
   return result;
+}
+export async function setRouting(session, value) {
+  if (!ROUTES.includes(value)) throw Error("Unknown routing choice.");
+  apply(await command("/sessions/" + session.id + "/manage", {action: "routing", value, revision: session.revision}));
 }
 export async function raiseBudget(session) {
   apply(await command("/sessions/" + session.id + "/manage", {action: "budget", value: "raise", revision: session.revision}));

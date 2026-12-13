@@ -116,9 +116,10 @@ class ModelRouter:
         if not passes(self.model):
             raise ValueError("Unqualified routing classifier.")
 
-    def order(self, providers, sid, messages):
+    def order(self, providers, sid, messages, *, mode=None, force=False):
+        """Rank the eligible providers. Only providers passed in are returned, so callers' limits hold."""
         cohort = int(sha256(sid.encode()).hexdigest()[:8], 16) % 100
-        if cohort >= self.policy.percent:
+        if not force and cohort >= self.policy.percent:
             return providers, "baseline"
         request = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")
         task = classify(self.model, request) if isinstance(request, str) else None
@@ -132,7 +133,7 @@ class ModelRouter:
                 continue
             rank = {"quality": (-quality, row.p95_ms, row.usd),
                     "economy": (row.usd, -quality, row.p95_ms),
-                    "balanced": (-quality, row.usd, row.p95_ms)}[self.policy.mode]
+                    "balanced": (-quality, row.usd, row.p95_ms)}[mode or self.policy.mode]
             ranked.append((rank, row.selector))
         if not ranked:
             return providers, "baseline"

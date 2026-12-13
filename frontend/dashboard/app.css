@@ -217,6 +217,8 @@ summary { cursor: pointer; }
 .mode-picker.mode-accept-edits select { color: #7a3fb0; border-color: #d9c4ee; background: #f8f2fd; }
 .mode-picker.mode-auto select { color: #9a5b00; border-color: #efd29f; background: #fff8ea; }
 .mode-picker.mode-plan select { color: #1f6a8a; border-color: #b9dbe9; background: #eef8fc; }
+.routing-picker.route-local select { color: #1d7a4a; border-color: #b7e2c8; background: #eefaf3; }
+.routing-picker:not(.route-off):not(.route-local) select { color: #8a3fb0; border-color: #e0c8ef; background: #faf3fd; }
 .usage-footer { display: inline-flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center; }
 .usage-footer > span { display: inline-flex; align-items: center; gap: 5px; }
 .tier { font-weight: 600; color: var(--ink); }

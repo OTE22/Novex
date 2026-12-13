@@ -333,3 +333,56 @@ def test_terminal_usage_thinking_and_budget_commands(tmp_path, monkeypatch, caps
     state = harness.get("local", sid)
     assert state["budget_raises"] == 1 and state["usage"]["calls"] == 2 and state["message"] == "Answer."
     assert (tmp_path / "client" / "terminal.sqlite3").exists()
+
+
+def test_retyped_turn_after_lost_response_replays_original_command(monkeypatch):
+    state = {"id": "abc", "sequence": 1, "revision": 5, "status": "idle", "pending": None,
+             "history": [], "timezone": "UTC", "message": ""}
+    receipts, attempts = {}, []
+    def request(path, body=None):
+        if path == "/configuration":
+            return {}
+        if "/events?" in path:
+            return []
+        if path == "/sessions/abc":
+            return dict(state)
+        assert path == "/sessions/abc/turns"
+        attempts.append(dict(body))
+        key = body["command_id"]
+        if key in receipts:
+            if receipts[key][0] != body:
+                raise RuntimeError('HTTP 409: {"detail":"Command ID reused for a different request."}')
+            return receipts[key][1]
+        if body["revision"] != state["revision"]:
+            raise RuntimeError('HTTP 409: {"detail":"Session changed. Review the current revision."}')
+        state.update(revision=state["revision"] + 1, sequence=state["sequence"] + 1, status="queued")
+        receipts[key] = (dict(body), dict(state))
+        if len(attempts) == 1:
+            raise RuntimeError("Service unavailable: connection reset.")
+        return dict(state)
+
+    commands = iter(["Run the tests", "Run the tests", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(commands))
+    run_terminal(request, "abc", "UTC")
+    assert len(receipts) == 1
+    assert attempts[0] == attempts[1]
+    assert state["revision"] == 6
+
+
+def test_retyped_turn_resubmits_when_original_never_committed():
+    from voice_agent.presentation.cli.terminal import UnacknowledgedTurn, submit_chat_text
+    state = {"revision": 3, "history": []}
+    sent = []
+    def request(path, body=None):
+        if body is None:
+            return dict(state)
+        sent.append(dict(body))
+        if body["revision"] != state["revision"]:
+            raise RuntimeError('HTTP 409: {"detail":"Session changed. Review the current revision."}')
+        return {"revision": state["revision"] + 1}
+    memo = UnacknowledgedTurn()
+    memo.remember("/sessions/abc", {"text": "hi", "command_id": "old", "revision": 2})
+    receipt = submit_chat_text(request, "/sessions/abc", {"text": "hi", "command_id": "new"}, memo)
+    assert receipt == {"revision": 4}
+    assert [b["command_id"] for b in sent] == ["old", "new"]
+    assert memo.entry is None

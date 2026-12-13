@@ -578,7 +578,9 @@ class AgentHarness:
             started_ns = time_ns()
             try:
                 if hasattr(type(self.model), "respond_to_session"):
-                    reply = self.model.respond_to_session(messages, tools, emit, self.store, owner, state["id"], **progress)
+                    routed = {"routing": state["routing"]} if state.get("routing") else {}
+                    reply = self.model.respond_to_session(messages, tools, emit, self.store, owner, state["id"],
+                                                          **progress, **routed)
                 else:
                     reply = self.model.respond(messages, tools, emit, **progress)
             except Exception as exc:
@@ -591,7 +593,7 @@ class AgentHarness:
             served_info = info if served == selector else self._model_facts(served)[1]
             thinking_ms = self.live.get(owner, state["id"]).get("thinking_ms", 0)
             call = record_call(state, reply, served, served_info, (monotonic() - started) * 1000, thinking_ms)
-            if getattr(self.model, "router", None) and "routing" in reply:
+            if isinstance(reply.get("routing"), dict):
                 call["routing"] = reply["routing"]
                 state["last_routing"] = reply["routing"]
             if self.exporter:
@@ -765,8 +767,8 @@ class AgentHarness:
         return proposal
 
     def dispatch_one(self, job=None, *, lease=None):
-        if getattr(self.store, "command_limits", None) and not lease:
-            raise RuntimeError("Claim a regional step before dispatch.")
+        if getattr(self.store, "fenced", False) and not lease:
+            raise RuntimeError("Claim a session step before dispatch.")
         if job is None:
             job = self.store.next_job()
             if not job:

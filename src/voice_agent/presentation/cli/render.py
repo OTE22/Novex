@@ -6,6 +6,7 @@ import shutil
 import sys
 
 from voice_agent.application.tool_activity import completed_tool, result_metrics
+from voice_agent.presentation.cli.theme import Palette, detect_depth
 
 
 VERBS = {
@@ -19,8 +20,18 @@ VERBS = {
 }
 SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ASCII_SPINNER = ("-", "\\", "|", "/")
-CODES = {"bold": "1", "dim": "2", "italic": "3", "red": "31", "green": "32", "yellow": "33", "blue": "34",
-         "magenta": "35", "cyan": "36", "gray": "90", "orange": "38;5;209"}
+# Two-row half-block wordmark; each row has the same width so a column gradient lines up.
+WORDMARK = ("█▄ █ █▀█ █ █ █▀▀ ▀▄▀", "█ ▀█ █▄█ ▀▄▀ ██▄ █ █")
+ROUTING_LABELS = {"local": "local only", "quality": "auto · quality", "balanced": "auto · balanced",
+                  "economy": "auto · economy"}
+
+
+def blend(stops, t):
+    """Interpolate an RGB colour at position t (0..1) along evenly spaced gradient stops."""
+    t = max(0.0, min(1.0, t)) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2)
+    f = t - i
+    return tuple(round(a + (b - a) * f) for a, b in zip(stops[i], stops[i + 1]))
 
 
 def tokens(count):
@@ -180,13 +191,18 @@ class Renderer:
             self.unicode = True
         except (UnicodeEncodeError, LookupError):
             self.unicode = False
-        self.color = (theme != "plain" and not os.environ.get("NO_COLOR")
-                      and getattr(stream, "isatty", lambda: False)() and enable_windows_ansi())
+        depth = detect_depth(stream, theme)
+        if depth != "none" and not enable_windows_ansi():
+            depth = "none"
+        self.palette = Palette(theme, depth)
+        self.theme = "plain" if theme == "plain" else self.palette.name
+        self.color = depth != "none"
         self.bullet = "●" if self.unicode else "*"
         self.branch = "⎿" if self.unicode else "`-"
         self.ok = "✓" if self.unicode else "+"
         self.fail = "✗" if self.unicode else "x"
         self.prompt = "❯ " if self.unicode else "> "
+        self.truecolor = depth == "truecolor"
 
     def fit(self, text):
         """Replace symbols, then any character, that the output encoding cannot show."""
@@ -196,10 +212,45 @@ class Renderer:
             text = text.replace(symbol, plain)
         return text.encode(self.encoding, "replace").decode(self.encoding)
 
+    @property
+    def depth(self):
+        """The colour depth in use. A caller may force colour on, which then uses at least 256 colours."""
+        if not self.color:
+            return "none"
+        if self.truecolor:
+            return "truecolor"
+        return self.palette.depth if self.palette.depth in {"16", "256"} else "256"
+
     def paint(self, text, *styles):
+        """Apply semantic tokens (accent, tool, success, …), legacy colour names and attributes."""
         if not self.color or not styles:
             return text
-        return "\033[" + ";".join(CODES[s] for s in styles) + "m" + text + "\033[0m"
+        return self.palette.paint(text, styles, self.depth)
+
+    def rgb(self, text, color, bold=False):
+        """Paint text in an exact colour, reduced to the terminal's colour depth."""
+        if not self.color:
+            return text
+        return "\033[" + ("1;" if bold else "") + self.palette.foreground(color, self.depth) + "m" + text + "\033[0m"
+
+    def gradient(self, text, bold=False, offset=0.0, span=None):
+        """Colour each visible character along the accent-to-agent gradient of the theme."""
+        if not self.color:
+            return text
+        stops = (self.palette.rgb("accent"), self.palette.rgb("thinking"), self.palette.rgb("agent"))
+        span = span or max(len(text) - 1, 1)
+        return "".join(c if c == " " else self.rgb(c, blend(stops, (i + offset) / span), bold)
+                       for i, c in enumerate(text))
+
+    def key(self, text):
+        """A keyboard shortcut shown as a small inverse chip."""
+        if not self.color:
+            return text
+        return self.paint(" " + text + " ", "inverse", "muted")
+
+    def pill(self, text, token):
+        """A bracketed badge such as [EXEC], bold in its semantic colour."""
+        return self.paint("[" + text + "]", token, "bold")
 
     @staticmethod
     def width():
@@ -211,12 +262,19 @@ class Renderer:
 
     # Header and status ---------------------------------------------------------------------------------------
 
-    def box(self, rows, color="orange"):
-        """Draw rows of (plain text, painted text) inside a rounded frame sized to the widest row."""
-        width = min(max(len(plain) for plain, _ in rows) + 4, self.width() - 2)
+    def box(self, rows, color="orange", title=""):
+        """Draw rows of (plain text, painted text) inside a rounded frame sized to the widest row.
+
+        A title sits in the top border, like a window caption."""
+        width = min(max([len(plain) for plain, _ in rows] + [len(title) + 6]) + 4, self.width() - 2)
         h, v = ("─", "│") if self.unicode else ("-", "|")
         tl, tr, bl, br = ("╭", "╮", "╰", "╯") if self.unicode else ("+", "+", "+", "+")
-        out = [self.paint(tl + h * (width - 2) + tr, color)]
+        if title:
+            caption = " " + title + " "
+            out = [self.paint(tl + h * 2, color) + self.gradient(caption, bold=True)
+                   + self.paint(h * max(width - 4 - len(caption), 0) + tr, color)]
+        else:
+            out = [self.paint(tl + h * (width - 2) + tr, color)]
         for plain, painted in rows:
             if len(plain) > width - 4:
                 cut = width - 5
@@ -241,9 +299,20 @@ class Renderer:
         star = "✻ " if self.unicode else "* "
         model = clean(profile.get("model") or "no model configured")
         tier = self.tier(profile)
-        rows = [(star + "Welcome to " + clean(name), self.paint(star, "orange") + self.paint("Welcome to " + clean(name), "bold")),
-                ("", "")]
+        rows = []
+        if self.unicode and self.color and clean(name).lower() == "novex" and self.width() >= 60:
+            span = len(WORDMARK[0]) - 1
+            for line in WORDMARK:
+                rows.append(("  " + line, "  " + self.gradient(line, bold=True, span=span)))
+            rows.append(("", ""))
+        dot = "●" if self.unicode else "*"
+        live = self.paint(dot, "green") if model != "no model configured" else self.paint(dot, "yellow")
+        rows += [(star + "Welcome to " + clean(name) + "  " + dot + " ready",
+                  self.paint(star, "orange") + self.paint("Welcome to " + clean(name), "bold") + "  " + live
+                  + self.paint(" ready", "gray")), ("", "")]
         facts = [("model", model + (f"  ({tier})" if tier else "")), ("mode", mode)]
+        if state.get("routing"):
+            facts.append(("routing", ROUTING_LABELS.get(state["routing"], clean(state["routing"]))))
         window = (profile.get("model_info") or {}).get("context")
         if window:
             facts.append(("context", f"{tokens(window)} tokens"))
@@ -253,8 +322,13 @@ class Renderer:
         facts.append(("session", state["id"][:12]))
         for label, value in facts:
             rows.append((f"  {label:<9} {value}", self.paint(f"  {label:<9} ", "gray") + value))
-        lines = self.box(rows)
-        lines.append(self.paint("  / commands · shift+tab mode · esc interrupt · ctrl+o last thought · /cost usage", "gray"))
+        lines = self.box(rows, title=clean(name) if self.unicode else "")
+        hints = (("/", "commands"), ("shift+tab", "mode"), ("esc", "interrupt"), ("ctrl+o", "last thought"),
+                 ("/model auto", "routing"))
+        if self.color:
+            lines.append("  " + "  ".join(self.key(k) + " " + self.paint(v, "gray") for k, v in hints))
+        else:
+            lines.append("  " + " · ".join(f"{k} {v}" for k, v in hints))
         return self.fit("\n".join(lines))
 
     # Live status, context and usage ---------------------------------------------------------------------------
@@ -291,6 +365,10 @@ class Renderer:
         sep = self.paint(" · ", "gray")
         pieces = [badge] if badge else []
         pieces.append(self.paint(model, "bold") + (self.paint(f" ({tier})", "gray") if tier else ""))
+        routing = state.get("routing")
+        if routing:
+            label = ROUTING_LABELS.get(routing, clean(routing))
+            pieces.append(self.paint(label, "green" if routing == "local" else "magenta", "bold"))
         pieces.append(self.context_bar(used) + " " + self.paint(f"{round(used * 100)}% context", "gray"))
         spent = tokens(usage.get("total_tokens") or usage.get("input", 0) + usage.get("output", 0))
         cost = usage.get("cost")
@@ -561,24 +639,44 @@ class Renderer:
 
     def answer(self, text):
         out, fenced = [], False
+        bar = "│" if self.unicode else "|"
         for line in clean(text).splitlines():
             stripped = line.strip()
             if stripped.startswith("```"):
                 fenced = not fenced
                 label = stripped[3:].strip()
-                if fenced and label:
-                    out.append(self.paint("  " + label, "gray"))
+                if fenced:
+                    tab = ("╭─ " if self.unicode else "+- ") + (label or "code") + " "
+                    out.append(self.paint("  " + tab, "gray") if not label else
+                               self.paint("  " + tab[:3], "gray") + self.paint(label, "orange", "bold"))
+                else:
+                    out.append(self.paint("  ╰─" if self.unicode else "  +-", "gray"))
                 continue
             if fenced:
-                out.append(self.paint("  │ " if self.unicode else "  | ", "gray") + self.paint(line, "cyan"))
+                out.append(self.paint("  " + bar + " ", "gray") + self.paint(line, "cyan"))
                 continue
             heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
             if heading:
-                out.append(self.paint(heading.group(2), "bold"))
+                level = len(heading.group(1))
+                if level == 1:
+                    out.append(self.gradient(heading.group(2), bold=True))
+                else:
+                    mark = ("▍ " if self.unicode else "# ") if level == 2 else ""
+                    out.append(self.paint(mark, "orange") + self.paint(heading.group(2), "bold"))
+                continue
+            if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
+                out.append(self.paint(("─" if self.unicode else "-") * min(self.width() - 4, 48), "gray"))
+                continue
+            quote = re.match(r"^\s*>\s?(.*)$", line)
+            if quote:
+                out.append(self.paint("  " + bar + " ", "orange") + self.paint(self.inline(quote.group(1)), "italic"))
                 continue
             bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
             if bullet:
-                line = bullet.group(1) + ("• " if self.unicode else "- ") + bullet.group(2)
+                line = bullet.group(1) + self.paint("• " if self.unicode else "- ", "orange") + bullet.group(2)
+            numbered = re.match(r"^(\s*)(\d+)[.)]\s+(.*)$", line)
+            if numbered:
+                line = numbered.group(1) + self.paint(numbered.group(2) + ".", "orange", "bold") + " " + numbered.group(3)
             out.append(self.inline(line))
         return self.fit("\n".join(out))
 
@@ -586,9 +684,12 @@ class Renderer:
         if not self.color:
             return line
         line = re.sub(r"\*\*(.+?)\*\*", lambda m: self.paint(m.group(1), "bold"), line)
+        line = re.sub(r"(?<![*\w])\*([^*\s][^*]*?)\*(?![*\w])", lambda m: self.paint(m.group(1), "italic"), line)
+        line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+                      lambda m: self.paint(m.group(1), "blue") + self.paint(" (" + m.group(2) + ")", "gray"), line)
         return re.sub(r"`([^`]+)`", lambda m: self.paint(m.group(1), "cyan"), line)
 
     def notice(self, kind, text):
         styles = {"ok": ("green",), "error": ("red",), "warn": ("yellow",), "info": ("gray",)}[kind]
-        mark = {"ok": self.ok, "error": self.fail, "warn": "!", "info": self.branch}[kind]
-        return self.fit(self.paint(mark, *styles) + " " + self.paint(clean(text), *(styles if kind != "ok" else ())))
+        mark = {"ok": self.ok, "error": self.fail, "warn": "▲" if self.unicode else "!", "info": self.branch}[kind]
+        return self.fit(self.paint(mark, *styles, "bold") + " " + self.paint(clean(text), *(styles if kind != "ok" else ())))

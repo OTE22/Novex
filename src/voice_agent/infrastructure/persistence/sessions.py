@@ -39,6 +39,8 @@ class SessionStore:
         self.path = path
         self.coordination = Coordination(self)
         self.command_limits = None
+        # Fenced stores accept a worker's step only while its expiring claim is current.
+        self.fenced = False
         self.feedback = None
         self.on_command_committed = None
         self._writer = Lock()
@@ -217,7 +219,7 @@ class SessionStore:
                     db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
                                (encoded, owner, row["key"]))
             for table in ("events", "artifacts", "activity", "model_continuations", "learning_items",
-                          "device_cursors", "worker_claims", "quality_signals"):
+                          "device_cursors", "worker_claims", "quality_signals", "quality_outcomes"):
                 db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
             withdraw(db, session=sid)
             db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
@@ -256,7 +258,7 @@ class SessionStore:
 
     def advance(self, owner, state, expected_sequence, kind, artifacts=(), *, continuation=None, lease=None):
         with self._connection(write=True) as db:
-            if self.command_limits and not self.coordination.owns(db, state["id"], lease):
+            if self.fenced and not self.coordination.owns(db, state["id"], lease):
                 return False
             current = self._load(db, owner, state["id"])
             if current["sequence"] != expected_sequence:
@@ -270,13 +272,13 @@ class SessionStore:
             return True
 
     def recover(self):
-        # A regional peer may be executing the action. Only recover after its lease expires.
+        # A peer worker may be executing the action. Only recover after its claim expires.
         recovered = []
         with self._connection(write=True) as db:
             rows = db.execute("SELECT owner,state FROM sessions WHERE status='executing'").fetchall()
             for row in rows:
                 state = json.loads(row["state"])
-                if self.command_limits and db.execute(
+                if self.fenced and db.execute(
                         "SELECT 1 FROM worker_claims WHERE session=? AND expires>?",
                         (state["id"], self.coordination.now(db))).fetchone():
                     continue
@@ -392,7 +394,7 @@ class SessionStore:
             for sid in expired:
                 withdraw(db, session=sid)
                 for table in ("deliveries", "events", "activity", "artifacts", "model_continuations", "learning_items",
-                              "device_cursors", "worker_claims", "quality_signals"):
+                              "device_cursors", "worker_claims", "quality_signals", "quality_outcomes"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         return expired

@@ -8,7 +8,7 @@ from voice_agent.infrastructure.sandbox.learning import test_guidance
 from voice_agent.infrastructure.observability.opik import OpikExporter
 from voice_agent.application.harness import AgentHarness
 from voice_agent.application.scheduler import Scheduler
-from voice_agent.config import AgentConfig
+from voice_agent.config import AgentConfig, release_versions
 from voice_agent.home import novex_home, prepare_home, user_skills
 from voice_agent.infrastructure.mcp.registry import MCPRegistry
 from voice_agent.infrastructure.everyday_tools import EverydayRegistry
@@ -67,6 +67,10 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
                            max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
                            budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
     harness.auto_tools, harness.mcp_stdio = auto_tools, stdio
+    harness.worker_slots = config.worker_slots
+    harness.release = release_versions(config)
+    if config.worker_pool:
+        harness.store.fenced = True
     harness.learning_test = test_guidance
     harness.tool_limit = config.context_tools
     if "knowledge" in config.servers:
@@ -117,6 +121,7 @@ def build_harness(directory, config_path=None):
     harness.exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name,
                                    config.opik_content) if config.opik_endpoint else None
     if harness.exporter:
+        harness.exporter.versions = harness.release
         harness.profile["opik_project"] = harness.exporter.project
         harness.store.on_command_committed = harness.exporter.submit
     if config.channels:

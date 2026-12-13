@@ -118,3 +118,111 @@ def test_router_rejects_outside_policy(tmp_path, failure):
         cfg["routing"]["scores"][0]["selector"] = "unregistered"
     with pytest.raises(ValueError):
         build_agent(AgentConfig(**cfg), config_dir=DATA, database=tmp_path/"test.db")
+
+
+def routed_turn(h, sid, text, key):
+    state = h.get("local", sid)
+    h.submit("local", sid, text, state["revision"], key)
+    assert h.dispatch_one()
+    return h.get("local", sid)
+
+
+def test_model_auto_opts_a_session_in_regardless_of_rollout(tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(ChatModel, "respond", lambda model, *a, **k: called.append(model.selector) or {"content": "ok"})
+    h = build_agent(AgentConfig(**config(percent=0)), config_dir=DATA, database=tmp_path / "test.db")
+    try:
+        sid = h.start("local", "UTC", "start")["id"]
+        assert routed_turn(h, sid, "debug the code", "one")["last_routing"]["task"] == "baseline"
+        revision = h.get("local", sid)["revision"]
+        opted = h.manage("local", sid, "routing", "quality", revision, "auto")
+        assert h.manage("local", sid, "routing", "quality", revision, "auto") == opted
+        with pytest.raises(Conflict):
+            h.manage("local", sid, "routing", "economy", revision, "stale")
+        state = routed_turn(h, sid, "debug the code again", "two")
+        assert called == ["base", "code"]
+        assert state["last_routing"] == {**state["last_routing"], "task": "coding", "mode": "quality",
+                                         "requested": "quality"}
+        with pytest.raises(ValueError):
+            h.manage("local", sid, "routing", "fastest", state["revision"], "bad")
+    finally:
+        h.store.close()
+
+
+def test_local_session_never_falls_back_to_a_remote_provider(tmp_path, monkeypatch):
+    import httpx
+    called = []
+    def respond(model, *args, **kwargs):
+        called.append(model.selector)
+        request = httpx.Request("POST", model.config.url)
+        raise httpx.HTTPStatusError("down", request=request, response=httpx.Response(503, request=request))
+    monkeypatch.setattr(ChatModel, "respond", respond)
+    cfg = AgentConfig(model={"model": "local", "url": "http://localhost:9000/chat"},
+                      fallbacks=[{"model": "cloud", "url": "https://api.example/chat"}])
+    h = build_agent(cfg, config_dir=tmp_path, database=tmp_path / "test.db")
+    try:
+        sid = h.start("local", "UTC", "start")["id"]
+        h.manage("local", sid, "routing", "local", 0, "private")
+        state = routed_turn(h, sid, "summarize my private notes", "ask")
+        assert state["status"] == "failed" and called == ["local"]
+        # Without the limit, the same failure falls back to the remote provider as configured.
+        sid2 = h.start("local", "UTC", "start2")["id"]
+        called.clear()
+        routed_turn(h, sid2, "summarize", "ask2")
+        assert called == ["local", "cloud"]
+    finally:
+        h.store.close()
+
+
+def test_local_limit_without_any_local_model_refuses_to_call(tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(ChatModel, "respond", lambda model, *a, **k: called.append(model.selector) or {"content": "ok"})
+    h = build_agent(AgentConfig(model={"model": "cloud", "url": "https://api.example/chat"}),
+                    config_dir=tmp_path, database=tmp_path / "test.db")
+    try:
+        sid = h.start("local", "UTC", "start")["id"]
+        h.manage("local", sid, "routing", "local", 0, "private")
+        state = routed_turn(h, sid, "hello", "ask")
+        assert state["status"] == "failed" and "local models" in state["message"] and called == []
+        # Ranked modes need an approved routing policy.
+        sid2 = h.start("local", "UTC", "s2")["id"]
+        h.manage("local", sid2, "routing", "economy", 0, "auto")
+        state = routed_turn(h, sid2, "hello", "ask2")
+        assert state["status"] == "failed" and "routing policy" in state["message"] and called == []
+    finally:
+        h.store.close()
+
+
+def test_budget_stops_an_auto_routed_session_before_any_model_call(tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(ChatModel, "respond", lambda model, *a, **k: called.append(model.selector) or {
+        "content": "ok", "usage": {"prompt_tokens": 3000, "completion_tokens": 100}})
+    h = build_agent(AgentConfig(**config(percent=0), budget={"session_tokens": 1000}),
+                    config_dir=DATA, database=tmp_path / "test.db")
+    try:
+        sid = h.start("local", "UTC", "start")["id"]
+        h.manage("local", sid, "routing", "economy", 0, "auto")
+        routed_turn(h, sid, "debug the code", "one")
+        calls = len(called)
+        state = routed_turn(h, sid, "debug more code", "two")
+        assert len(called) == calls and "Paused" in state["message"]
+    finally:
+        h.store.close()
+
+
+def test_offline_routing_comparison_reports_every_strategy():
+    import runpy
+    compare = runpy.run_path(str(DATA.parents[1] / "scripts/compare-routing.py"))["compare"]
+    from voice_agent.application.routing import RoutingPolicy
+    policy = RoutingPolicy.model_validate({**config()["routing"], "scores": [
+        dict(task=task, selector=name, trials=10, passed=passed, usd=usd, p95_ms=ms)
+        for task in ("coding", "explanation", "translation")
+        for name, passed, usd, ms in (("base", 8, 0.001, 400), ("code", 10 if task == "coding" else 8, 0.01, 900))]})
+    classifier = json.loads((DATA / "candidate-v1.json").read_text("utf-8"))
+    holdout = json.loads((DATA / "synthetic.json").read_text("utf-8"))["holdout"]
+    report = compare(policy, classifier, holdout)
+    s = report["strategies"]
+    assert set(s) == {"fixed:base", "fixed:code", "auto:quality", "auto:balanced", "auto:economy"}
+    assert s["auto:quality"]["expected_completion"] > s["fixed:base"]["expected_completion"]
+    assert s["auto:economy"]["mean_usd"] <= s["fixed:code"]["mean_usd"]
+    assert all(row["measured_prompts"] == report["prompts"] for row in s.values())

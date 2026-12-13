@@ -158,6 +158,7 @@ def create_regional_service():
     if policy.agent.opik_endpoint:
         from voice_agent.infrastructure.observability.opik import OpikExporter
         harness.exporter = OpikExporter(policy.agent.opik_endpoint, policy.agent.opik_project or policy.workspace, False)
+        harness.exporter.versions = harness.release
         harness.store.on_command_committed = harness.exporter.submit
     access = RegionalAccess(policy, Path(os.environ["NOVEX_ISSUER_KEY"]).read_bytes(), harness.store)
     return create_app(harness, {}, public_url=policy.origin, restrict_hosts=True, regional=access)

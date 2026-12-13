@@ -23,6 +23,13 @@ def repair_arguments(tool, arguments):
     if not isinstance(arguments, dict) or not isinstance(properties, dict):
         return arguments
     repaired = dict(arguments)
+    # Some servers' schema generators mark a defaulted field as required (Playwright MCP's screenshot `scale`).
+    # Supply only the default the server itself declares, never a guessed value.
+    required = tool.schema.get("required") if isinstance(tool.schema.get("required"), list) else []
+    for key in required:
+        spec = properties.get(key)
+        if key not in repaired and isinstance(spec, dict) and "default" in spec:
+            repaired[key] = spec["default"]
     for key, value in arguments.items():
         expected = (properties.get(key) or {}).get("type") if isinstance(properties.get(key), dict) else None
         if expected not in {"array", "object"} or not isinstance(value, str):

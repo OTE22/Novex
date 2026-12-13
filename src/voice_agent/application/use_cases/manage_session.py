@@ -5,6 +5,9 @@ from voice_agent.domain import Conflict
 from voice_agent.domain.entities.voice_session import VoiceSession
 
 
+ROUTING = {"quality", "balanced", "economy", "local", "off"}
+
+
 def change_mode(state, value):
     """Set the standing approval mode; it applies to proposals made after this command commits."""
     if value not in MODES:
@@ -43,7 +46,8 @@ def manage_session(store, owner, sid, action, value, revision, key):
             raise Conflict("Unarchive this session first.")
         if action == "fork":
             branch = VoiceSession(state["timezone"]).snapshot()
-            for field in ("history", "compaction", "context_start", "goal", "plan_mode", "read_only", "approval_mode"):
+            for field in ("history", "compaction", "context_start", "goal", "plan_mode", "read_only", "approval_mode",
+                          "routing"):
                 if field in state:
                     branch[field] = state[field]
             branch["forked_from"] = sid
@@ -65,6 +69,14 @@ def manage_session(store, owner, sid, action, value, revision, key):
             state["plan_mode"] = value != "off"
             if value not in {"on", "off", ""}:
                 return enqueue(state, value)
+        elif action == "routing":
+            # Model routing for this session. "local" is a privacy limit: only loopback models, fallbacks included.
+            if value not in ROUTING:
+                raise ValueError("Choose quality, balanced, economy, local or off.")
+            if value == "off":
+                state.pop("routing", None)
+            else:
+                state["routing"] = value
         elif action == "budget":
             if value != "raise":
                 raise ValueError("Use /budget raise to allow another budget's worth of model use.")

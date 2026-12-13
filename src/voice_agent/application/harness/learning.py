@@ -39,7 +39,8 @@ def eligible(state, *, account_rating=False):
 def reflect(state):
     """Reduce the latest objective's actual tool outcomes to anonymous observations."""
     calls = turn_tool_results(state.get("history", []))
-    errors = edits = 0
+    errors = edits = declined = 0
+    failed = False
     for function, raw in calls:
         try:
             payload = tool_payload(json.loads(raw))
@@ -47,16 +48,34 @@ def reflect(state):
             if isinstance(payload, dict) and payload.get("passed") is False:
                 metrics["tool_error"] = True
         except (TypeError, ValueError):
-            metrics = {}
-        failed = bool(metrics.get("tool_error") or metrics.get("exit_code", 0))
+            payload, metrics = None, {}
+        # A declined action is the permission gate working, not a tool failure.
+        refused = isinstance(payload, dict) and payload.get("declined") is True
+        declined += int(refused)
+        failed = not refused and bool(metrics.get("tool_error") or metrics.get("exit_code", 0))
         errors += int(failed)
         if not failed and function["name"] in {"repo__edit", "repo__write", "worker__edit", "worker__write"}:
             edits += 1
     usage = state.get("turn_usage", {})
     if usage.get("turn") != sum(m.get("role") == "user" for m in state.get("history", [])):
         usage = {}
-    return dict(calls=len(calls), failures=errors, edits=edits, verified=state.get("verified_this_turn") is True,
-                tokens=usage.get("input", 0) + usage.get("output", 0), model_ms=usage.get("ms", 0))
+    verified = state.get("verified_this_turn") is True
+    # Objective outcomes: an answer after a failed final step, or edits never checked, deserve review
+    # whatever the rating says.
+    return dict(calls=len(calls), failures=errors, edits=edits, verified=verified,
+                tokens=usage.get("input", 0) + usage.get("output", 0), model_ms=usage.get("ms", 0),
+                declined=declined, failed_last=failed, unverified_edits=edits if not verified else 0)
+
+
+def arabic_forms(words):
+    """Unify alef variants and drop a leading definite article, so "الأداة" matches "أداة"."""
+    forms = set()
+    for word in words:
+        plain = re.sub("[\u0623\u0625\u0622]", "\u0627", word)
+        forms.add(plain)
+        if plain.startswith("\u0627\u0644") and len(plain) > 3:
+            forms.add(plain[2:])
+    return forms
 
 
 def classify(note, facts, rating):
@@ -68,7 +87,8 @@ def classify(note, facts, rating):
                   "tools": "أداة الأدوات الادوات", "instructions": "تعليمات التعليمات تجاهل",
                   "speed": "بطيء بطيئ بطيئة بطء عالق", "tokens": "مكلف غالي تكلفة",
                   "permissions": "إذن صلاحيات الأذونات الصلاحيات"}
-        inferred = next((k for k, v in arabic.items() if words.intersection(v.split())), None)
+        stems = arabic_forms(words)
+        inferred = next((k for k, v in arabic.items() if stems.intersection(arabic_forms(v.split()))), None)
     if inferred:
         return inferred
     if facts["failures"] and rating != "good":

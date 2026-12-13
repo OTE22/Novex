@@ -113,6 +113,8 @@ class OpikExporter:
         self.queue = Queue(maxsize=4096)
         self.stop = Event()
         self.dropped = 0
+        # Release digests from release_versions(); every trace carries them for regression analysis.
+        self.versions = {}
         self.thread = Thread(target=self._export, daemon=True)
 
     @staticmethod
@@ -223,7 +225,8 @@ class OpikExporter:
                  "start_time": start.isoformat(), "end_time": end.isoformat(),
                  "input": {"event": kind, "step": state.get("steps", 0), "tool": tool}, "output": output,
                  "metadata": {"session": state["id"], "sequence": state["sequence"], "status": state["status"],
-                              "revision": state.get("revision"), "usage": state.get("usage", {}), "tool": tool}}
+                              "revision": state.get("revision"), "usage": state.get("usage", {}), "tool": tool,
+                              **self.versions}}
         now = time_ns()
         trace["id"] = opik_id(now, f"event/{state['id']}/{state['sequence']}")
         if state.get("last_routing"):

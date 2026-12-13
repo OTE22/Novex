@@ -75,8 +75,9 @@ def test_context_bar_colors_follow_the_compaction_threshold_and_fall_back_to_asc
     from voice_agent.presentation.cli.render import money, tokens
     colored = Renderer(Stream("utf-8", True), "dark")
     colored.color = True
-    assert "\033[32m" in colored.context_bar(0.3) and "\033[33m" in colored.context_bar(0.7)
-    assert "\033[31m" in colored.context_bar(0.9) and colored.context_bar(1.4).count("█") == 10
+    code = lambda token: "\033[" + colored.palette.foreground(colored.palette.rgb(token), colored.depth) + "m"
+    assert code("success") in colored.context_bar(0.3) and code("tool") in colored.context_bar(0.7)
+    assert code("error") in colored.context_bar(0.9) and colored.context_bar(1.4).count("█") == 10
     plain = Renderer(Stream("ascii", False), "plain")
     assert plain.context_bar(0.5) == "#####....."
     state = {"usage": {"total_tokens": 51300, "cost": 0.0123}, "context": {"used": 0.72},
@@ -132,3 +133,21 @@ def test_docker_card_explains_network_and_resolved_command():
         "verification": {"command": "pytest -q", "network": True, "image": "python:3.12-slim", "setup": True}})
     assert "Docker copy" in card and "network on" in card and "pytest -q" in card
     assert "setup may run" in card and "Runs on your computer" not in card
+
+
+def test_banner_footer_and_answer_show_routing_and_stay_plain_without_color():
+    plain = Renderer(Stream("utf-8", tty=False))
+    state = {"id": "abcdef123456789", "routing": "local", "context": {"used": 0.2}, "usage": {}}
+    banner = plain.banner("Novex", state, {"model": "ollama/qwen"}, "manual")
+    assert "local only" in banner and "Welcome to Novex" in banner and "\033[" not in banner
+    assert "█" not in banner  # the gradient wordmark needs colour
+    assert "local only" in plain.footer(state, {"model": "ollama/qwen"})
+    text = plain.answer("## Steps\n1. Run it\n> careful\n---\n```sh\nls\n```")
+    assert "▍ Steps" in text and "1. Run it" in text and "│ careful" in text and "╭─ sh" in text and "\033[" not in text
+    ascii_only = Renderer(Stream("ascii", tty=False)).banner("Novex", state, {"model": "m"})
+    ascii_only.encode("ascii")
+
+    colour = Renderer(Stream("utf-8", tty=True))
+    colour.color = True
+    wordmark = colour.banner("Novex", state, {"model": "m"})
+    assert "█" in wordmark and "\033[" in wordmark

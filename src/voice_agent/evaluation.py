@@ -513,6 +513,7 @@ def main():
         # and drains it before publishing the report. Evaluation traces always exclude content.
         if exporter and (args.live or args.sandbox_check or args.require_opik):
             harness.exporter = exporter
+            exporter.versions = harness.release
             harness.store.on_command_committed = exporter.submit
             exporter.thread.start()
         try:

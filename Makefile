@@ -8,6 +8,7 @@ eval:
 
 load:
 	uv run --frozen python evals/latency/load.py --sessions 100
+	uv run --frozen python evals/latency/service.py --sessions 100
 
 serve:
 	uv run --frozen voice-agent serve

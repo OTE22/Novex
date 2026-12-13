@@ -504,3 +504,37 @@ def test_operator_reconciles_an_interrupted_edit_in_the_dashboard(tmp_path):
             assert h.get("local", sid)["status"] == "done" and "old" in (root / "app.py").read_text()
         finally:
             browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_routing_picker_limits_the_session_through_the_shared_command_path(tmp_path):
+    token = "routing-token-fixture" * 3
+    h = build_harness(tmp_path)
+    h.model = SimpleNamespace(respond=lambda *args: {"content": "Answer ready."})
+    with serve(create_app(h, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("hello")
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            expect(page.locator("#conversation")).to_contain_text("Answer ready.")
+            picker = page.get_by_label("Model routing")
+            picker.select_option("local")
+            expect(picker).to_have_value("local")
+            sid, = [s["id"] for s in h.sessions("local")]
+            assert h.get("local", sid)["routing"] == "local"
+            page.reload()
+            expect(page.get_by_label("Model routing")).to_have_value("local")
+            page.get_by_label("Model routing").select_option("off")
+            expect(page.get_by_label("Model routing")).to_have_value("off")
+            assert "routing" not in h.get("local", sid)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        finally:
+            browser.close()
+            h.store.close()

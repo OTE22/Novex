@@ -99,6 +99,11 @@ def test_runtime_commits_and_tool_results_share_one_project(tmp_path):
     assert span["end_time"] >= span["start_time"] and span["output"]["outcome"] == "completed"
     assert span["output"]["characters_read"] > 0 and span["metadata"]["call_id"]
     assert all(s not in json.dumps([traces, spans]) for s in [str(profile), "chat_file_browsing"])
+    # Every committed event names the release, tool policy and routing policy that produced it.
+    events = [t for t in unique.values() if t["name"] in {"started", "tool_requested", "tool_completed"}]
+    assert events and all(t["metadata"]["harness_version"] and len(t["metadata"]["tool_policy"]) == 12
+                          and "routing_policy" in t["metadata"] for t in events)
+    assert len({t["metadata"]["tool_policy"] for t in events}) == 1
 
 
 def test_tool_spans_only_start_on_execution_and_close_with_errors(tmp_path, provider):

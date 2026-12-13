@@ -5,7 +5,7 @@ import {Activity, ArrowDownToLine, ArrowUp, AudioLines, BookOpen, ChevronDown, C
   CircleUserRound, ClipboardList, Code2, CornerDownLeft, Feather, MessageSquare, Mic, PanelLeft,
   PenLine, Search, Settings2, Square, Wrench, X} from "lucide-react";
 import {ConnectForm, Details, Dialog, ModelPanel, SearchChats, VoiceSettings} from "./panels.jsx";
-import {ApprovalCard, ModePicker, Thinking, ToolStep, TurnSummary, UsageFooter, Working, timeline} from "./agent.jsx";
+import {ApprovalCard, ModePicker, RoutingPicker, Thinking, ToolStep, TurnSummary, UsageFooter, Working, timeline} from "./agent.jsx";
 import * as ws from "./workspace.js";
 
 const mount = document.getElementById("root");
@@ -89,6 +89,7 @@ function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy
       <Waveform analyser={state.analyser}/><span>{state.partial}</span></div>}
     <div className="composer-controls">
       <ModePicker session={session}/>
+      <RoutingPicker session={session}/>
       <button type="button" className="tools-button" onClick={() => onPanel("details")}><Wrench size={15}/>Tools</button>
       <button type="button" className="icon-button voice-settings" title="Voice settings" aria-label="Voice settings"
         onClick={() => onPanel("voice")}><Settings2 size={17}/></button>

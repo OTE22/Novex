@@ -48,7 +48,8 @@ COMMANDS = {
     "/history": "Show the recorded conversation and tool calls.",
     "/steps": "Replay tool requests, approvals, execution and results in this session.",
     "/usage, /stats": "Show session turns, context size and usage reported for the main agent.",
-    "/model [NAME]": "Show the primary model or select provider/model-id. Browse with /models.",
+    "/model [NAME]": "Show the primary model or select provider/model-id. Browse with /models. "
+                     "/model auto [quality|balanced|economy|local|off] routes this session.",
     "/agents [ID]": "List or switch between conversations served by this agent.",
     "/rename NAME": "Rename an idle session.",
     "/archive, /unarchive": "Hide or restore an idle session. Use /sessions archived to list it.",
@@ -131,11 +132,76 @@ def print_history(state):
             print("  tool call", json.dumps(call["function"], ensure_ascii=True))
 
 
-def submit_chat_text(request, path, body):
+class UnacknowledgedTurn:
+    """Remember the exact body of a chat submission whose response was lost.
+
+    Retyping the same text in the same session resends that body unchanged, so the service
+    returns the original receipt instead of committing a second turn.
+    """
+
+    def __init__(self):
+        self.entry = None
+
+    def remember(self, path, body):
+        self.entry = (path, dict(body))
+
+    def replay(self, path, text):
+        if self.entry and self.entry[0] == path and self.entry[1].get("text") == text:
+            return self.entry[1]
+        return None
+
+    def clear(self):
+        self.entry = None
+
+
+def device_label():
+    """A stable, non-secret label for this computer's terminal journal cursor."""
+    import platform
+    import re
+    return ("terminal-" + re.sub(r"[^A-Za-z0-9_-]", "-", platform.node()))[:40]
+
+
+def acknowledge(request, path, device, sequence):
+    """Record how far this terminal has shown the journal. Older services lack the endpoint, so this is best-effort."""
+    try:
+        return request(f"{path}/cursor?device={device}&sequence={sequence}", method="PUT")["sequence"]
+    except Exception:
+        return None
+
+
+def lost_response(exc):
+    return str(exc).startswith("Service unavailable")
+
+
+def submit_chat_text(request, path, body, unacknowledged=None):
     """Bind new text at submission and retry a worker revision race once with the same command ID."""
+    replay = unacknowledged.replay(path, body["text"]) if unacknowledged else None
+    if replay is not None:
+        try:
+            receipt = request(path + "/turns", replay)
+            unacknowledged.clear()
+            return receipt
+        except RuntimeError as exc:
+            if lost_response(exc):
+                raise
+            unacknowledged.clear()
+            # A stale revision without a stored receipt proves the original never committed.
+            if not (str(exc).startswith("HTTP 409:") and "Session changed." in str(exc)):
+                raise
+    elif unacknowledged:
+        unacknowledged.clear()
+
+    def send(sent):
+        try:
+            return request(path + "/turns", sent)
+        except RuntimeError as exc:
+            if unacknowledged is not None and lost_response(exc):
+                unacknowledged.remember(path, sent)
+            raise
+
     latest = request(path)
     try:
-        return request(path + "/turns", {**body, "revision": latest["revision"]})
+        return send({**body, "revision": latest["revision"]})
     except RuntimeError as exc:
         if not (str(exc).startswith("HTTP 409:") and "Session changed." in str(exc)):
             raise
@@ -143,7 +209,7 @@ def submit_chat_text(request, path, body):
         if ([m for m in fresh["history"] if m["role"] == "user"] !=
                 [m for m in latest["history"] if m["role"] == "user"]):
             raise
-        return request(path + "/turns", {**body, "revision": fresh["revision"]})
+        return send({**body, "revision": fresh["revision"]})
 
 
 def share_launch_folder(request, state, folder):
@@ -187,6 +253,15 @@ def run_terminal(request, session_id, timezone, share_folder=None):
     if share_folder and not session_id:
         state = share_launch_folder(request, state, share_folder)
     journal_cursor = state["sequence"]
+    device = device_label()
+    if session_id:
+        try:
+            seen = request(session_path(session_id) + f"/cursor?device={device}")["sequence"]
+        except Exception:
+            seen = None
+        if seen and seen < state["sequence"]:
+            print(f"{state['sequence'] - seen} updates since this terminal last viewed the session.")
+    acknowledged = [None]
     stopped = Event()
     lock = Lock()
     workspace = TerminalWorkspace()
@@ -197,6 +272,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
     phase_since = monotonic()
     # The proposal most recently rendered for review. Approval binds to it, not to the state when typing began.
     shown = {}
+    unacknowledged = UnacknowledgedTurn()
     last_interrupt = 0.0
     # A mode chosen while a tool runs; applied by the reader once the call finishes.
     deferred = {}
@@ -417,6 +493,11 @@ def run_terminal(request, session_id, timezone, share_folder=None):
             try:
                 for event in request(path + f"/events?after={cursor}"):
                     observe(event["state"], event["kind"], from_journal=True)
+                with lock:
+                    shown_up_to = journal_cursor if path == session_path(state["id"]) else None
+                if shown_up_to and acknowledged[0] != (path, shown_up_to):
+                    acknowledge(request, path, device, shown_up_to)
+                    acknowledged[0] = (path, shown_up_to)
                 with lock:
                     busy = state["status"] in {"queued", "approved", "executing"}
                 if busy or live.get("active"):
@@ -837,6 +918,14 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         else:
                             print("Reported usage: unreported")
                     continue
+                if command == "/model" and arg.split()[:1] == ["auto"]:
+                    choice = (arg.split() + ["balanced"])[1]
+                    latest = request(path)
+                    updated = request(path + "/manage", {"command_id": uuid4().hex, "revision": latest["revision"],
+                                                         "action": "routing", "value": choice})
+                    observe(updated)
+                    print(renderer.notice("ok", "Model routing: " + (updated.get("routing") or "configured order")))
+                    continue
                 if command == "/model":
                     profile = request("/configuration/model", {"model": arg}) if arg else request("/configuration")
                     print("Model:", terminal_text(profile.get("model") or "unconfigured"))
@@ -892,7 +981,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         payload = workspace.compose(sid, text)
                     body["text"] = payload
                     if command == "/knowledge" or not command.startswith("/") or command.startswith("//"):
-                        receipt = submit_chat_text(request, path, body)
+                        receipt = submit_chat_text(request, path, body, unacknowledged)
                     else:
                         receipt = request(path + "/turns", body)
                     observe(receipt)

@@ -246,7 +246,18 @@ class FallbackModel:
             return None
         return self.catalog.model_info(selector)
 
-    def respond_to_session(self, messages, tools, on_text, store, owner, sid, on_progress=None):
+    def eligible(self, routing):
+        """Providers a session may use. "local" admits loopback models only, fallbacks included, never widening."""
+        if routing != "local":
+            return self.providers
+        from voice_agent.config import loopback_endpoint
+        local = tuple(p for p in self.providers if loopback_endpoint(p.config.url))
+        if not local:
+            raise ValueError("This session is limited to local models and none is configured. "
+                             "Add a loopback model or use /model auto off.")
+        return local
+
+    def respond_to_session(self, messages, tools, on_text, store, owner, sid, on_progress=None, routing=None):
         ids = [call["id"] for m in messages for call in m.get("tool_calls", [])]
         private = store.model_continuations(owner, sid, ids)
         prepared = []
@@ -255,11 +266,21 @@ class FallbackModel:
             if calls and calls[0]["id"] in private:
                 message = {**message, "_novex_continuation": private[calls[0]["id"]]}
             prepared.append(message)
+        providers = self.eligible(routing)
+        ranked = routing in {"quality", "balanced", "economy"}
+        if ranked and not self.router:
+            raise ValueError("Automatic routing needs an approved routing policy in the profile. Use /model auto off.")
         if self.router and not has_images(prepared):
-            order, task = self.router.order(self.providers, sid, prepared)
+            # An explicit /model auto choice opts this session in, whatever the rollout percentage.
+            mode = routing if ranked else None
+            order, task = self.router.order(providers, sid, prepared, mode=mode, force=ranked)
             reply = self.respond(prepared, tools, on_text, on_progress, order=order)
             return {**reply, "routing": {"task": task, "classifier": self.router.policy.sha256,
-                                         "mode": self.router.policy.mode}}
+                                         "mode": mode or self.router.policy.mode,
+                                         **({"requested": routing} if routing else {})}}
+        if routing:
+            reply = self.respond(prepared, tools, on_text, on_progress, order=providers)
+            return {**reply, "routing": {"task": None, "mode": "configured", "requested": routing}}
         return self.respond(prepared, tools, on_text, on_progress)
 
     def respond(self, messages, tools, on_text=None, on_progress=None, *, order=None):
