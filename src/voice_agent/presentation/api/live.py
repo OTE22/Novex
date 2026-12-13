@@ -1,6 +1,7 @@
 """Deliver sequenced events over SSE, using Redis notifications as optional wakeups."""
 import asyncio
 import json
+from time import time
 
 from fastapi.responses import StreamingResponse
 from voice_agent.application.ports.event_bus import session_channel
@@ -25,6 +26,10 @@ def live_stream(harness, owner, sid, after, request, include_thinking=True):
                         await sub.aclose()
                     sub = None
             while not await request.is_disconnected():
+                if hasattr(getattr(request, "state", None), "expires"):
+                    if (time() >= request.state.expires or not await asyncio.to_thread(
+                            harness.store.coordination.authorize, owner, request.state.device, None)):
+                        return
                 try:
                     rows = await asyncio.to_thread(harness.events, owner, sid, cursor)
                 except Missing:

@@ -226,6 +226,8 @@ class OpikExporter:
                               "revision": state.get("revision"), "usage": state.get("usage", {}), "tool": tool}}
         now = time_ns()
         trace["id"] = opik_id(now, f"event/{state['id']}/{state['sequence']}")
+        if state.get("last_routing"):
+            trace["metadata"]["routing"] = state["last_routing"]
         turn_start = state.get("turn_started_ns")
         turn_id = opik_id(turn_start, f"turn/{state['id']}/{turn_start}") if turn_start else None
         if kind == "turn_submitted" and state.get("superseded_turn"):

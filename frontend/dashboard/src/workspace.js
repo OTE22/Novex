@@ -54,14 +54,30 @@ export async function refreshSessions() {
 
 async function command(path, body) {
   const key = JSON.stringify([path, body]);
-  const id = receipts.get(key) || crypto.randomUUID();
-  receipts.set(key, id);
+  // Persist only a digest and an opaque command ID until the receipt arrives.
+  let slot, saved;
   try {
-    const result = await api(path, {...body, command_id: id});
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    slot = "novex.pending." + btoa(String.fromCharCode(...new Uint8Array(bytes)));
+    saved = sessionStorage.getItem(slot);
+  } catch { /* Storage can be disabled. In-memory retries still use the original ID. */ }
+  const id = receipts.get(key) || saved || crypto.randomUUID();
+  receipts.set(key, id);
+  try { if (slot) sessionStorage.setItem(slot, id); } catch {}
+  function forget() {
     receipts.delete(key);
+    try { if (slot && sessionStorage.getItem(slot) === id) sessionStorage.removeItem(slot); } catch {}
+  }
+  try {
+    const send = () => api(path, {...body, command_id: id});
+    const result = await send().catch(error => {
+      if ((error.status && ![502, 503, 504].includes(error.status)) || receipts.get(key) !== id) throw error;
+      return send();
+    });
+    forget();
     return result;
   } catch (e) {
-    if (e.status && e.status < 500) receipts.delete(key);
+    if (e.status && e.status < 500) forget();
     throw e;
   }
 }
@@ -156,6 +172,9 @@ export function disconnect() {
   ++loginAttempt;
   invalidate();
   receipts.clear();
+  try {
+    for (const k of Object.keys(sessionStorage)) if (k.startsWith("novex.pending.")) sessionStorage.removeItem(k);
+  } catch {}
   credential = "";
   link(null);
   update(initial);

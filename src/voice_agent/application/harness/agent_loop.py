@@ -314,7 +314,7 @@ class AgentHarness:
             return text
         return None
 
-    def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False):
+    def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False, account_rating=False):
         """Route typed commands for learning and checkout selection separately from model turns.
 
         A typed request in an operator session without a grant (one created before workspace_folder was set,
@@ -324,7 +324,7 @@ class AgentHarness:
             if parts[0] == "/learn" and len(parts) > 1 and parts[1].startswith("test "):
                 with self._learning_lock:
                     return learning.execute(self, owner, sid, text, revision, key, remote)
-            return learning.execute(self, owner, sid, text, revision, key, remote)
+            return learning.execute(self, owner, sid, text, revision, key, remote, account_rating=account_rating)
         value = self.share_request(text)
         if value is not None:
             # Only a typed command from a configured, authenticated messaging sender can
@@ -468,7 +468,7 @@ class AgentHarness:
     def decide(self, owner, sid, action, revision, key):
         return decide_action(self.store, owner, sid, action, revision, key)
 
-    def _plan(self, owner, state, tools):
+    def _plan(self, owner, state, tools, lease=None):
         continuation = None
         if state.get("tool_batch"):
             proposal = state["tool_batch"]["remaining"].pop(0)
@@ -558,7 +558,7 @@ class AgentHarness:
 
             def emit(text):
                 frame = {**state, "fragment": text, "streamed": True}
-                if not self.store.advance(owner, frame, state["sequence"], "speech_segment"):
+                if not self.store.advance(owner, frame, state["sequence"], "speech_segment", lease=lease):
                     raise Conflict("Response superseded.")
                 state.update(sequence=frame["sequence"], streamed=True)
 
@@ -591,6 +591,9 @@ class AgentHarness:
             served_info = info if served == selector else self._model_facts(served)[1]
             thinking_ms = self.live.get(owner, state["id"]).get("thinking_ms", 0)
             call = record_call(state, reply, served, served_info, (monotonic() - started) * 1000, thinking_ms)
+            if getattr(self.model, "router", None) and "routing" in reply:
+                call["routing"] = reply["routing"]
+                state["last_routing"] = reply["routing"]
             if self.exporter:
                 self.exporter.model_call(state, started_ns, call, reply, messages)
             window = (served_info or {}).get("context") or window
@@ -761,7 +764,9 @@ class AgentHarness:
             proposal["verification"] = self.chat_files.verification_details(arguments)
         return proposal
 
-    def dispatch_one(self, job=None):
+    def dispatch_one(self, job=None, *, lease=None):
+        if getattr(self.store, "command_limits", None) and not lease:
+            raise RuntimeError("Claim a regional step before dispatch.")
         if job is None:
             job = self.store.next_job()
             if not job:
@@ -805,7 +810,7 @@ class AgentHarness:
                 tools[SEARCH.name] = SEARCH
             if state["status"] == "queued":
                 try:
-                    kind, continuation = self._plan(owner, state, tools)
+                    kind, continuation = self._plan(owner, state, tools, lease)
                 finally:
                     expected = state["sequence"]
             else:
@@ -821,7 +826,7 @@ class AgentHarness:
                     call.pop("upgrade", None)
                     state.update(status="awaiting_approval", message="Standing permission changed. Review this action.")
                     state["revision"] += 1
-                    if self.store.advance(owner, state, expected, "tool_requested") and self.exporter:
+                    if self.store.advance(owner, state, expected, "tool_requested", lease=lease) and self.exporter:
                         self.exporter.submit(state, "tool_requested")
                     return True
                 if call.get("file_version"):
@@ -829,7 +834,7 @@ class AgentHarness:
                     if files.edit_version(call["arguments"]["path"]) != call["file_version"]:
                         raise ValueError("File changed after the edit was proposed. Review the latest file before retrying.")
                 state.update(status="executing", message="External tool in progress.")
-                if not self.store.advance(owner, state, expected, "tool_started"):
+                if not self.store.advance(owner, state, expected, "tool_started", lease=lease):
                     return True
                 expected = state["sequence"]
                 if self.exporter:
@@ -877,7 +882,7 @@ class AgentHarness:
                             # Working updates are saved at most once a second; in between, a cheap read of the
                             # session still notices a cancel, so no helper starts another step after one.
                             if phase != "working" or monotonic() - saved[0] >= 1:
-                                if not self.store.advance(owner, state, expected, "subagent_" + phase):
+                                if not self.store.advance(owner, state, expected, "subagent_" + phase, lease=lease):
                                     raise Conflict("Delegation superseded.")
                                 expected = state["sequence"]
                                 saved[0] = monotonic()
@@ -936,7 +941,7 @@ class AgentHarness:
         if span:
             self.exporter.finish_tool(span, result, state["status"])
         state["last_step_ms"] = round((monotonic() - started) * 1000, 1)
-        if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation):
+        if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation, lease=lease):
             if self.exporter:
                 self.exporter.submit(state, kind)
             if self.knowledge and owner == "local" and state["status"] == "done" and state.get("question_pointer"):

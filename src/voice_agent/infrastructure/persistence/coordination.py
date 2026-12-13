@@ -1,0 +1,141 @@
+"""Transactional coordination shared by API replicas and workers on one workspace database."""
+from time import time
+from uuid import uuid4
+from voice_agent.domain import Conflict
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS workspace_binding (slot INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_cursors (
+    owner TEXT, device TEXT, session TEXT, seq BIGINT, PRIMARY KEY(owner,device,session));
+CREATE TABLE IF NOT EXISTS revoked_devices (owner TEXT, device TEXT, PRIMARY KEY(owner,device));
+CREATE TABLE IF NOT EXISTS command_counts (
+    owner TEXT, day BIGINT, total BIGINT, PRIMARY KEY(owner,day));
+CREATE TABLE IF NOT EXISTS worker_claims (
+    session TEXT PRIMARY KEY, token TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL);
+CREATE TABLE IF NOT EXISTS access_log (
+    id TEXT PRIMARY KEY, owner TEXT, device TEXT, operation TEXT, recorded DOUBLE PRECISION);
+CREATE TABLE IF NOT EXISTS quality_consent (
+    owner TEXT PRIMARY KEY, revision BIGINT, enabled INTEGER);
+CREATE TABLE IF NOT EXISTS quality_signals (
+    session TEXT, seq BIGINT, owner TEXT, category TEXT, rating TEXT, verified INTEGER, failed INTEGER,
+    PRIMARY KEY(session,seq));
+"""
+
+
+class Coordination:
+    """Bind a dedicated regional store, enforce workspace quotas and track device replay positions."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def bind(self, identity, limit, workspace_limit):
+        with self.store._connection(write=True) as db:
+            row = db.execute("SELECT identity FROM workspace_binding WHERE slot=1").fetchone()
+            if row is None:
+                if db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
+                    raise ValueError("Regional hosting needs a new, dedicated workspace database.")
+                db.execute("INSERT INTO workspace_binding VALUES (1,?)", (identity,))
+            elif row["identity"] != identity:
+                raise ValueError("This database belongs to a different workspace or region.")
+        self.store.command_limits = (limit, workspace_limit)
+
+    @staticmethod
+    def count(db, owner, limits):
+        day = int(time() // 86400)
+        for name, limit in zip((owner, "*"), limits):
+            row = db.execute("SELECT total FROM command_counts WHERE owner=? AND day=?", (name, day)).fetchone()
+            if row and row["total"] >= limit:
+                raise Conflict("Daily workspace or user command allowance reached.")
+            db.execute("""INSERT INTO command_counts VALUES(?,?,1) ON CONFLICT(owner,day)
+                          DO UPDATE SET total=command_counts.total+1""", (name, day))
+
+    def authorize(self, owner, device, operation):
+        with self.store._connection(write=bool(operation)) as db:
+            if db.execute("SELECT 1 FROM revoked_devices WHERE owner=? AND device=?", (owner, device)).fetchone():
+                return False
+            if operation:
+                db.execute("INSERT INTO access_log VALUES(?,?,?,?,?)", (uuid4().hex, owner, device, operation, time()))
+            return True
+
+    def revoke(self, owner, device):
+        with self.store._connection(write=True) as db:
+            db.execute("INSERT INTO revoked_devices VALUES(?,?) ON CONFLICT DO NOTHING", (owner, device))
+
+    def consent(self, owner, enabled=None, revision=None):
+        """Changes apply prospectively. Withdrawal purges this owner's contributions."""
+        with self.store._connection(write=enabled is not None) as db:
+            row = db.execute("SELECT * FROM quality_consent WHERE owner=?", (owner,)).fetchone()
+            old, version = (bool(row["enabled"]), row["revision"]) if row else (False, 0)
+            if enabled is not None and enabled != old:
+                if version != revision:
+                    raise Conflict("Refresh quality consent before changing it.")
+                version += 1
+                db.execute("""INSERT INTO quality_consent VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE
+                              SET revision=excluded.revision,enabled=excluded.enabled""", (owner, version, int(enabled)))
+                if not enabled:
+                    db.execute("DELETE FROM quality_signals WHERE owner=?", (owner,))
+                old = enabled
+            return {"enabled": old, "revision": version}
+
+    @staticmethod
+    def quality(db, owner, state):
+        if not db.execute("SELECT 1 FROM quality_consent WHERE owner=? AND enabled=1", (owner,)).fetchone():
+            return False
+        result = state["learning_result"]
+        facts = result["facts"]
+        db.execute("INSERT INTO quality_signals VALUES(?,?,?,?,?,?,?)", (
+            state["id"], state["sequence"], owner, result["reason"], result["rating"],
+            int(facts["verified"]), int(facts["failures"] > 0)))
+        return True
+
+    def cursor(self, owner, device, session, sequence=None):
+        with self.store._connection(write=sequence is not None) as db:
+            current = self.store._load(db, owner, session)
+            key = owner, device, session
+            if sequence is not None:
+                if not 0 <= sequence <= current["sequence"]:
+                    raise Conflict("Acknowledgement outside the committed journal.")
+                db.execute("""INSERT INTO device_cursors VALUES(?,?,?,?) ON CONFLICT(owner,device,session)
+                              DO UPDATE SET seq=excluded.seq WHERE device_cursors.seq < excluded.seq""", (*key, sequence))
+            row = db.execute("SELECT seq FROM device_cursors WHERE owner=? AND device=? AND session=?", key).fetchone()
+            return row["seq"] if row else 0
+
+    @staticmethod
+    def now(db):
+        # The database clock, not the individual worker's wall clock, decides ownership.
+        import sqlite3
+        sql = ("SELECT (julianday('now') - 2440587.5)*86400 AS t" if isinstance(db, sqlite3.Connection)
+               else "SELECT EXTRACT(EPOCH FROM clock_timestamp()) AS t")
+        return float(db.execute(sql).fetchone()["t"])
+
+    def claim(self, seconds=60):
+        with self.store._connection(write=True) as db:
+            now = self.now(db)
+            row = db.execute("""SELECT s.owner,s.state,s.id FROM sessions s
+                JOIN activity a ON s.id=a.session LEFT JOIN worker_claims w ON s.id=w.session
+                WHERE s.status IN ('queued','approved') AND (w.session IS NULL OR w.expires<=?)
+                ORDER BY a.touched,s.id LIMIT 1""", (now,)).fetchone()
+            if not row:
+                return None
+            import json
+            token = uuid4().hex
+            db.execute("""INSERT INTO worker_claims VALUES(?,?,?) ON CONFLICT(session)
+                          DO UPDATE SET token=excluded.token,expires=excluded.expires""",
+                       (row["id"], token, now + seconds))
+            return (row["owner"], json.loads(row["state"])), token
+
+    def owns(self, db, sid, token):
+        return db.execute("SELECT 1 FROM worker_claims WHERE session=? AND token=? AND expires>?",
+                          (sid, token, self.now(db))).fetchone() is not None
+
+    def renew(self, tokens):
+        with self.store._connection(write=True) as db:
+            now = self.now(db)
+            for sid, token in tokens:
+                db.execute("UPDATE worker_claims SET expires=? WHERE session=? AND token=? AND expires>?",
+                           (now + 60, sid, token, now))
+
+    def release(self, sid, token):
+        with self.store._connection(write=True) as db:
+            db.execute("DELETE FROM worker_claims WHERE session=? AND token=?", (sid, token))

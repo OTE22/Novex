@@ -5,8 +5,9 @@ import logging
 from voice_agent.application.ports.event_bus import notify
 
 
-async def dispatch_jobs(harness, stop, check_lease):
+async def dispatch_jobs(harness, stop, check_lease, *, slots=4, distributed=False):
     active = {}
+    leases = {}
     next_expiry = 0
     next_lease_check = 0
     next_schedule = 0
@@ -28,8 +29,18 @@ async def dispatch_jobs(harness, stop, check_lease):
         loop = asyncio.get_running_loop()
         knowledge.jobs.wake = lambda sid: asyncio.run_coroutine_threadsafe(wake(sid), loop)
 
-    async def run(job):
-        await asyncio.to_thread(harness.dispatch_one, job)
+    async def run(job, token):
+        try:
+            if token:
+                await asyncio.to_thread(harness.dispatch_one, job, lease=token)
+            else:
+                await asyncio.to_thread(harness.dispatch_one, job)
+        finally:
+            if token:
+                sid = job[1]["id"]
+                if leases.get(sid) == token:
+                    leases.pop(sid, None)
+                await asyncio.to_thread(harness.store.coordination.release, sid, token)
         if harness.redis:
             try:
                 await notify(harness.redis, job[1]["id"])
@@ -40,8 +51,13 @@ async def dispatch_jobs(harness, stop, check_lease):
         while not stop.is_set():
             now = asyncio.get_running_loop().time()
             if now >= next_lease_check:
-                await asyncio.to_thread(check_lease)
-                next_lease_check = now + 1
+                if distributed:
+                    if leases:
+                        await asyncio.to_thread(harness.store.coordination.renew, list(leases.items()))
+                    await asyncio.to_thread(harness.store.recover)
+                else:
+                    await asyncio.to_thread(check_lease)
+                next_lease_check = now + (10 if distributed else 1)
             if knowledge and now >= next_import and (lane is None or lane.done()):
                 if lane is None:
                     await asyncio.to_thread(knowledge.jobs.recover)
@@ -66,11 +82,20 @@ async def dispatch_jobs(harness, stop, check_lease):
                     if task.exception():
                         logging.getLogger(__name__).error("Worker step failed: %s", type(task.exception()).__name__)
             try:
-                while len(active) < 4:
-                    job = await asyncio.to_thread(harness.store.next_job, tuple(active))
+                while len(active) < slots:
+                    token = None
+                    if distributed:
+                        claimed = await asyncio.to_thread(harness.store.coordination.claim)
+                        if not claimed:
+                            break
+                        job, token = claimed
+                        leases[job[1]["id"]] = token
+                    else:
+                        job = await asyncio.to_thread(harness.store.next_job, tuple(active))
                     if job is None:
                         break
-                    active[(job[1]["id"], job[1]["revision"])] = asyncio.create_task(run(job))
+                    key = token or (job[1]["id"], job[1]["revision"])
+                    active[key] = asyncio.create_task(run(job, token))
             except Exception as exc:
                 logging.getLogger(__name__).warning("Queue unavailable (%s)", type(exc).__name__)
             try:

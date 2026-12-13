@@ -23,7 +23,7 @@ from voice_agent.infrastructure.persistence.sessions import SessionStore
 
 
 def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, credential_dir=None,
-                knowledge_home=None) -> AgentHarness:
+                knowledge_home=None, regional_workspace=None) -> AgentHarness:
     """Create a headless agent with its own store and config-relative skills."""
     registry = EverydayRegistry(config.servers) if config.everyday_tools else MCPRegistry(config.servers)
     auto_tools, stdio = registry.auto_tools, registry.stdio
@@ -40,6 +40,9 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     if config.fallbacks and not selections:
         raise ValueError("Configure a primary model before its fallbacks.")
     model = FallbackModel([ChatModel.from_selection(catalog, s) for s in selections], catalog)
+    if config.routing:
+        from voice_agent.application.routing import ModelRouter
+        model.router = ModelRouter(config.routing, config_dir, model.configured)
     if config.delegation:
         if not selections:
             raise ValueError("Delegation requires a model.")
@@ -59,7 +62,7 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
     if config.workspace_folder:
         # Fail at startup on a missing or unusable folder rather than on each new session.
         workspace = chat_files.select(str((Path(config_dir) / config.workspace_folder).resolve()))["path"]
-    harness = AgentHarness(SessionStore(database), registry, model, skills, name=config.name,
+    harness = AgentHarness(SessionStore(database, workspace=regional_workspace), registry, model, skills, name=config.name,
                            chat_files=chat_files, workspace_folder=workspace,
                            max_tool_steps=config.max_tool_steps, context_characters=config.context_characters,
                            budget=config.budget.model_dump(exclude_none=True) if config.budget else None)

@@ -1,0 +1,73 @@
+{
+  "source": "novex-synthetic-v1",
+  "train": {
+    "coding": [
+      "Fix the code and run tests",
+      "debug the python function",
+      "implement a class",
+      "refactor this code",
+      "write a test for this module",
+      "correct this python bug",
+      "edit the parser and run pytest",
+      "أصلح الكود",
+      "اكتب دالة بايثون",
+      "صحح الخطأ في الكود",
+      "شغل الاختبارات",
+      "نفذ اختبار الدالة"
+    ],
+    "explanation": [
+      "explain this architecture",
+      "describe how it works",
+      "explain what this does",
+      "why is it slow",
+      "summarize the article",
+      "explain the design",
+      "what does this module do",
+      "اشرح لي التصميم",
+      "لخص هذه المقالة",
+      "اشرح هذا النص",
+      "كيف يعمل النظام",
+      "اشرح المشروع"
+    ],
+    "translation": [
+      "translate this to Arabic",
+      "translate the paragraph",
+      "convert English to Spanish",
+      "translate to French",
+      "translate this document into English",
+      "translate a sentence",
+      "Arabic translation please",
+      "ترجم هذه الجملة",
+      "ترجم للعربية",
+      "ترجمة إلى الإنجليزية",
+      "ترجم النص للفرنسية",
+      "ترجم للإنجليزية"
+    ]
+  },
+  "holdout": {
+    "coding": [
+      "implement a python function",
+      "debug code",
+      "run pytest",
+      "أصلح دالة بايثون",
+      "شغل اختبار الكود",
+      "refactor the parser"
+    ],
+    "explanation": [
+      "explain how this works",
+      "describe the architecture",
+      "summarize this",
+      "اشرح النظام",
+      "لخص المقالة",
+      "اشرح هذا المشروع"
+    ],
+    "translation": [
+      "translate from English",
+      "translate to Spanish",
+      "translation to French",
+      "ترجم للعربية من الفرنسية",
+      "ترجم الجملة للإنجليزية",
+      "ترجمة النص"
+    ]
+  }
+}

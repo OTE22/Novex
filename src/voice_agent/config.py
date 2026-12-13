@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from voice_agent import DEFAULT_AGENT_NAME
+from voice_agent.application.routing import RoutingPolicy
 from voice_agent.domain.entities.agent_task import DEFAULT_TOOL_STEPS
 from voice_agent.domain.knowledge.models import KnowledgeConfig
 
@@ -253,6 +254,7 @@ class AgentConfig(BaseModel):
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     model: ModelConfig | str | None = None
     fallbacks: list[ModelConfig | str] = Field(default_factory=list)
+    routing: RoutingPolicy | None = None
     retention_days: int | None = Field(default=None, ge=1)
     skills_dir: str | None = None
     # Also load the skills in the Novex home (NOVEX_HOME or ~/.novex/skills), shared by every project.

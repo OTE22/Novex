@@ -6,17 +6,40 @@ import logging
 import time
 import sqlite3
 import weakref
+import base64
+import zlib
+from uuid import uuid4
 
 from voice_agent.domain import Conflict, Missing
 from voice_agent.domain.events import session_event
 from voice_agent.infrastructure.persistence.storage import connection
+from voice_agent.infrastructure.persistence.coordination import Coordination, SCHEMA
+from voice_agent.infrastructure.feedback import SCHEMA as FEEDBACK_SCHEMA, withdraw
+
+
+def pack_snapshot(value):
+    """Compress larger journal snapshots independently, preserving direct, bounded replay."""
+    if len(value) < 1024:
+        return value
+    packed = "z1:" + base64.b64encode(zlib.compress(value.encode(), 1)).decode()
+    return packed if len(packed) < len(value) else value
+
+
+def unpack_snapshot(value):
+    """Accept both legacy JSON and versioned compressed snapshots."""
+    if value.startswith("z1:"):
+        return zlib.decompress(base64.b64decode(value[3:], validate=True)).decode()
+    return value
 
 
 class SessionStore:
     """Serialize commands and commit snapshots, scoped learning records, events and receipts together."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, workspace=None):
         self.path = path
+        self.coordination = Coordination(self)
+        self.command_limits = None
+        self.feedback = None
         self.on_command_committed = None
         self._writer = Lock()
         self._sqlite = None
@@ -37,6 +60,11 @@ class SessionStore:
                 CREATE TABLE IF NOT EXISTS activity (session TEXT PRIMARY KEY, touched REAL);
                 CREATE TABLE IF NOT EXISTS deliveries (
                     platform TEXT, sender TEXT, session TEXT, seq INTEGER, PRIMARY KEY(platform,sender,session));
+                CREATE TABLE IF NOT EXISTS delivery_attempts (
+                    platform TEXT, sender TEXT, session TEXT, seq INTEGER, attempt TEXT UNIQUE,
+                    PRIMARY KEY(platform,sender,session));
+                CREATE TABLE IF NOT EXISTS delivery_resolutions (
+                    attempt TEXT PRIMARY KEY, session TEXT, seq INTEGER, outcome TEXT, resolved DOUBLE PRECISION);
                 CREATE TABLE IF NOT EXISTS memory (
                     owner TEXT, label TEXT, value TEXT, PRIMARY KEY(owner,label));
                 CREATE TABLE IF NOT EXISTS events (
@@ -49,6 +77,12 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS learning_lookup ON learning_items(owner,scope,status,version);
                 CREATE INDEX IF NOT EXISTS learning_source ON learning_items(session);
             """)
+            db.executescript(SCHEMA)
+            db.executescript(FEEDBACK_SCHEMA)
+            if workspace is None and db.execute("SELECT 1 FROM workspace_binding").fetchone():
+                raise ValueError("This is a regional workspace database.")
+        if workspace:
+            self.coordination.bind(*workspace)
 
     @contextmanager
     def _connection(self, *, write=False):
@@ -92,7 +126,7 @@ class SessionStore:
         db.execute("""INSERT INTO sessions VALUES (?,?,?,?) ON CONFLICT(id)
             DO UPDATE SET status=excluded.status, state=excluded.state""",
             (state["id"], owner, state["status"], value))
-        db.execute("INSERT INTO events VALUES (?,?,?,?)", (state["id"], state["sequence"], kind, value))
+        db.execute("INSERT INTO events VALUES (?,?,?,?)", (state["id"], state["sequence"], kind, pack_snapshot(value)))
 
     @staticmethod
     def _learning_rows(db, owner, scope, active=False):
@@ -120,8 +154,10 @@ class SessionStore:
             if row:
                 if row["request"] != signature:
                     raise Conflict("Command ID reused for a different request.")
-                return json.loads(row["response"])
+                return json.loads(unpack_snapshot(row["response"]))
             before = self._load(db, owner, session_id) if session_id else None
+            if self.command_limits and request[0] in {"start", "turn", "compact", "fork", "plan"}:
+                self.coordination.count(db, owner, self.command_limits)
             if learning_scope is None:
                 state, kind = transition(before)
             else:
@@ -136,11 +172,14 @@ class SessionStore:
                         session=excluded.session, version=excluded.version, data=excluded.data""",
                         (owner, learning_scope, item["id"], source, item["status"], item["version"], json.dumps(item)))
             self._save(db, owner, state, kind)
+            share_rating = kind == "session_rated" and self.coordination.quality(db, owner, state)
+            if self.feedback and owner == "local" and kind == "session_rated":
+                self.feedback.record(db, state)
             if kind == "session_forked":
                 db.execute("""INSERT INTO model_continuations(session,id,content)
                     SELECT ?,id,content FROM model_continuations WHERE session=?""", (state["id"], session_id))
-            db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, json.dumps(state)))
-        if self.on_command_committed:
+            db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, pack_snapshot(json.dumps(state))))
+        if self.on_command_committed and (not self.command_limits or kind != "session_rated" or share_rating):
             try:
                 self.on_command_committed(state, kind)
             except Exception as exc:
@@ -161,7 +200,7 @@ class SessionStore:
             if row:
                 if row["request"] != signature:
                     raise Conflict("Command ID reused for a different request.")
-                return json.loads(row["response"])
+                return json.loads(unpack_snapshot(row["response"]))
             state = self._load(db, owner, sid)
             if state["revision"] != revision or state["status"] not in {"ready", "done", "failed", "cancelled", "ended"}:
                 raise Conflict("Review the current revision and resolve any pending operation first.")
@@ -174,11 +213,13 @@ class SessionStore:
             encoded = json.dumps(receipt)
             rows = db.execute("SELECT key,response FROM receipts WHERE owner=?", (owner,)).fetchall()
             for row in rows:
-                if json.loads(row["response"])["id"] == sid:
+                if json.loads(unpack_snapshot(row["response"]))["id"] == sid:
                     db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
                                (encoded, owner, row["key"]))
-            for table in ("events", "artifacts", "activity", "model_continuations", "learning_items"):
+            for table in ("events", "artifacts", "activity", "model_continuations", "learning_items",
+                          "device_cursors", "worker_claims", "quality_signals"):
                 db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
+            withdraw(db, session=sid)
             db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
             db.execute("INSERT INTO receipts VALUES (?,?,?,?)", (owner, key, signature, encoded))
             return receipt
@@ -192,7 +233,7 @@ class SessionStore:
         with self._connection() as db:
             self._load(db, owner, sid)
             rows = db.execute("SELECT * FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 200", (sid, after))
-            return [session_event(row) for row in rows]
+            return [session_event({**dict(row), "state": unpack_snapshot(row["state"])}) for row in rows]
 
     def next_job(self, excluded=()):
         sql = "SELECT owner,state FROM sessions WHERE status IN ('queued','approved') ORDER BY id"
@@ -213,8 +254,10 @@ class SessionStore:
                               (owner, sid, *ids))
             return {row["id"]: json.loads(row["content"]) for row in rows}
 
-    def advance(self, owner, state, expected_sequence, kind, artifacts=(), *, continuation=None):
+    def advance(self, owner, state, expected_sequence, kind, artifacts=(), *, continuation=None, lease=None):
         with self._connection(write=True) as db:
+            if self.command_limits and not self.coordination.owns(db, state["id"], lease):
+                return False
             current = self._load(db, owner, state["id"])
             if current["sequence"] != expected_sequence:
                 return False
@@ -227,12 +270,16 @@ class SessionStore:
             return True
 
     def recover(self):
-        # Called once by the single service that owns this data directory.
+        # A regional peer may be executing the action. Only recover after its lease expires.
         recovered = []
         with self._connection(write=True) as db:
             rows = db.execute("SELECT owner,state FROM sessions WHERE status='executing'").fetchall()
             for row in rows:
                 state = json.loads(row["state"])
+                if self.command_limits and db.execute(
+                        "SELECT 1 FROM worker_claims WHERE session=? AND expires>?",
+                        (state["id"], self.coordination.now(db))).fetchone():
+                    continue
                 pending = state["pending"]
                 if pending["tool"] == "repo__verify" and pending["policy"] == "read":
                     # An older version treated verification as a read. Never replay it without review.
@@ -290,9 +337,49 @@ class SessionStore:
                 db.execute("UPDATE deliveries SET seq=? WHERE seq<? AND platform=? AND sender=? AND session=?", (seq, seq, *key))
             return db.execute("SELECT seq FROM deliveries WHERE platform=? AND sender=? AND session=?", key).fetchone()["seq"]
 
+    def reserve_delivery(self, platform, sender, session, seq):
+        """Before contacting a provider, claim only the next unacknowledged event."""
+        with self._connection(write=True) as db:
+            key = (platform, sender, session)
+            cursor = db.execute("SELECT seq FROM deliveries WHERE platform=? AND sender=? AND session=?", key).fetchone()
+            if not cursor or cursor["seq"] + 1 != seq:
+                return None
+            attempt = uuid4().hex
+            inserted = db.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                                  (*key, seq, attempt))
+            return attempt if inserted.rowcount else None
+
+    def pending_deliveries(self):
+        with self._connection() as db:
+            return [dict(row) for row in db.execute("SELECT platform,session,seq,attempt FROM delivery_attempts")]
+
+    def finish_delivery(self, attempt, outcome, *, reviewed=False):
+        """Advance the cursor atomically or explicitly release a rejected send for retry."""
+        if outcome not in {"delivered", "retry"}:
+            raise ValueError("Choose delivered or retry.")
+        with self._connection(write=True) as db:
+            row = db.execute("SELECT * FROM delivery_attempts WHERE attempt=?", (attempt,)).fetchone()
+            if not row:
+                old = db.execute("SELECT outcome FROM delivery_resolutions WHERE attempt=?", (attempt,)).fetchone()
+                if reviewed and old and old["outcome"] == outcome:
+                    return
+                raise Conflict("Delivery changed. Review pending deliveries.")
+            if outcome == "delivered":
+                result = db.execute("""UPDATE deliveries SET seq=? WHERE platform=? AND sender=? AND session=?
+                                    AND seq=?""", (row["seq"], row["platform"], row["sender"],
+                                                  row["session"], row["seq"] - 1))
+                if not result.rowcount:
+                    raise Conflict("Delivery cursor changed.")
+            if reviewed:
+                db.execute("INSERT INTO delivery_resolutions VALUES (?,?,?,?,?)",
+                           (attempt, row["session"], row["seq"], outcome, time.time()))
+            db.execute("DELETE FROM delivery_attempts WHERE attempt=?", (attempt,))
+
     def expire(self, days):
         cutoff = time.time() - days * 86400
         with self._connection(write=True) as db:
+            db.execute("DELETE FROM access_log WHERE recorded<?", (cutoff,))
+            db.execute("DELETE FROM command_counts WHERE day<?", (int(cutoff // 86400),))
             rows = db.execute("""SELECT id FROM sessions JOIN activity ON session=id WHERE touched<?
                               AND id NOT IN (SELECT session FROM deliveries) AND status IN ('ready','done','cancelled','failed','ended','awaiting_approval')""", (cutoff,)).fetchall()
             expired = {r["id"] for r in rows}
@@ -300,10 +387,12 @@ class SessionStore:
                 return
             receipts = db.execute("SELECT owner,key,response FROM receipts").fetchall()
             for receipt in receipts:
-                if json.loads(receipt["response"])["id"] in expired:
+                if json.loads(unpack_snapshot(receipt["response"]))["id"] in expired:
                     db.execute("DELETE FROM receipts WHERE owner=? AND key=?", (receipt["owner"], receipt["key"]))
             for sid in expired:
-                for table in ("deliveries", "events", "activity", "artifacts", "model_continuations", "learning_items"):
+                withdraw(db, session=sid)
+                for table in ("deliveries", "events", "activity", "artifacts", "model_continuations", "learning_items",
+                              "device_cursors", "worker_claims", "quality_signals"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         return expired

@@ -30,9 +30,9 @@ def scope(state):
     return sha256(os.path.normcase(path).encode()).hexdigest() if path else "personal"
 
 
-def eligible(state):
+def eligible(state, *, account_rating=False):
     return bool(state.get("turn_started_ns") and state.get("status") in {"done", "failed", "cancelled", "ended"}
-                and not state.get("pending") and not state.get("archived") and not state.get("remote_turn")
+                and not state.get("pending") and not state.get("archived") and (account_rating or not state.get("remote_turn"))
                 and not state.get("learning_detached") and state.get("rated_turn") != state["turn_started_ns"])
 
 
@@ -60,8 +60,15 @@ def reflect(state):
 
 
 def classify(note, facts, rating):
-    words = set(re.findall(r"[a-z]+", note.casefold()))
+    words = set(re.findall(r"[^\W_]+", re.sub("[\u064b-\u065f\u0640]", "", note.casefold())))
     inferred = next((k for k, v in KEYWORDS.items() if words.intersection(v.split())), None)
+    if not inferred:
+        arabic = {"verify": "اختبار الاختبارات اختبر يختبر فحص تحقق التحقق",
+                  "accuracy": "خطأ خاطئ غلط دقة الدقة هلوسة", "execution": "تعطل التنفيذ تشغيل فشل",
+                  "tools": "أداة الأدوات الادوات", "instructions": "تعليمات التعليمات تجاهل",
+                  "speed": "بطيء بطيئ بطيئة بطء عالق", "tokens": "مكلف غالي تكلفة",
+                  "permissions": "إذن صلاحيات الأذونات الصلاحيات"}
+        inferred = next((k for k, v in arabic.items() if words.intersection(v.split())), None)
     if inferred:
         return inferred
     if facts["failures"] and rating != "good":
@@ -121,11 +128,11 @@ def review_target(state, rows, identity, action):
     return row
 
 
-def execute(harness, owner, sid, text, revision, key, remote):
+def execute(harness, owner, sid, text, revision, key, remote, *, account_rating=False):
     """Apply a learning command through the journal. Sandbox work stays outside database locks."""
     command, *args = text.strip().split(maxsplit=1)
     arg = args[0].strip() if args else ""
-    if remote:
+    if remote and not (account_rating and command in {"/rate", "/feedback"}):
         raise Conflict("Use an authenticated local Novex client to manage private feedback.")
     if not isinstance(key, str) or not key.strip() or len(key) > 128:
         raise ValueError("Supply a command ID of 1 to 128 characters.")
@@ -189,7 +196,7 @@ def execute(harness, owner, sid, text, revision, key, remote):
                 result["summary"] = "Review the proposed guidance."
                 kind = "lesson_proposed"
             else:
-                if not eligible(current):
+                if not eligible(current, account_rating=account_rating):
                     raise Conflict("Rate a completed, unrated local turn in its original workspace.")
                 rating, _, detail = arg.partition(" ")
                 if rating not in RATINGS or (rating == "skip" and detail):

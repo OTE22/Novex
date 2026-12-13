@@ -194,6 +194,7 @@ class FallbackModel:
     def __init__(self, providers, catalog=None, sleep=time.sleep):
         self.providers = tuple(providers)
         self.configured = self.providers
+        self.router = None
         self.catalog = catalog
         self.sleep = sleep
         self._lock = Lock()
@@ -215,6 +216,8 @@ class FallbackModel:
         return bool(info and info.get("images") is True)
 
     def select(self, name):
+        if self.router:
+            raise ValueError("Disable managed routing in the profile before changing providers.")
         with self._lock:
             matches = [m for m in self.configured if m.selector == name]
             if len(matches) > 1:
@@ -234,6 +237,7 @@ class FallbackModel:
     def settings(self):
         providers = self.providers
         return {"model": providers[0].selector if providers else None,
+                **({"routing": self.router.policy.mode, "rollout": self.router.policy.percent} if self.router else {}),
                 "fallbacks": [m.selector for m in providers[1:]]}
 
     def info(self, selector):
@@ -251,15 +255,20 @@ class FallbackModel:
             if calls and calls[0]["id"] in private:
                 message = {**message, "_novex_continuation": private[calls[0]["id"]]}
             prepared.append(message)
+        if self.router and not has_images(prepared):
+            order, task = self.router.order(self.providers, sid, prepared)
+            reply = self.respond(prepared, tools, on_text, on_progress, order=order)
+            return {**reply, "routing": {"task": task, "classifier": self.router.policy.sha256,
+                                         "mode": self.router.policy.mode}}
         return self.respond(prepared, tools, on_text, on_progress)
 
-    def respond(self, messages, tools, on_text=None, on_progress=None):
+    def respond(self, messages, tools, on_text=None, on_progress=None, *, order=None):
         emitted = False
         def emit(text):
             nonlocal emitted
             emitted = True
             on_text(text)
-        providers = self.providers
+        providers = self.providers if order is None else order
         if not providers:
             raise ValueError("Configure a language model or invoke an external tool using /tool NAME {}.")
         images = has_images(messages)

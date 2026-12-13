@@ -81,17 +81,19 @@ def strong_token(token):
     return token.isascii() and len(token) >= 32 and len(set(token)) >= 12
 
 
-def create_app(harness, credentials, *, worker=True, public_url=None, restrict_hosts=False):
+def create_app(harness, credentials, *, worker=True, public_url=None, restrict_hosts=False, regional=None):
     """Build an API for a fixed mapping of authenticated actor names to bearer tokens.
 
     public_url is the operator's HTTPS origin (VOICE_AGENT_PUBLIC_URL). With restrict_hosts, only loopback
     names and that origin's host are served; requests through it are remote."""
-    if not credentials or len(set(credentials.values())) != len(credentials):
+    if regional and (credentials or harness.channels or not harness.store.command_limits):
+        raise ValueError("Regional services require an isolated workspace without local credentials.")
+    if (not credentials and not regional) or len(set(credentials.values())) != len(credentials):
         raise ValueError("Configure distinct credentials for each actor.")
     if any(not token.isascii() or len(token) < 24 for token in credentials.values()):
         raise ValueError("Use an ASCII token of at least 24 characters per actor.")
     public = public_origin(public_url)
-    viewer = os.environ.get("VOICE_AGENT_VIEWER_TOKEN")
+    viewer = None if regional else os.environ.get("VOICE_AGENT_VIEWER_TOKEN")
     if public and any(not strong_token(token) for token in [*credentials.values(), *([viewer] if viewer else [])]):
         # Over the internet a token is the only barrier, so a short or repetitive one is refused at startup.
         raise ValueError("VOICE_AGENT_PUBLIC_URL makes the service reachable from the internet. Use random tokens of "
@@ -99,25 +101,30 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     @asynccontextmanager
     async def lifespan(app):
-        with (dispatcher_lease(harness.store.path) if worker else nullcontext()) as check_lease:
-            if worker:
+        with (dispatcher_lease(harness.store.path) if worker and not regional else nullcontext()) as check_lease:
+            if worker and not regional:
                 harness.store.recover()
             if harness.exporter:
                 harness.exporter.thread.start()
             stop = asyncio.Event()
             delivery = asyncio.create_task(harness.channels.deliver(stop)) if harness.channels and worker else None
-            background = asyncio.create_task(dispatch_jobs(harness, stop, check_lease)) if worker else None
+            slots = regional.policy.slots if regional else 4
+            background = asyncio.create_task(dispatch_jobs(harness, stop, check_lease, slots=slots,
+                                                            distributed=bool(regional))) if worker else None
             app.state.dispatch = background
+            app.state.delivery = delivery
+            feedback = harness.store.feedback
+            uploader = asyncio.create_task(feedback.run(stop)) if feedback and worker and not regional else None
             try:
                 yield
             finally:
                 stop.set()
                 if peers:
                     await peers.close()
-                tasks = [task for task in (delivery, background) if task is not None]
+                tasks = [task for task in (delivery, background, uploader) if task is not None]
                 try:
                     if tasks:
-                        await asyncio.gather(*tasks)
+                        await asyncio.gather(*tasks, return_exceptions=True)
                 finally:
                     if harness.redis:
                         await harness.redis.aclose()
@@ -140,6 +147,9 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         dispatch = app.state.dispatch
         if dispatch is not None and dispatch.done():
             raise HTTPException(503, "Dispatcher unavailable.")
+        delivery = app.state.delivery
+        if delivery is not None and (delivery.done() or harness.channels.degraded):
+            raise HTTPException(503, "Message delivery unavailable.")
         try:
             harness.store.ping()
         except Exception as exc:
@@ -174,7 +184,13 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     def authorize(request: Request, authorization: Annotated[str | None, Header()] = None):
         supplied = (authorization or "").split(" ", 1)
-        if authorization is None and COOKIE in request.cookies:
+        if regional:
+            if not authorization and COOKIE in request.cookies:
+                if request.method != "GET" and not same_origin(request.headers, request.base_url):
+                    raise HTTPException(403, "Cross-origin request refused.")
+                authorization = "Bearer " + request.cookies[COOKIE]
+            actor, readonly = regional.authorize(request, authorization)
+        elif authorization is None and COOKIE in request.cookies:
             actor, readonly = from_cookie(request)
         else:
             readonly = bool(viewer and len(supplied) == 2 and supplied[0].lower() == "bearer"
@@ -194,6 +210,33 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         return actor
 
     actor_dep = Depends(authorize)
+    if regional:
+        regional.install(app, authorize)
+    else:
+        from voice_agent.presentation.api.feedback import install_feedback
+        install_feedback(app, harness.store, authorize)
+
+    @app.get("/quality/consent")
+    def quality_consent(actor: str = actor_dep):
+        return harness.store.coordination.consent(actor)
+
+    @app.put("/quality/consent")
+    def update_quality_consent(enabled: bool, revision: Annotated[int, Query(ge=0)], actor: str = actor_dep):
+        return harness.store.coordination.consent(actor, enabled, revision)
+
+    if harness.channels and worker:
+        @app.get("/deliveries/uncertain")
+        def pending_deliveries(request: Request, actor: str = actor_dep):
+            if actor != "local" or request.state.readonly or getattr(request.state, "remote", False):
+                raise HTTPException(403, "Local operator required.")
+            return harness.channels.reviewable()
+
+        @app.post("/deliveries/{attempt}/resolve")
+        def resolve_delivery(attempt: str, body: dict[str, str], request: Request, actor: str = actor_dep):
+            if actor != "local" or getattr(request.state, "remote", False):
+                raise HTTPException(403, "Local operator required.")
+            harness.channels.reconcile(attempt, body.get("outcome"))
+            return {"outcome": body["outcome"]}
 
     def signed_in(response, request, actor, readonly):
         response.set_cookie(COOKIE, browser.issue(actor, readonly), max_age=SESSION_SECONDS, path="/",
@@ -208,6 +251,13 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
             raise HTTPException(403, "Cross-origin request refused.")
         # EdgeGuard counts each 401 here against the client's address and answers 429 after ten.
         token = body.get("token")
+        if regional:
+            if not isinstance(token, str) or len(token) > 3800:
+                raise HTTPException(401, "Invalid access token.")
+            actor, readonly = regional.authorize(request, "Bearer " + token)
+            response = JSONResponse({"actor": actor, "readonly": readonly}, headers={"Cache-Control": "no-store"})
+            response.set_cookie(COOKIE, token, httponly=True, secure=True, samesite="strict", path="/", max_age=900)
+            return response
         match = browser.match(token) if isinstance(token, str) else None
         if not match:
             raise HTTPException(401, "That token is not valid for this service.")
@@ -216,6 +266,9 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     @app.get("/auth/session", include_in_schema=False)
     def browser_session(request: Request):
         """Report and renew the browser session, so an active browser stays signed in."""
+        if regional:
+            actor, readonly = regional.authorize(request, "Bearer " + request.cookies.get(COOKIE, ""))
+            return JSONResponse({"actor": actor, "readonly": readonly}, headers={"Cache-Control": "no-store"})
         actor, readonly = from_cookie(request)
         return signed_in(JSONResponse({"actor": actor, "readonly": readonly}), request, actor, readonly)
 
@@ -292,9 +345,16 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
             raise HTTPException(401, "Sign in required.")
         return checked[0]
 
-    peers = install_speech(app, harness, authenticate, actor_dep, socket_actor)
-    from voice_agent.infrastructure.telephony.twilio_voice import install_telephony
-    install_telephony(app, harness)
+    if regional:
+        peers = None
+
+        @app.get("/speech")
+        def regional_speech(actor: str = actor_dep):
+            return {}
+    else:
+        peers = install_speech(app, harness, authenticate, actor_dep, socket_actor)
+        from voice_agent.infrastructure.telephony.twilio_voice import install_telephony
+        install_telephony(app, harness)
 
     @app.get("/metrics")
     def metrics(actor: str = actor_dep):
@@ -325,6 +385,8 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     @app.get("/models")
     def model_providers(actor: str = actor_dep):
+        if regional:
+            return []
         if isinstance(harness.model, FallbackModel) and harness.model.catalog:
             return harness.model.catalog.describe()
         return []
@@ -413,6 +475,8 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     @app.post("/sessions/{sid}/manage")
     def manage(sid: str, body: SessionControl, actor: str = actor_dep):
+        if regional and body.action in {"budget", "permissions", "mode"}:
+            raise HTTPException(403, "Workspace policy is managed by the operator.")
         return harness.manage(actor, sid, body.action, body.value, body.revision, body.command_id)
 
     @app.get("/sessions/{sid}/memory")
@@ -428,7 +492,7 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         if actor != "local" and harness.share_request(body.text) is not None:
             raise HTTPException(403, "Only the local operator may share service files.")
         return harness.submit(actor, sid, body.text, body.revision, body.command_id,
-                              remote=bool(getattr(request.state, "remote", False)))
+                              remote=bool(getattr(request.state, "remote", False)), account_rating=bool(regional))
 
     @app.post("/sessions/{sid}/decisions")
     def decide(sid: str, body: DecisionRequest, actor: str = actor_dep):

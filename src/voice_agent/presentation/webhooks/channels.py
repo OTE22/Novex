@@ -12,7 +12,7 @@ from fastapi.responses import PlainTextResponse
 import httpx
 
 from voice_agent.config import ChannelConfig, ChatLink
-from voice_agent.domain import Missing
+from voice_agent.domain import Conflict
 
 __all__ = ["ChannelConfig", "Channels", "ChatLink"]
 
@@ -22,6 +22,8 @@ class Channels:
 
     def __init__(self, config, harness):
         self.harness = harness
+        self.degraded = set()
+        self.active = set()
         self.links = {key: link for key, link in config if link is not None}
         self.env = {}
         required = {"telegram": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET"],
@@ -139,44 +141,88 @@ class Channels:
                                     self.incoming("whatsapp", msg.get("from"), msg["id"], msg.get("text", {}).get("body"))
                 return {"ok": True}
 
+    def reviewable(self):
+        return [item for item in self.harness.store.pending_deliveries()
+                if item["platform"] in self.degraded and item["attempt"] not in self.active]
+
+    def reconcile(self, attempt, outcome):
+        if attempt in self.active or any(row["attempt"] == attempt and row["platform"] not in self.degraded
+                                         for row in self.harness.store.pending_deliveries()):
+            raise Conflict("Delivery is still running.")
+        self.harness.store.finish_delivery(attempt, outcome, reviewed=True)
+
+    @staticmethod
+    def message(event):
+        if (event["kind"] in {"context_compacted", "session_updated", "session_rated",
+                              "feedback_skipped", "learning_inspected"} or event["kind"].startswith("lesson_")):
+            return
+        state = event["state"]
+        if state["status"] in {"done", "failed", "uncertain", "cancelled"}:
+            return state["message"][:3900]
+        if state["status"] == "awaiting_approval":
+            details = json.dumps(state["pending"]["arguments"], ensure_ascii=False)
+            return (f"{state['pending']['tool']} {details}\n/approve {state['revision']} or /cancel {state['revision']}"
+                    if len(details) < 3400 else "Open the control center to review the full action.")
+
+    async def send(self, client, platform, sender, text):
+        if platform == "telegram":
+            response = await client.post(f"https://api.telegram.org/bot{self.env['TELEGRAM_BOT_TOKEN']}/sendMessage",
+                                         json={"chat_id": sender, "text": text})
+        else:
+            endpoint = f"https://graph.facebook.com/{self.env['WHATSAPP_GRAPH_VERSION']}/{self.env['WHATSAPP_PHONE_ID']}/messages"
+            response = await client.post(endpoint, headers={"Authorization": "Bearer " + self.env["WHATSAPP_TOKEN"]},
+                json={"messaging_product": "whatsapp", "to": sender, "type": "text", "text": {"body": text}})
+        response.raise_for_status()
+
+    async def deliver_link(self, client, platform, link, stop):
+        store = self.harness.store
+        key = platform, link.sender, link.session
+        cursor = await asyncio.to_thread(store.link_cursor, *key, 0)
+        events = await asyncio.to_thread(self.harness.events, "local", link.session, cursor)
+        for event in events:
+            if stop.is_set():
+                return
+            text = self.message(event)
+            if not text:
+                await asyncio.to_thread(store.link_cursor, *key, event["sequence"], advance=True)
+                continue
+            attempt = await asyncio.to_thread(store.reserve_delivery, *key, event["sequence"])
+            if not attempt:
+                raise RuntimeError("Check the previous delivery before resending.")
+            self.active.add(attempt)
+            try:
+                try:
+                    await self.send(client, platform, link.sender, text)
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    await asyncio.to_thread(store.finish_delivery, attempt, "retry")
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 429:
+                        await asyncio.to_thread(store.finish_delivery, attempt, "retry")
+                    raise
+                # Ambiguous transport errors and lost commits deliberately leave a durable hold.
+                await asyncio.to_thread(store.finish_delivery, attempt, "delivered")
+            finally:
+                self.active.discard(attempt)
+
     async def deliver(self, stop):
         async with httpx.AsyncClient(timeout=8) as client:
-            while not stop.is_set():
-                for platform, link in self.links.items():
-                    cursor = self.harness.store.link_cursor(platform, link.sender, link.session, 0)
+            async def poll(platform, link):
+                failures = 0
+                while not stop.is_set():
                     try:
-                        events = self.harness.events("local", link.session, cursor)
-                    except Missing:
-                        continue
-                    for event in events:
-                        if (event["kind"] in {"context_compacted", "session_updated", "session_rated",
-                                              "feedback_skipped", "learning_inspected"}
-                                or event["kind"].startswith("lesson_")):
-                            self.harness.store.link_cursor(platform, link.sender, link.session, event["sequence"], advance=True)
-                            continue
-                        state = event["state"]
-                        text = None
-                        if state["status"] in {"done", "failed", "uncertain", "cancelled"}:
-                            text = state["message"][:3900]
-                        elif state["status"] == "awaiting_approval":
-                            details = json.dumps(state["pending"]["arguments"], ensure_ascii=False)
-                            text = (f"{state['pending']['tool']} {details}\n/approve {state['revision']} or /cancel {state['revision']}"
-                                    if len(details) < 3400 else "Open the control center to review the full action.")
-                        try:
-                            if text and platform == "telegram":
-                                response = await client.post(f"https://api.telegram.org/bot{self.env['TELEGRAM_BOT_TOKEN']}/sendMessage",
-                                                             json={"chat_id": link.sender, "text": text})
-                                response.raise_for_status()
-                            elif text:
-                                endpoint = f"https://graph.facebook.com/{self.env['WHATSAPP_GRAPH_VERSION']}/{self.env['WHATSAPP_PHONE_ID']}/messages"
-                                response = await client.post(endpoint, headers={"Authorization": "Bearer " + self.env["WHATSAPP_TOKEN"]},
-                                    json={"messaging_product": "whatsapp", "to": link.sender, "type": "text", "text": {"body": text}})
-                                response.raise_for_status()
-                        except httpx.HTTPError:
-                            logging.getLogger(__name__).warning("Delivery to %s deferred", platform)
-                            break
-                        self.harness.store.link_cursor(platform, link.sender, link.session, event["sequence"], advance=True)
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=1)
-                except TimeoutError:
-                    pass
+                        await self.deliver_link(client, platform, link, stop)
+                    except Exception as exc:
+                        self.degraded.add(platform)
+                        failures = min(failures + 1, 6)
+                        if failures in (1, 5):
+                            logging.getLogger(__name__).warning("Delivery deferred for %s (%s)", platform,
+                                                                type(exc).__name__)
+                    else:
+                        self.degraded.discard(platform)
+                        failures = 0
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=2 ** failures)
+                    except TimeoutError:
+                        pass
+            await asyncio.gather(*(poll(platform, link) for platform, link in self.links.items()))

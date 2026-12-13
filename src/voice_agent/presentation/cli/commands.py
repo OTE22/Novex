@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sys
+from http.client import IncompleteRead
 from hashlib import sha256
 from pathlib import Path
 from subprocess import SubprocessError
@@ -123,6 +124,22 @@ def parser():
             cmd.add_argument("--revision", type=int, required=True)
             cmd.add_argument("--command-id")
     return root
+
+
+def read_response(request, retryable):
+    """Repeat an interrupted command once with the identical serialized payload and key."""
+    for attempt in range(2):
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=60) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if attempt or not retryable or exc.code not in {502, 503, 504}:
+                raise
+            exc.close()
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+            if attempt or not retryable:
+                raise
+        sleep(0.2)
 
 
 def client_request(args):
@@ -327,15 +344,14 @@ def main(argv=None):
         request = Request(base + path, data=payload, method=method, headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json"})
         try:
-            with build_opener(NoRedirect()).open(request, timeout=60) as response:
-                return json.load(response)
+            return read_response(request, bool(body and body.get("command_id") and path.startswith("/sessions")))
         except HTTPError as exc:
             if path.startswith("/configuration/providers/") and path.endswith("/key"):
                 if exc.code == 404:
                     raise RuntimeError("Provider key setup is unavailable. Restart the updated Novex service and reopen /models.") from None
                 raise RuntimeError(f"HTTP {exc.code}: Could not save the API key. Check your operator access and key format.") from None
             raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
-        except (URLError, TimeoutError) as exc:
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as exc:
             hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""
             raise RuntimeError(f"Service unavailable: {exc}.{hint}") from exc
 

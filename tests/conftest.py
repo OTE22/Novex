@@ -52,7 +52,8 @@ def provider():
 
 @pytest.fixture(autouse=True)
 def isolated_runtime_environment(monkeypatch):
-    for name in ("VOICE_AGENT_DATABASE_URL", "VOICE_AGENT_REDIS_URL", "VOICE_AGENT_VIEWER_TOKEN", "DEEPGRAM_API_KEY",
+    for name in ("NOVEX_FEEDBACK_URL", "NOVEX_FEEDBACK_TOKEN",
+                 "VOICE_AGENT_DATABASE_URL", "VOICE_AGENT_REDIS_URL", "VOICE_AGENT_VIEWER_TOKEN", "DEEPGRAM_API_KEY",
                  "VOICE_AGENT_REALTIME_KEY", "VOICE_AGENT_REALTIME_MODEL", "VOICE_AGENT_WEBRTC",
                  "VOICE_AGENT_TWILIO_URL", "VOICE_AGENT_EVERYDAY_TOOLS", "OPIK_API_KEY", "OPIK_WORKSPACE"):
         monkeypatch.delenv(name, raising=False)
