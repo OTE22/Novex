@@ -29,11 +29,23 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run build:web && git diff --exit-code -- frontend/dashboard/app.js frontend/dashboard/NOTICE.txt
       - uses: astral-sh/setup-uv@v6
+      - name: Install local PDF and English OCR tools
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
       - run: docker pull python:3.13-alpine
       - run: docker pull python:3.12-slim
       - run: uv run --all-extras --frozen --python 3.13 pytest -q
       - run: uv run --frozen python -m voice_agent.evaluation evals/regression/offline.json --baseline evals/regression/baseline.json
       - run: uv run --frozen python -m voice_agent.evaluation evals/replay/denied.json
+      - name: Verify citations and incremental knowledge updates
+        run: |
+          uv run --frozen python scripts/evaluate-compiled-knowledge.py
+          uv run --frozen python scripts/evaluate-knowledge-operations.py --output knowledge-operations.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: knowledge-operations
+          path: knowledge-operations.json
+          retention-days: 14
 
   distribution:
     strategy:

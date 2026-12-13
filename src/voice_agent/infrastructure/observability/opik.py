@@ -13,7 +13,7 @@ import re
 from threading import Event, Thread
 from time import time_ns
 from urllib.parse import urlsplit, urlunsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -95,6 +95,9 @@ def iso(nanoseconds):
 class OpikExporter:
     """Export turn traces with a span for every model call and tool call, plus acknowledged evaluation batches.
 
+    Journal sequences identify committed events. Independent invocations get fresh IDs even
+    when the wall clock repeats. Updates and delivery retries keep the original span ID.
+
     Records wait in a bounded queue; while Opik is unreachable the exporter keeps the pending batch and
     retries with backoff instead of discarding it, and drops only when the queue overflows or Opik rejects
     a record outright.
@@ -136,7 +139,7 @@ class OpikExporter:
             return
         now = time_ns()
         state = {"id": event.session, "turn_started_ns": turn_started_ns}
-        span = self._span(state, "knowledge." + event.kind, "general", now, f"knowledge/{event.job}/{now}")
+        span = self._span(state, "knowledge." + event.kind, "general", now, f"knowledge/{event.job}/{uuid4().hex}")
         span["metadata"].update(workspace=event.workspace.rsplit("-", 1)[-1], job=event.job, **event.metrics)
         self._put("spans", {**span, "end_time": iso(time_ns()), "output": event.metrics})
 
@@ -146,7 +149,7 @@ class OpikExporter:
             return None
         model = (call or {}).get("model") or "model"
         span = self._span(state, f"{purpose}: {model}", "llm", start_ns,
-                          f"llm/{state['id']}/{purpose}/{start_ns}/{state.get('sequence')}")
+                          f"llm/{state['id']}/{purpose}/{uuid4().hex}")
         span["end_time"] = iso(time_ns())
         span["model"] = model
         if "/" in model:
@@ -187,7 +190,7 @@ class OpikExporter:
         if not self.span_endpoint:
             return None
         now = time_ns()
-        span = self._span(state, name, "tool", now, f"rejected/{state['id']}/{name}/{now}")
+        span = self._span(state, name, "tool", now, f"rejected/{state['id']}/{name}/{uuid4().hex}")
         span.update(end_time=iso(now), output={"outcome": "rejected"},
                     input=bounded({"arguments": arguments}) if self.content else {"argument_count": len(arguments or {})},
                     error_info={"exception_type": "InvalidToolCall",
@@ -244,7 +247,8 @@ class OpikExporter:
                 root.update(end_time=end.isoformat(), output={"status": state["status"], "tool_steps": state.get("steps", 0)})
             self._put("traces", root)
         if kind == "tool_started" and self.span_endpoint and tool:
-            span = {"id": opik_id(now, f"span/{pending['id']}/{state['sequence']}"), "trace_id": turn_id or trace["id"],
+            span = {"id": opik_id(now, f"span/{state['id']}/{pending['id']}/{state['sequence']}"),
+                    "trace_id": turn_id or trace["id"],
                     "project_name": self.project, "name": tool, "type": "tool", "start_time": end.isoformat(),
                     "tags": ["runtime", "tool"],
                     "input": (bounded({"arguments": pending["arguments"]}) if self.content and not tool.startswith("knowledge__")
@@ -279,7 +283,7 @@ class OpikExporter:
     def observe_child(self, parent, index, tool, arguments, invoke):
         """Trace a delegated read, proposal or finding, including distinct calls within the same batch."""
         now = time_ns()
-        call_id = f"{parent['metadata']['call_id']}/{index}/{now}"
+        call_id = f"{parent['metadata']['call_id']}/{index}/{uuid4().hex}"
         span = {**parent, "id": opik_id(now, call_id), "parent_span_id": parent["id"], "name": tool.name,
                 "start_time": datetime.now(timezone.utc).isoformat(),
                 "input": bounded({"arguments": arguments}) if self.content else {"argument_count": len(arguments)},
@@ -296,7 +300,7 @@ class OpikExporter:
     def observe_child_model(self, parent, index, respond, messages, tools):
         """Trace a delegated assistant's model request under the delegation span."""
         start = time_ns()
-        span = {**parent, "id": opik_id(start, f"{parent['metadata']['call_id']}/{index}/llm/{len(messages)}"),
+        span = {**parent, "id": opik_id(start, f"{parent['id']}/{index}/llm/{uuid4().hex}"),
                 "parent_span_id": parent["id"], "name": f"delegate {index}: model", "type": "llm",
                 "start_time": iso(start), "metadata": {**parent["metadata"], "child": index, "purpose": "delegation"}}
         span["metadata"].update(tools_sent=len(tools), schema_characters=schema_size(tools),

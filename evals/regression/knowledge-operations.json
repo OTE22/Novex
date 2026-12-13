@@ -1,0 +1,190 @@
+{
+  "fields": [
+    [
+      "HTTP port",
+      "On which HTTP port does {service} listen?"
+    ],
+    [
+      "Retry count",
+      "What is the retry count for {service}?"
+    ],
+    [
+      "Read timeout",
+      "How long is the read timeout for {service}?"
+    ],
+    [
+      "Connection timeout",
+      "What connection timeout applies to {service}?"
+    ],
+    [
+      "Event queue",
+      "Which event queue receives {service} messages?"
+    ],
+    [
+      "Deployment region",
+      "What is the deployment region for {service}?"
+    ],
+    [
+      "Alert owner",
+      "Who is the alert owner for {service}?"
+    ],
+    [
+      "Log retention",
+      "How many days of log retention does {service} have?"
+    ],
+    [
+      "Health endpoint",
+      "What is the health endpoint for {service}?"
+    ],
+    [
+      "Rollback version",
+      "Which rollback version should {service} use?"
+    ]
+  ],
+  "services": {
+    "Orchid": [
+      "4321",
+      "3",
+      "30 seconds",
+      "4 seconds",
+      "botany",
+      "west",
+      "orchard",
+      "14 days",
+      "/ready",
+      "v2.8.1"
+    ],
+    "Atlas": [
+      "8091",
+      "4",
+      "60 seconds",
+      "5 seconds",
+      "routes",
+      "east",
+      "mapping",
+      "21 days",
+      "/live",
+      "v1.4.3"
+    ],
+    "Birch": [
+      "9011",
+      "2",
+      "35 seconds",
+      "2 seconds",
+      "trees",
+      "central",
+      "forestry",
+      "30 days",
+      "/health",
+      "v2.6.8"
+    ],
+    "Quartz": [
+      "8080",
+      "1",
+      "28 seconds",
+      "6 seconds",
+      "mining",
+      "north",
+      "crystals",
+      "90 days",
+      "/healthz",
+      "v3.2.3"
+    ],
+    "Willow": [
+      "8777",
+      "5",
+      "45 seconds",
+      "1 second",
+      "branches",
+      "north",
+      "canopy",
+      "45 days",
+      "/status",
+      "v4.0.1"
+    ],
+    "Mosaic": [
+      "4050",
+      "7",
+      "73 seconds",
+      "7 seconds",
+      "tiles",
+      "central",
+      "gallery",
+      "180 days",
+      "/probe",
+      "v7.8.0"
+    ],
+    "Harbor": [
+      "7700",
+      "6",
+      "40 seconds",
+      "8 seconds",
+      "docks",
+      "west",
+      "shipping",
+      "17 days",
+      "/readyz",
+      "v2.6.2"
+    ],
+    "Juniper": [
+      "4127",
+      "4",
+      "19 seconds",
+      "2 seconds",
+      "berries",
+      "south",
+      "terrace",
+      "35 days",
+      "/ping",
+      "v3.9.6"
+    ],
+    "Ember": [
+      "1244",
+      "1",
+      "25 seconds",
+      "3 seconds",
+      "spark",
+      "east",
+      "kiln",
+      "7 days",
+      "/health/ready",
+      "v4.8.1"
+    ],
+    "Cobalt": [
+      "7071",
+      "3",
+      "42 seconds",
+      "5 seconds",
+      "paints",
+      "west",
+      "studio",
+      "15 days",
+      "/ok",
+      "v5.1.0"
+    ],
+    "Zephyr": [
+      "5051",
+      "2",
+      "31 seconds",
+      "6 seconds",
+      "wind",
+      "south",
+      "forecast",
+      "20 days",
+      "/health/live",
+      "v2.9.6"
+    ],
+    "Delta": [
+      "9900",
+      "5",
+      "18 seconds",
+      "7 seconds",
+      "currents",
+      "central",
+      "river",
+      "120 days",
+      "/heartbeat",
+      "v7.5.0"
+    ]
+  }
+}

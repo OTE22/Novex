@@ -124,7 +124,17 @@ class MarkdownKnowledgeRepository:
         self._manifest = None
 
     def current(self):
-        path = safe(self.root, "CURRENT")
+        # A concurrent first publication can create a missing parent or replace CURRENT
+        # during path resolution on Windows. Revalidate the fixed name from scratch.
+        # Never open the mismatched path. read() also pins each component without links.
+        for attempt in range(3):
+            try:
+                path = safe(self.root, "CURRENT")
+                break
+            except ValueError:
+                if attempt == 2:
+                    raise
+                sleep(.01)
         if not path.exists():
             return ""
         value = read(path, 64).decode()

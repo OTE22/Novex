@@ -91,11 +91,39 @@ To roll back, stop the service, back up the entire project knowledge directory a
 ### Operational limits
 
 * The initial design targets small private projects. A generation rewrites indexes and pages, including unchanged files. Revisions retain their original logical timestamps when unchanged. Storage grows until explicit retention or removal. The project path determines identity, so moving a checkout creates a separate partition.
-* Files are bounded UTF-8 inputs. PDF extraction requires an independently installed `pypdf`. Encrypted and scanned PDFs need prior conversion. Local SRT and VTT files work without a network service. Public captions depend on the player response and may be unavailable. Redirects, login-required sites and compressed responses fail closed. GitHub uses the public API and a pinned tree with a file cap. Import a smaller local subtree for large repositories.
+* Text inputs must be bounded UTF-8. The local PDF adapter is described below. Local SRT and VTT files work without a network service. Public captions depend on the player response and may be unavailable. Redirects, login-required sites and compressed responses fail closed. GitHub uses the public API and a pinned tree with a file cap. It includes extensionless README and license files and skips binary PDFs. Import a smaller local subtree for large repositories.
 * Exact quotation checks establish location. They cannot prove a paraphrase, infer every contradiction or verify the truth of the original. Topic merging is lexical. Inspect linked sources before acting. Secret detection is heuristic. Review content before authorizing a provider or sharing it.
 * No embeddings are required. Existing optional semantic lookup remains available for the older wiki and skills. The compiled retriever uses lexical and structural evidence.
 
+## PDF and caption imports
+
+Use `/knowledge ingest notes.pdf` for a local document. Review the absolute converter paths in the import card. `infrastructure/knowledge/pdf.py` looks for Poppler in fixed installation directories, reads selectable text first, and runs Tesseract on pages without a text layer. The current OCR language is English. English OCR can misread other languages, tables or small print. If Poppler is absent, an installed pypdf can still extract selectable text. Encrypted PDFs and PDFs longer than 100 pages are rejected. The same source and normalized text byte limits apply to PDFs.
+
+For installations in other locations set `NOVEX_PDFINFO`, `NOVEX_PDFTOTEXT`, `NOVEX_PDFTOPPM` and `NOVEX_TESSERACT` to absolute executable paths in the operator environment and restart. Use an installation under operator control. Review the paths again if they change. Conversion runs under the service account with a private temporary working directory, limited environment, timeout and bounded output. This is a local process boundary. It provides no OS sandbox or memory quota. Only approve PDFs you trust to open with the installed tools. The original file stays in private raw storage and the approved model receives normalized text.
+
+For a YouTube URL, the importer selects an English track if available and prefers a manual track within that language. A missing or empty caption response returns a permanent source failure and skips pointless automatic retries. If the video owner provides a transcript, import the local .srt or .vtt file instead.
+
+## Worker recovery
+
+Each claim gets a fresh attempt ID. A previous worker returning after another dispatcher has taken over cannot commit that job. The generation manifest records the import outcome and failed origins. If the process exits after switching CURRENT but before confirming the database transaction, the next claim can recover the matching generation's original result. Check `/knowledge jobs ID` for incomplete batches and use `/knowledge retry ID` to review only the failed inputs.
+
 ## Evaluation record · 13 December 2026
+
+The additional [operations suite](../scripts/evaluate-knowledge-operations.py) asks ten questions about each of twelve synthetic services. It checks the first source, line number, exact evidence, context size and exclusion of a decoy instruction. It repeats all 120 questions after a single port update and checks that only the edited source advances. The offline run passed all 240 checks at the question level. These are retrieval tests using prepared extractions. They do not measure unrestricted model reasoning or large-repository throughput.
+
+```powershell
+uv run --frozen python scripts/evaluate-knowledge-operations.py
+uv run --frozen python scripts/evaluate-knowledge-operations.py --live 3 --opik --output operations.json
+uv run --frozen python scripts/evaluate-knowledge-operations.py --live 3 --judge llama3.2:3b --opik --output independent.json
+```
+
+The second command samples three questions for an additional model answer and separate model judgment. It uses Ollama on loopback. Both calls default to qwen2.5:1.5b, so their errors can be correlated. Set `--model` and `--judge` to select different installed models. The judge cannot override a failed exact answer or citation check. This exercises the evaluator’s extraction prompt on retrieved evidence. It does not measure the whole chat loop.
+
+Inspect each sampled case’s `sample` field in the local report to compare the answer and cited line to the expected pair. If the model times out or returns an invalid response, the report records the failing stage and error type. The run continues to score remaining cases and exits unsuccessfully. The optional Opik flag sends outcome flags and metadata to the local Novex project. It omits the sample text. CI runs the offline cases and retains the JSON report for 14 days.
+
+In the first live run the small model misread three line numbers and two values. Supplying the retrieved text with real line breaks and a separate worked example fixed those three samples. Qwen acting as its own judge still rejected one identical value out of three, first on the retry count and then on the port after clarifying the grading instructions. A failed judge check still fails the live command. Keep the deterministic checks enabled and inspect disagreements before drawing conclusions about the model.
+
+The third command uses Qwen to answer and a separately installed Llama 3.2 3B model to judge. This run passed all three samples and the 240 retrieval cases. A separate negative control confirmed the judge rejected a 15 MB answer against a 50 MB reference. Local Opik returned ten sampled traces from the three batches with the expected results and no sample text. The three questions are too few to estimate general accuracy. Run live grading separately from the browser and Docker tests on machines with limited memory.
 
 Run `uv run --frozen python scripts/evaluate-compiled-knowledge.py` from this checkout. The eight synthetic documents and expected answers are in [the dataset](../evals/regression/knowledge.json). The test uses known receipts, one relevant document per query, the existing keyword rank function and a fixed answer extractor for ports, counts, queue and region. All methods use the same answer rule. This measures retrieval and extractive answer selection. It cannot establish general model accuracy or prove prompt injection immunity.
 

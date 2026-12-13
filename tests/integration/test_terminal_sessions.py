@@ -134,6 +134,8 @@ def test_approval_binds_to_proposal_that_arrived_while_typing(monkeypatch):
             return {}
         if path == "/sessions/abc":
             return dict(proposal if delivered.is_set() else ready)
+        if path == "/sessions/abc/progress" and body is None:
+            return {"version": 1, "active": False}
         if "/events?" in path:
             if path.endswith("after=1"):
                 delivered.set()

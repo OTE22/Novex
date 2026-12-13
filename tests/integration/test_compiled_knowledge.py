@@ -372,6 +372,30 @@ def test_compiler_trace_in_local_opik(wiki, monkeypatch):
     print("Local compiler trace", root, len(spans), "closed spans")
 
 
+def test_current_rechecks_transient_resolution_but_rejects_persistent_mismatch(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "knowledge"
+    root.mkdir()
+    pointer = root / "CURRENT"
+    generation = uuid4().hex
+    pointer.write_text(generation, encoding="utf8")
+    original = type(pointer).resolve
+    attempts = []
+
+    def resolve(path, *args, **kwargs):
+        if path == pointer:
+            attempts.append(path)
+            if len(attempts) != 2:
+                return tmp_path / "other"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(pointer), "resolve", resolve)
+    assert MarkdownKnowledgeRepository(root).generation == generation
+    assert len(attempts) == 2
+    with pytest.raises(ValueError, match="Unsafe knowledge path"):
+        MarkdownKnowledgeRepository(root)
+    assert len(attempts) == 5
+
+
 def test_cli_approval_and_background_dispatch_over_http(wiki, monkeypatch, capsys):
     from time import monotonic
     from fastapi.testclient import TestClient

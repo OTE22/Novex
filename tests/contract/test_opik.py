@@ -264,6 +264,36 @@ def test_records_are_held_through_an_opik_outage_and_delivered(tmp_path):
     assert len(calls) == 3 and len(received) == 1 and exporter.dropped == 0
 
 
+def test_repeated_clock_ticks_preserve_invocations_and_their_parent(monkeypatch):
+    from types import SimpleNamespace
+    from voice_agent.domain.knowledge.models import KnowledgeEvent
+    from voice_agent.infrastructure.observability import opik
+
+    tick = 1_800_000_000_000_000_000
+    monkeypatch.setattr(opik, "time_ns", lambda: tick)
+    exporter = opik.OpikExporter("http://localhost/traces/batch")
+    state = dict(id="s", turn_started_ns=tick, status="executing", sequence=7,
+                 pending=dict(id="call", tool="delegate_research", arguments={}, policy="read"))
+    parent = exporter.submit(state, "tool_started")
+    tool = SimpleNamespace(name="propose_edit", policy="read")
+    for kind in ("extracted", "extracted", "indexed", "complete"):
+        exporter.knowledge_event(KnowledgeEvent(workspace="w", session="s", job="j", kind=kind), tick)
+        exporter.model_call(state, tick, reply={"content": "ok"})
+        exporter.rejected_tool(state, "read", {}, "refused")
+        exporter.observe_child(parent, 0, tool, {}, lambda *_: {"ok": True})
+        exporter.observe_child_model(parent, 0, lambda *_: {"content": "ok"}, [], {})
+    exporter.finish_tool(parent, {}, "done")
+    spans = [r for resource, r in exporter.queue.queue if resource == "spans"]
+    closed = [r for r in spans if "end_time" in r]
+    assert len(closed) == len({r["id"] for r in closed}) == 21
+    assert {r["trace_id"] for r in spans} == {exporter.turn_id(state)}
+    assert {r["id"] for r in spans if "end_time" not in r} == {
+        r["id"] for r in closed if r["name"] in {"delegate_research", "propose_edit"}}
+    assert {r["parent_span_id"] for r in closed if "child" in r["metadata"]} == {parent["id"]}
+    other = exporter.submit({**state, "id": "other"}, "tool_started")
+    assert other["id"] != parent["id"]
+
+
 def test_direct_team_trace_stays_open_until_the_last_decision(tmp_path):
     from voice_agent.infrastructure.observability.opik import OpikExporter
     from tests.integration.test_delegation import AREAS, CHANGES, Proposer, editing_session, run_until_approval
