@@ -126,6 +126,13 @@ Set `VOICE_AGENT_PUBLIC_URL` to the HTTPS origin of the tunnel or proxy, for exa
 
 Apply the read-only container profile with `docker compose -f compose.yaml -f deploy/compose.readonly.yaml up --build`. The profile keeps the data volume writable and grants temporary scratch space under `/tmp`. Exercise backup restore and external write reconciliation in staging before accepting traffic.
 
+## Upgrades, shutdown and tracing
+
+- **Schema migrations.** On start, the store applies any missing numbered migrations inside one transaction and records them in `schema_migrations`. `/health/ready` returns 503 while any are pending and otherwise reports `"schema": N`. A database written by a newer Novex is refused; upgrade the binary rather than downgrading. To add a migration, append `(next number, name, change)` to `MIGRATIONS` in `infrastructure/persistence/migrations.py`. Use `add_column`, which is safe to rerun. Never edit or renumber an existing entry.
+- **Graceful shutdown.** On stop, `/health/ready` immediately returns 503 "Shutting down.", no new steps start, and running steps get `shutdown_grace_seconds` (default 20) to finish. A step still running after that is recovered at the next start: reads are retried, and actions become `uncertain` for `/reconcile`.
+- **Tracing.** Install the extra with `uv sync --extra otel`, then set `"otel_endpoint": "http://collector:4318"` (or `OTEL_EXPORTER_OTLP_ENDPOINT`). Without the extra, a warning is logged and tracing stays off.
+- **Settings.** `novex config` shows every effective setting and its layer. `novex rules check TOOL JSON --mode MODE` shows how a call would be decided, without running it.
+
 ## Saved test cases
 
 `/case save` stores a request, its checks and copies of the files it touched in the `eval_cases` table of the service database; back them up with it. `novex cases run` replays them inside the service with its profile, provider keys and current model, so it costs model calls and needs the same Docker image as `/verify` for cases that check with `repo__verify`. Only one run happens at a time; results stay with each case (`novex cases`). Remove a case with `novex cases remove ID` or `/case remove ID`.

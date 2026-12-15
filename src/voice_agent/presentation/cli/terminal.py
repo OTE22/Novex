@@ -96,6 +96,7 @@ COMMANDS = {
     "/wiki [search WORDS | read PAGE#HEADING | links PAGE | lint | rebuild | learn | promote PAGE]":
         "Search knowledge, draft a private update or review a global promotion.",
     "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
+    "/reset": "Start a clean context from a written handoff note (goal, changed files, last check, summary).",
     "/cost": "Show tokens, cost, the last model call, the context gauge and budgets.",
     "/context [explain]": "Show context size and tool schema sizes, or explain how skills, wiki and tools entered it.",
     "/web [qr]": "Open this session in the web workspace, already signed in, or show a QR code to scan with a phone.",

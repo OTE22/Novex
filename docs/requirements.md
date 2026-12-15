@@ -24,6 +24,10 @@ Actors are the end user, session collaborator, administrator, evaluator and work
 | FR-18 | Replay and evaluation | Reconstruct traces and evaluate versioned fixtures |
 | FR-19 | Image input | Attach up to four images to a typed message from web, terminal, API or editor; a model without vision says so |
 | FR-20 | Check own changes | After untested edits, run one sandboxed check before answering, within the session's permission mode |
+| FR-26 | Production operation | Apply numbered schema migrations once and refuse newer databases, fail readiness while draining or migrating, give running steps a shutdown grace, and export content-free OpenTelemetry GenAI spans |
+| FR-25 | Long tasks | Reset the context to a written handoff note on request, and optionally have a separate reviewer check each final answer once against the tool results |
+| FR-24 | Versioned protocol | Serve threads, turns, items and server-requested approvals as versioned JSON-RPC over WebSocket and stdio, through the same harness entry points as HTTP, with bounded in-flight requests |
+| FR-23 | Hooks, rules and settings layers | Check every tool call in one order (hooks, deny, ask, mode, allow, person), run lifecycle hooks, merge user, profile and managed settings, and apply project rules only as far as trust allows |
 | FR-22 | Saved test cases | Save a finished request with chosen checks and copies of its files, and replay saved requests against the current model, reporting what broke or was fixed |
 | FR-21 | Phone approvals | Notify opted-in devices of a waiting approval without sending its content, and accept a tap or confirmed spoken decision bound to the shown revision |
 | NFR-01 | First audible response | Simple turn p95 ≤ 1 s from actual speech end |

@@ -21,7 +21,7 @@ EXAMPLES = {
     "/mention": "/mention README.md", "/init": "/init", "/worktree": "/worktree ../api-fix", "/tools": "/tools verbose",
     "/repo": '/repo "C:\\code\\api"', "/tool": '/tool repo__read {"path": "README.md"}',
     "/skills": "/skills search pdf", "/knowledge": "/knowledge search rate limit",
-    "/wiki": "/wiki search tracing", "/compact": "/compact", "/cost": "/cost", "/context": "/context explain",
+    "/wiki": "/wiki search tracing", "/compact": "/compact", "/reset": "/reset", "/cost": "/cost", "/context": "/context explain",
     "/web": "/web qr", "/verify": "/verify http://localhost:3000", "/checkpoints": "/checkpoints", "/rewind": "/rewind 2",
     "/memory": "/memory set language English", "/thinking": "/thinking full", "/budget": "/budget raise",
     "/end": "/end", "/exit": "/exit",

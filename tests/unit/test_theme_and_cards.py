@@ -127,6 +127,8 @@ def test_status_bar_shows_folder_and_branch_and_drops_low_priority_pieces_when_n
     monkeypatch.setattr(Renderer, "width", staticmethod(lambda: 60))
     narrow = renderer.footer(state, {"model": "p/model"})
     assert "tokens" not in narrow and "$0.50" in narrow and "40% context" in narrow and len(narrow) <= 58
+    # A folder outside any repository has no branch, even when the test's temporary folder sits inside one.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     assert git_place(tmp_path)["name"] == tmp_path.name and "branch" not in git_place(tmp_path)
 
 

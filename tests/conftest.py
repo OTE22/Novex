@@ -29,6 +29,15 @@ def serve(app):
             assert not thread.is_alive()
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path_factory, monkeypatch):
+    """The developer's own user-wide and managed Novex settings never leak into a test."""
+    folder = tmp_path_factory.mktemp("settings")
+    monkeypatch.setenv("NOVEX_USER_SETTINGS", str(folder / "absent-user.json"))
+    monkeypatch.setenv("NOVEX_MANAGED_SETTINGS", str(folder / "absent-managed.json"))
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+
+
 @pytest.fixture
 def provider():
     calls = []

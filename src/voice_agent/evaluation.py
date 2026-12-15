@@ -466,6 +466,11 @@ def main():
                         help="Grade live workspace checks in a network-disabled Docker image instead of on the host.")
     parser.add_argument("--live", action="store_true",
                         help="Run browser and coding cases with your real profile; only each case's mode grants actions.")
+    cassette = parser.add_mutually_exclusive_group()
+    cassette.add_argument("--record", type=Path, metavar="FILE",
+                          help="Save every model call and reply of this run to FILE for later --replay.")
+    cassette.add_argument("--replay", type=Path, metavar="FILE",
+                          help="Answer from a recorded FILE instead of a model: no network, keys or cost.")
     args = parser.parse_args()
     config = AgentConfig.model_validate_json(args.config.read_text(encoding="utf-8-sig")) if args.config else AgentConfig()
     raw = args.dataset.read_bytes()
@@ -511,6 +516,12 @@ def main():
             from voice_agent.infrastructure.verification import DockerVerifier
             harness.chat_files = type("VerifiedChatFiles", (harness.chat_files,),
                                       {"verifier": DockerVerifier(config.verify, Path(root) / "verify")})
+        if args.record:
+            from voice_agent.infrastructure.llm.cassette import RecordingModel
+            harness.model = RecordingModel(harness.model, args.record)
+        elif args.replay:
+            from voice_agent.infrastructure.llm.cassette import ReplayModel
+            harness.model = ReplayModel(args.replay)
         # The service runs a background exporter. This isolated CLI runtime owns its own exporter
         # and drains it before publishing the report. Evaluation traces always exclude content.
         if exporter and (args.live or args.sandbox_check or args.require_opik):

@@ -1,7 +1,7 @@
 """Layered settings: user-wide, then the profile, then managed settings an administrator enforces.
 
     1. defaults                AgentConfig's own defaults
-    2. user                    NOVEX_HOME/settings.json, shared by every profile on this computer
+    2. user                    NOVEX_USER_SETTINGS, else NOVEX_HOME/settings.json, shared by every profile
     3. profile                 the profile file (NOVEX_HOME/config.json or --config)
     4. managed                 NOVEX_MANAGED_SETTINGS, else C:/ProgramData/Novex/managed-settings.json on
                                Windows or /etc/novex/managed-settings.json elsewhere; wins over everything
@@ -26,6 +26,8 @@ RULE_KINDS = ("deny", "ask", "allow")
 
 
 def user_path():
+    if value := os.environ.get("NOVEX_USER_SETTINGS"):
+        return Path(value)
     return novex_home() / "settings.json"
 
 

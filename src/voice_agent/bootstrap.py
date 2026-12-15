@@ -97,6 +97,7 @@ def install_policy(harness, config, origin=None):
                          name=f"{number}:{Path(hook.command[0]).name}")
     harness.permissions = PermissionRules.from_layers(permission_layers(config, origin or {}))
     harness.disabled_modes = frozenset(config.disabled_modes)
+    harness.review_answers = config.review_answers
     endpoint = config.otel_endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     if endpoint:
         from voice_agent.infrastructure.observability.otel import configure

@@ -107,4 +107,13 @@ async def dispatch_jobs(harness, stop, check_lease, *, slots=4, distributed=Fals
             knowledge.jobs.wake = None
         if lane:
             await asyncio.gather(lane, return_exceptions=True)
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        # Graceful drain: running steps get shutdown_grace_seconds to finish. A step still running after that
+        # is left to the next start's recovery (a read is retried, an action becomes "uncertain").
+        if active:
+            config = getattr(harness, "agent_config", None)
+            grace = getattr(config, "shutdown_grace_seconds", 20) if config else 20
+            _, unfinished = await asyncio.wait(list(active.values()), timeout=grace or None)
+            if unfinished:
+                logging.getLogger(__name__).warning(
+                    "%d step(s) still running after the %ss shutdown grace; they are recovered at the next start.",
+                    len(unfinished), grace)

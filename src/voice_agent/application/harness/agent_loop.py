@@ -18,13 +18,12 @@ from voice_agent.application.harness.compaction import (AUTO_COMPACT_AT, DEFAULT
                                                         compaction_span, context_messages, summary_request,
                                                          context_gauge, effective_budget)
 from voice_agent.application.harness.live_progress import LiveProgress
-from voice_agent.application.harness import cases, learning
+from voice_agent.application.harness import answer_review, cases, handoff, learning, prompt_assembly
 from voice_agent.application.helper_tasks import record_finding, track_helper
 from voice_agent.application.harness.subagent_manager import default_check, verify_checks
 from voice_agent.application.usage import budget_stop, record_call
-from voice_agent.application.harness.context_manager import build_messages
 from voice_agent.application.harness.knowledge import INSPECT, bounded_result, inspect_knowledge, knowledge_request
-from voice_agent.application.harness.retrieval import (SEARCH, add_guidance, matching_tools, objective,
+from voice_agent.application.harness.retrieval import (SEARCH, matching_tools, objective,
                                                        remember_read, schema_size, shortlist, wiki_request)
 from voice_agent.application.harness.permission_gate import check_revision
 from voice_agent.application.harness.hooks import HookBus, Verdict
@@ -59,12 +58,7 @@ TURN_ENDS = {"done", "failed", "uncertain", "cancelled"}
 EDIT_CHECKPOINTS = {"repo__write", "repo__edit"} | WIKI_WRITES
 
 
-TEST_CHANGES = (
-    "\nTest what you change. After editing files, and before your final answer, check the change with "
-    "repo__verify: first the tests closest to the change (pass a command that runs only the affected test file "
-    "or test), then the full configured check. If no test covers the changed code and the project already has "
-    "tests nearby, add one in the same style; do not add tests to a project that has none. If a check fails, "
-    "fix the cause and check again. Report what passed, what failed and anything you could not check.")
+from voice_agent.application.harness.prompt_assembly import TEST_CHANGES  # noqa: E402 (re-exported)
 CHANGE_CHECK = "final check of this turn's changes"
 
 
@@ -137,6 +131,7 @@ class AgentHarness:
         self.tracer = NoTracer()  # OpenTelemetry GenAI spans for turns, model calls and tool runs
         self.project_settings = None  # folder -> a trusted project's .novex/settings.json, or None
         self.disabled_modes = frozenset()  # permission modes nobody may use (managed settings)
+        self.review_answers = False  # a separate reviewer call checks each final answer once (answer_review)
         self._learning_lock = Lock()
         self._sealed = True
 
@@ -363,6 +358,8 @@ class AgentHarness:
             raise ValueError("Attach images to a message, not to a command.")
         if parts and parts[0] == cases.COMMAND:
             return cases.execute(self, owner, sid, text, revision, key, remote)
+        if text.strip() == handoff.COMMAND:
+            return handoff.reset(self, owner, sid, revision, key)
         if parts and parts[0] in learning.COMMANDS:
             if parts[0] == "/learn" and len(parts) > 1 and parts[1].startswith("test "):
                 with self._learning_lock:
@@ -553,49 +550,9 @@ class AgentHarness:
             count, every = len(tools), tools
             tools = shortlist(tools, objective(state), state.get("discovered_tools", ()), self.tool_limit)
             schema_chars = schema_size(tools)
-            messages = build_messages(state, owner, self.store, self._skills_view(owner, state), self.name,
-                                      max(budget // 3, budget - schema_chars))
-            wiki = None
-            if self.chat_files and owner == "local":
-                selection = state.get("shared_path")
-                if selection and any(t.identity.startswith("wiki-v2:") for t in tools.values()):
-                    wiki = self.chat_files(None, selection).wiki
-                if selection and getattr(self.chat_files, "editing", False):
-                    messages[0]["content"] += (f"\nThe user shared a {selection['kind']} on their computer. "
-                        "Use the repo tools with relative paths, starting at '.'. Read files before changing them. "
-                        "repo__write, repo__edit and repo__shell change the user's real files. Depending on the "
-                        f"permission mode ({state.get('approval_mode', 'manual')}) the user may review each one, "
-                        "so propose focused changes and verify them. Worker tools use a separate sandbox.")
-                    if self._tests_changes(every):
-                        messages[0]["content"] += TEST_CHANGES
-                elif selection:
-                    messages[0]["content"] += (f"\nThe user shared a {selection['kind']} for reading. "
-                        "Use the available repo tools with relative paths, starting at '.'. Worker tools use a separate sandbox.")
-                else:
-                    messages[0]["content"] += "\nFor code on the user's computer, ask them to type /repo followed by an absolute file or folder path."
-                read = getattr(self.chat_files, "instructions", None)
-                for name, text in (read(selection) if read and selection else []):
-                    # Re-read before every call, so project rules survive compaction.
-                    messages[0]["content"] += (f"\n\nProject instructions from {name} in the shared folder. Follow "
-                        f"them for work in this project unless the user says otherwise:\n{text}")
-            add_guidance(state, messages, tools, wiki)
-            messages[0]["content"] += learning.guidance(self.store, owner, state)
-            if (self.knowledge and owner == "local" and not state.get("remote_turn")
-                    and (state.get("shared_path") or {}).get("kind") == "folder"):
-                try:
-                    self.knowledge.guide(state, messages, objective(state), budget // 5)
-                except (ValueError, OSError, KeyError, IndexError):
-                    state["retrieval"]["compiled_error"] = 1
-            if "delegate_research" in tools and "repo__edit" in tools:
-                messages[0]["content"] += (
-                    "\nFor delegated changes, use one delegate_research call with an object per helper. "
-                    "Give each helper its own paths array and explicitly ask it to call propose_edit or "
-                    "propose_create. Without paths a helper cannot submit a fix. For research, comparisons "
-                    "or explanations, omit paths entirely and keep the task read-only.")
-            if "browser__browser_take_screenshot" in tools:
-                messages[0]["content"] += (
-                    "\nWhen testing a web page end to end, take a screenshot of the resulting page as evidence "
-                    "before your verdict. Use browser__browser_take_screenshot without a filename to view it.")
+            messages, wiki = prompt_assembly.assemble(self, owner, state, tools, every, budget, schema_chars)
+            if pending_review := state.pop("review_feedback", None):
+                messages.append(answer_review.feedback_message(pending_review))
             finalizing = state.get("finalize_reason")
             if state["steps"] >= self.max_tool_steps:
                 finalizing = f"This turn reached the configured limit of {self.max_tool_steps} tool calls."
@@ -666,6 +623,14 @@ class AgentHarness:
                     # Like Codex, the agent does not finish on untested edits: the check runs first (subject to
                     # the permission mode) and the model answers again with its result.
                     return self._request(state, check, None)
+                if (self.review_answers and not state.get("direct")
+                        and state.get("reviewed_turn") != state.get("turn_started_ns")):
+                    # One independent review per request; a revision request sends the agent back once.
+                    state["reviewed_turn"] = state.get("turn_started_ns")
+                    if feedback := answer_review.review(self, state, answer):
+                        state["review_feedback"] = {"draft": answer, "feedback": feedback}
+                        state.update(status="queued", message="A reviewer asked for changes before answering.")
+                        return "answer_reviewed", None
             if finalizing or (not calls and isinstance(answer, str) and answer.strip()):
                 if calls or not isinstance(answer, str) or not answer.strip():
                     if not calls and not state.get("finalize_reason"):
@@ -904,6 +869,13 @@ class AgentHarness:
         """Run one step of one session: a model call or an approved tool call (see _dispatch_one)."""
         if not self.tracer.enabled:
             return self._dispatch_one(job, lease=lease)
+        if job is None:
+            # Find the work first, so an idle poll opens no span.
+            if getattr(self.store, "fenced", False) and not lease:
+                raise RuntimeError("Claim a session step before dispatch.")
+            job = self.store.next_job()
+            if not job:
+                return False
         with self.tracer.span("agent", self.name, **{"gen_ai.agent.name": self.name}) as span:
             return self._dispatch_one(job, lease=lease, span_out=span)
 

@@ -17,6 +17,8 @@ GROUPS = (
     ("MCP servers (remote tools)", ("mcp",)),
     ("Knowledge and skills", ("knowledge", "skills")),
     ("Setup and service", ("init", "home", "doctor", "debug", "serve", "migrate-home")),
+    ("Settings and policy", ("config", "trust", "rules")),
+    ("Integrations", ("app-server", "protocol")),
     ("Shell", ("help", "completion")),
 )
 
@@ -55,6 +57,38 @@ GUIDE = {
              ['{prog} exec "summarize README.md"',
               '{prog} exec resume 3e04068b45da "now add tests" --revision 7',
               "{prog} exec review src/", '{prog} exec "list TODOs" --timeout 300']),
+    "config": ("show the combined settings and which file each one came from",
+               "Novex reads settings in layers, lowest priority first: user-wide settings\n"
+               "(NOVEX_HOME/settings.json), the profile (NOVEX_HOME/config.json or --config), then managed\n"
+               "settings an administrator enforces (NOVEX_MANAGED_SETTINGS, else\n"
+               "C:/ProgramData/Novex/managed-settings.json or /etc/novex/managed-settings.json). Later layers\n"
+               "win, except that permission rules and hooks from every layer all apply. Operations:\n"
+               "  explain                 list each setting, its value and its layer (default)",
+               ["{prog} config", "{prog} config explain --config work.json"]),
+    "trust": ("let a project's own allow rules apply",
+              "A shared folder may contain .novex/settings.json with permission rules. Its deny and ask\n"
+              "rules always apply, because they only make Novex more careful. Its allow rules (which let\n"
+              "calls run without asking) apply only after you trust the folder with this command.",
+              ["{prog} trust", "{prog} trust C:/code/app", "{prog} trust --remove C:/code/app"]),
+    "rules": ("check how a tool call would be decided by hooks, rules and the mode",
+              "Rules look like repo__shell(git push*) or browser__*; the part in brackets is matched against\n"
+              "the call's command, path or URL. Every call is checked in this order: tool.before hooks,\n"
+              "deny rules, ask rules, the permission mode, allow rules, then a person. Operations:\n"
+              "  check TOOL [JSON]       show each check and the result, without running anything",
+              ["{prog} rules check repo__shell '{{\"command\": \"git push\"}}'",
+               "{prog} rules check repo__edit '{{\"path\": \"src/app.py\"}}' --mode accept-edits"]),
+    "app-server": ("serve the Novex protocol on standard input and output",
+                   "For programs that embed Novex (editor extensions, scripts, other agents). Messages are\n"
+                   "JSON-RPC 2.0, one per line: initialize, thread/start, thread/list, thread/read,\n"
+                   "thread/subscribe, turn/start, turn/interrupt, approval/respond and mode/set, plus\n"
+                   "notifications such as item/completed and approval/requested. It drives the running service,\n"
+                   "so sessions also appear everywhere else. The same protocol is served on the\n"
+                   "/protocol WebSocket of the service. `{prog} protocol schema` writes its JSON Schema.",
+                   ["{prog} app-server"]),
+    "protocol": ("write the JSON Schema of the Novex protocol",
+                 "Writes novex-protocol.schema.json describing every method, item and notification of\n"
+                 "the current protocol version, for generating typed clients.",
+                 ["{prog} protocol schema --out schema"]),
     "acp": ("let an editor (Zed, JetBrains, Neovim...) run Novex in its agent panel",
             "Speaks the Agent Client Protocol on standard input and output. You do not run this yourself: add it\n"
             "to your editor's agent settings and the editor starts it. Sessions, approvals, modes and the Docker\n"

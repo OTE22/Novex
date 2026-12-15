@@ -10,7 +10,7 @@ def test_end_fences_stale_dispatch_and_allows_receipt_replay(tmp_path):
     harness = build_harness(tmp_path)
     with TestClient(create_app(harness, {"local": "x"*32}, worker=False),
                     headers={"Authorization": "Bearer " + "x"*32}) as client:
-        assert client.get("/health/ready").json() == {"status": "ready"}
+        assert client.get("/health/ready").json() == {"status": "ready", "schema": 1}
         sid = client.post("/sessions", json={"timezone":"UTC","command_id":"start"}).json()["id"]
         path = "/sessions/" + sid
         old = client.post(path + "/turns", json={"revision":0,"command_id":"turn","text":"old"}).json()

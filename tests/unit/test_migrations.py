@@ -48,3 +48,23 @@ def test_a_database_from_a_newer_version_is_refused():
 def test_misnumbered_migrations_are_refused():
     with pytest.raises(RuntimeError, match="numbered"):
         migrations.migrate(database(), ((1, "a", None), (3, "skips two", None)))
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("HARNESS_TEST_PG"), reason="requires PostgreSQL")
+def test_postgres_records_the_baseline_and_adds_a_column_once():
+    import os
+    from uuid import uuid4
+    from voice_agent.infrastructure.persistence.storage import connection
+    url = os.environ["HARNESS_TEST_PG"]
+    store = SessionStore(url)
+    assert store.schema()["version"] == 1
+    table = "migration_probe_" + uuid4().hex[:8]
+    plan = (*migrations.MIGRATIONS, (2, "probe column", lambda d: migrations.add_column(d, table, "title", "TEXT")))
+    with connection(url, write=True) as db:
+        db.execute(f"CREATE TABLE {table} (id TEXT PRIMARY KEY)")
+        db.execute("DELETE FROM schema_migrations WHERE version > 1")
+        assert migrations.migrate(db, plan) == [2]
+        assert migrations.migrate(db, plan) == []
+        assert "title" in migrations.columns(db, table)
+        db.execute("DELETE FROM schema_migrations WHERE version = 2")
+        db.execute(f"DROP TABLE {table}")

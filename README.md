@@ -799,6 +799,19 @@ novex cases run
 
 replays every saved case with your current model and settings, each in a throwaway copy of its files in accept-edits mode (a command that needs approval ends that case), then prints which cases pass, which **broke** since their last run and which were **fixed**. It makes real model calls. `novex cases` lists the cases and `novex cases remove ID` deletes one. Cases stay in your Novex database; nothing is sent elsewhere.
 
+### Long tasks: `/reset` and answer review
+
+`/compact` keeps a summary plus excerpts. On a long task, `/reset` goes further: Novex writes a handoff note and starts the next model call on a clean context that holds only that note. The note contains:
+- the goal
+- the files this session changed
+- the last check and its result
+- the latest request
+- a model-written progress summary
+
+Nothing is deleted. The transcript, the journal and `/rewind` keep the full history, and the note is also written to `sessions/<id>.md`.
+
+With `"review_answers": true` in the profile, a separate reviewer call checks each final answer once. It compares the answer with the request and that request's tool results. If the answer claims something the results don't show, the agent gets the feedback and answers again, using tools if needed. The review's tokens count in the session's usage and budget.
+
 ## Measure changes with evaluations
 
 An evaluation runs fixed cases through the real harness in a throwaway database and grades the outcome. Run one after changing a prompt, a skill, the model or the tools, and compare it with the last report to see what got better or worse.
@@ -834,6 +847,8 @@ Use `--check-image` to run the dataset check on a disposable copy in Docker with
 For the team cases use a separate local evaluation profile with `"delegation": true`, `"chat_file_browsing": true`, `"chat_file_editing": true` and `"verify": {"image":"python:3.12-slim","commands":{"test":"python check_team.py"}}`. The fixture requires only the standard library. The team grader checks that distinct helpers in the same delegation contributed. Compare `assigned_helpers`, `queued_helpers` and `sharing_helpers` in the report to see which stage failed. The runner does not accept approval prompts. A profile with setup or networking will pause for review and cannot earn a passing final check.
 
 With `--baseline`, the report lists `regressions` (cases that passed before and fail now) and `improvements` (cases that failed before and pass now). Each case also records its `usage` (model calls, helpers' calls, input and output tokens and, when priced, `cost_usd`), and the `models` that answered and, when screenshots were taken, `images_viewed`, so a vision failure shows whether the model actually saw the page. The exit code is 1 when any case fails. With `opik_endpoint` set, each report also appears in Opik.
+
+**Record once, replay in CI.** Add `--record reports/coding.cassette.json` to a live run to save every model call and reply. Later, `--replay reports/coding.cassette.json` answers from that file with no network, key or cost. If the harness asks the model something different from the recording, the run stops and shows both requests; record again when the change is intended. Cassettes keep the replies and a fingerprint of each request. They don't keep keys, headers or the system prompt.
 
 How the cases stay safe:
 
@@ -954,6 +969,52 @@ In the terminal, Shift+Tab cycles the mode and the status bar shows it. You can 
 
 A mode applies only to proposals made after the change is committed. If you switch while the model is still choosing its next step, that step is discarded and planned again under the new mode. A call that a mode approved keeps the `confirm` policy, so after a crash it is still reported as uncertain rather than repeated.
 
+### Permission rules, hooks and settings layers
+
+Modes say *how much* runs without asking. Rules and hooks say exactly *which calls*. Every proposed call is checked in one fixed order, as in the Claude Agent SDK:
+
+1. `tool.before` hooks (a deny stops here)
+2. `deny` rules (the call is refused and the model is told why)
+3. `ask` rules, or a hook that asks (a person decides, whatever the mode)
+4. the permission mode
+5. `allow` rules, or a hook that allows
+6. otherwise a person decides
+
+A rule is `TOOL` or `TOOL(PATTERN)`. Both parts are globs; the pattern is matched against the call's command, path or URL:
+
+```json
+{
+  "permissions": {
+    "deny":  ["repo__shell(git push*)", "repo__read(*.env)"],
+    "ask":   ["repo__edit(migrations/*)"],
+    "allow": ["repo__shell(uv run pytest*)"]
+  },
+  "hooks": [
+    {"event": "tool.before", "matcher": "repo__shell", "command": ["python", "C:/novex/guard.py"], "timeout": 10},
+    {"event": "turn.end", "command": ["python", "C:/novex/notify.py"]}
+  ]
+}
+```
+
+Allow rules and allowing hooks never act on remote turns, in plan mode or on files under `.novex`. A granted call is checked again just before it runs, so removing a rule stops a call that has not started yet. Approvals stay bound to the revision you saw.
+
+**Hooks** are programs that run at `session.start`, `session.end`, `turn.start`, `turn.end`, `tool.before`, `tool.after`, `approval.requested`, `compaction.before`, `subagent.start` and `subagent.stop`. They run in order and receive the event as JSON on stdin. They get the tool, its arguments, the mode and the folder, but never results or secrets. A `tool.before` hook can print `{"decision": "deny" | "ask" | "allow", "reason": "..."}`, or exit with code 2 to deny. A hook that fails or times out denies the call. A failing hook for any other event is logged and ignored.
+
+**Settings layers**, lowest priority first:
+1. User-wide settings: `NOVEX_HOME/settings.json`.
+2. The profile: `config.json` or `--config`.
+3. Managed settings an administrator enforces: `C:/ProgramData/Novex/managed-settings.json` on Windows, `/etc/novex/managed-settings.json` elsewhere, or `NOVEX_MANAGED_SETTINGS`.
+
+Later layers win, except that rules and hooks from every layer all apply, so a profile cannot remove a managed deny rule. Managed settings can also turn modes off with `"disabled_modes": ["auto"]`.
+
+A shared project can add its own rules in `.novex/settings.json`. Its deny and ask rules always apply. Its allow rules apply only after you run `novex trust` in that folder.
+
+```powershell
+novex config                       # every setting, its value and the file it came from
+novex rules check repo__shell '{"command": "git push origin main"}' --mode auto
+novex trust C:\code\app            # let this project's allow rules apply (--remove to undo)
+```
+
 ### Session memory and project instructions
 
 Novex keeps three kinds of memory, modelled on how coding assistants work:
@@ -1010,6 +1071,9 @@ To add a client to an existing agent, submit authenticated turns to `POST /sessi
 | Verification | `repo__verify` runs configured checks on a disposable Docker copy with networking off by default. See [Test changes safely](#test-changes-safely). File edits are checkpointed and `/rewind` restores them. Playwright and Chrome DevTools MCP servers give the agent a headless browser for `/verify URL`. |
 | Sandboxes | Run the [separate MCP worker](src/voice_agent/infrastructure/sandbox/server.py) in Docker or Modal mode. Configure its `run_python` tool as `confirm`. Local and remote workers have network restrictions, timeouts, resource limits and cleanup. |
 | Channels | [Connect WhatsApp](#connect-whatsapp) walks through setup step by step. The [operations guide](docs/runbooks/operations.md) covers Telegram and WhatsApp text webhooks, chat-to-session linking, signature verification and durable delivery cursors. |
+| Protocol | A versioned JSON-RPC protocol modelled on Codex's app-server: threads, turns and items, with approvals the server requests from the client. It is served on the `/protocol` WebSocket and on stdio with `novex app-server`. Credentials are checked before the socket opens, and `initialize` must name the same major version. Each connection allows at most 16 requests at once; more get `-32001 Server overloaded; retry later.` Pass the same `requestKey` and `revision` to retry a write safely. `novex protocol schema --out DIR` writes the JSON Schema. Every write goes through the same harness entry points as HTTP. |
+| Tracing | Set `"otel_endpoint"` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and install the extra with `uv sync --extra otel`. Novex then exports OpenTelemetry spans named by the GenAI conventions: `invoke_agent` per step, `chat` per model call (model, token counts) and `execute_tool` per tool run (tool, call id, boundary, how it was approved). Spans carry no prompts, arguments or results. |
+| Upgrades and shutdown | Database changes are numbered migrations recorded in `schema_migrations`. A database from a newer Novex is refused, and `/health/ready` fails while migrations are pending. At shutdown, readiness fails first and running steps get `shutdown_grace_seconds` (default 20) to finish. A step still running after that is recovered at the next start: a read is retried, and an action becomes `uncertain`. |
 | Evaluation | Run `uv run --frozen pytest -q` and `uv run python -m voice_agent.evaluation evals/regression/offline.json`. The opt-in Docker evaluation checks pending, cancelled and approved requests and grades the worker’s exit code and stdout. Reports support baseline comparison and metadata-only Opik export. [Run the sandbox evaluation](docs/runbooks/operations.md#verify-approval-and-python-execution) |
 | Access | Service tokens authenticate the operator. An optional `VOICE_AGENT_VIEWER_TOKEN` grants read-only HTTP access. Browsers sign in once and keep a 30-day signed HttpOnly cookie; see [Web sign-in](#web-sign-in). `VOICE_AGENT_PUBLIC_URL` names the public HTTPS address; requests through it get a host allowlist, hidden API docs, security headers and approval for every action that is not a read. See [Open Novex at your own domain](#open-novex-at-your-own-domain). Run one service owner per data directory or database. Use TLS at ingress for remote access. |
 

@@ -130,9 +130,12 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
             feedback = harness.store.feedback
             uploader = asyncio.create_task(feedback.run(stop)) if feedback and worker and not regional else None
             alerting = asyncio.create_task(alerts.run(stop)) if alerts and worker and not pooled else None
+            app.state.draining = False
             try:
                 yield
             finally:
+                # Readiness fails first, so a load balancer stops sending work while running steps finish.
+                app.state.draining = True
                 stop.set()
                 if peers:
                     await peers.close()
@@ -159,6 +162,8 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
 
     @app.get("/health/ready", include_in_schema=False)
     def ready_health():
+        if getattr(app.state, "draining", False):
+            raise HTTPException(503, "Shutting down.")
         dispatch = app.state.dispatch
         if dispatch is not None and dispatch.done():
             raise HTTPException(503, "Dispatcher unavailable.")
@@ -167,9 +172,12 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
             raise HTTPException(503, "Message delivery unavailable.")
         try:
             harness.store.ping()
+            schema = harness.store.schema()
         except Exception as exc:
             raise HTTPException(503, "Storage unavailable.") from exc
-        return {"status": "ready"}
+        if schema["pending"]:
+            raise HTTPException(503, "Database schema migrations are pending.")
+        return {"status": "ready", "schema": schema["version"]}
 
     if harness.channels:
         harness.channels.install(app)
@@ -228,6 +236,8 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     if regional:
         regional.install(app, authorize)
     else:
+        from voice_agent.presentation.api.protocol_ws import install_protocol
+        install_protocol(app, harness, credentials, viewer, browser)
         from voice_agent.presentation.api.feedback import install_feedback
         install_feedback(app, harness.store, authorize)
         Device = Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{1,40}$")]

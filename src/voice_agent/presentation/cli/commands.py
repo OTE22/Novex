@@ -55,6 +55,28 @@ def parser():
                      help="preview the interface with a scripted task; needs no service, model or network")
     tui.add_argument("--fast", action="store_true", help="with --demo, play without delays or prompts")
     tui.add_argument("--theme", choices=("dark", "light", "plain"), help="with --demo, the color theme to preview")
+    config_cmd = command("config")
+    config_cmd.add_argument("operation", nargs="?", default="explain", choices=("explain",), metavar="OPERATION",
+                            help="explain (default): each setting, its value and the file it came from")
+    config_cmd.add_argument("--config", help="profile file (default NOVEX_HOME/config.json)")
+    trust_cmd = command("trust")
+    trust_cmd.add_argument("folder", nargs="?", default=".", metavar="FOLDER", help="project folder (default: here)")
+    trust_cmd.add_argument("--remove", action="store_true", help="stop trusting the folder")
+    rules_cmd = command("rules")
+    rules_cmd.add_argument("operation", choices=("check",), metavar="OPERATION",
+                           help="check: show how the call would be decided, without running it")
+    rules_cmd.add_argument("tool", metavar="TOOL", help="tool name, e.g. repo__shell")
+    rules_cmd.add_argument("arguments", nargs="?", default="{}", metavar="JSON", help="the call's arguments")
+    rules_cmd.add_argument("--mode", default="manual", choices=("manual", "accept-edits", "auto", "plan"),
+                           help="the session's permission mode (default manual)")
+    rules_cmd.add_argument("--folder", help="shared folder whose .novex/settings.json applies (default: here)")
+    rules_cmd.add_argument("--config", help="profile file (default NOVEX_HOME/config.json)")
+    rules_cmd.add_argument("--hooks", action="store_true", help="also run the configured tool.before hooks")
+    command("app-server")
+    protocol_cmd = command("protocol")
+    protocol_cmd.add_argument("operation", choices=("schema",), metavar="OPERATION",
+                              help="schema: write novex-protocol.schema.json")
+    protocol_cmd.add_argument("--out", default=".", help="folder to write the schema to")
     acp = command("acp")
     acp.add_argument("--timezone", default="UTC", help=TIMEZONE)
     resume = command("resume")
@@ -371,6 +393,20 @@ def main(argv=None):
         except (ValueError, RuntimeError, OSError) as exc:
             sys.exit(f"Migration stopped: {exc}")
         return
+    if args.command in {"config", "trust", "rules", "protocol"}:
+        from voice_agent.presentation.cli import policy
+        try:
+            if args.command == "config":
+                print(policy.config_explain(args.config))
+            elif args.command == "trust":
+                print(policy.trust(args.folder, args.remove))
+            elif args.command == "rules":
+                print(policy.rules_check(args.tool, args.arguments, args.folder, args.mode, args.config, args.hooks))
+            else:
+                print(policy.protocol_schema(args.out))
+        except (ValueError, OSError) as exc:
+            sys.exit(str(exc))
+        return
     if args.command == "init" and args.project:
         from .setup import init_project
         folder, created = init_project(Path.cwd())
@@ -427,6 +463,11 @@ def main(argv=None):
             share = (Path.cwd() if args.command == "tui" and base == LOCAL_URL
                      and not getattr(args, "no_share", False) else None)
             run_terminal(request_json, getattr(args, "session", None), getattr(args, "timezone", "UTC"), share)
+        elif args.command == "app-server":
+            from voice_agent.presentation.cli.policy import app_server
+            if base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            app_server(request_json)
         elif args.command == "acp":
             from voice_agent.presentation.acp.agent import run as run_acp
             if base == LOCAL_URL and checkout:

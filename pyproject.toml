@@ -34,6 +34,7 @@ dependencies = [
 webrtc = ["aiortc>=1.12,<2"]
 modal = ["modal>=1,<2"]
 telephony = ["twilio>=9,<10"]
+otel = ["opentelemetry-sdk>=1.30,<2", "opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
 terminal = []
 
 [project.scripts]
@@ -52,4 +53,4 @@ packages = ["src/voice_agent"]
 "frontend" = "voice_agent/_frontend"
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "playwright==1.62.0"]
+dev = ["pytest>=8,<10", "playwright==1.62.0", "opentelemetry-sdk>=1.30,<2"]
