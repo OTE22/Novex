@@ -8,6 +8,7 @@ from voice_agent.domain.entities.conversation_turn import ConversationTurn
 def enqueue(state, text):
     message = ConversationTurn(text).message()
     state.pop("superseded_turn", None)
+    state.pop("turn_images", None)
     state.pop("learning_result", None)
     state.pop("learning_detached", None)
     state.pop("last_decision", None)

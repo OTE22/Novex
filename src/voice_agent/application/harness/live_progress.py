@@ -4,6 +4,8 @@ from threading import Lock
 from time import monotonic, time
 
 THINKING_TAIL = 8000
+# The newest answer text of the call in flight, so a terminal can show it while it is written.
+OUTPUT_TAIL = 8000
 MAX_SESSIONS = 512
 
 
@@ -11,7 +13,8 @@ class LiveProgress:
     """Keeps the latest progress of each session's model call so clients can poll it without touching the journal.
 
     Nothing here is persisted or replayed: it is lost on restart, and it never changes session state, approvals or
-    sequencing. Thinking text is retained only as a bounded tail, and only for the call in flight or the last one.
+    sequencing. Thinking and answer text are retained only as bounded tails, and only for the call in flight or the
+    last one. The committed answer in the journal stays the only record.
     """
 
     def __init__(self, clock=monotonic):
@@ -25,7 +28,7 @@ class LiveProgress:
             self.entries[(owner, sid)] = {
                 "version": (previous or {}).get("version", 0) + 1, "active": True, "step": step, "phase": "waiting",
                 "model": None, "started_at": time(), "_start": self.clock(), "thinking": "", "thinking_chars": 0,
-                "thinking_ms": 0, "_thinking_from": None, "output_chars": 0, "tool_chars": 0, "attempt": 0}
+                "thinking_ms": 0, "_thinking_from": None, "output": "", "output_chars": 0, "tool_chars": 0, "attempt": 0}
             while len(self.entries) > MAX_SESSIONS:
                 self.entries.popitem(last=False)
 
@@ -51,6 +54,8 @@ class LiveProgress:
                     self._stop_thinking(entry, now)
                     entry[key + "_chars"] += len(text)
                     entry["phase"] = phase
+                    if key == "output":
+                        entry["output"] = (entry["output"] + text)[-OUTPUT_TAIL:]
             entry["version"] += 1
 
     def finish(self, owner, sid):

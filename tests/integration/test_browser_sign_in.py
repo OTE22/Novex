@@ -48,20 +48,36 @@ def test_terminal_links_open_once_expire_and_never_carry_the_token(tmp_path, mon
         assert client.post("/auth/link", json={}).status_code == 401
         assert client.post("/auth/link", json={"session": "../x"}, headers={"Authorization": "Bearer " + TOKEN}).status_code == 422
         link = client.post("/auth/link", json={"session": sid}, headers={"Authorization": "Bearer " + TOKEN}).json()
-        assert TOKEN not in link["path"] and link["expires_in"] == 120
-        opened = client.get(link["path"], follow_redirects=False)
+        assert TOKEN not in link["path"] and link["expires_in"] == 300
+        code = link["path"].split("code=")[1].split("&")[0]
+        form = {"Content-Type": "application/x-www-form-urlencoded", **SAME}
+        # Opening the link only asks for confirmation, so a phone's link preview cannot use it up.
+        for _ in range(2):
+            page = client.get(link["path"], follow_redirects=False)
+            assert page.status_code == 200 and "set-cookie" not in page.headers and 'action="/auth/open"' in page.text
+            assert page.headers["referrer-policy"] == "same-origin" and page.headers["cache-control"] == "no-store"
+            assert code in page.text and TOKEN not in page.text
+        assert client.get("/sessions/" + sid).status_code == 401
+        body = f"code={code}&session={sid}"
+        assert client.post("/auth/open", content=body, headers={"Content-Type": form["Content-Type"]}).status_code == 403
+        assert client.post("/auth/open", content=body, headers={**form, "Origin": "http://evil.test"}).status_code == 403
+        opened = client.post("/auth/open", content=body, headers=form, follow_redirects=False)
         assert opened.status_code == 303 and opened.headers["location"] == "/?session=" + sid
         assert opened.headers["referrer-policy"] == "no-referrer"
         assert client.get("/sessions/" + sid).status_code == 200
         client.cookies.clear()
         # The same link is refused the second time, and so is a tampered one.
-        again = client.get(link["path"], follow_redirects=False)
+        again = client.post("/auth/open", content=body, headers=form, follow_redirects=False)
         assert again.headers["location"] == "/?signin=expired" and "set-cookie" not in again.headers
+        assert client.get(link["path"], follow_redirects=False).headers["location"] == "/?signin=expired"
         assert client.get(link["path"].replace("code=e", "code=f"), follow_redirects=False).headers["location"] == "/?signin=expired"
         late = client.post("/auth/link", json={}, headers={"Authorization": "Bearer " + TOKEN}).json()["path"]
         real = time.time
-        monkeypatch.setattr(browser_auth, "time", lambda: real() + 121)
+        monkeypatch.setattr(browser_auth, "time", lambda: real() + 301)
         assert client.get(late, follow_redirects=False).headers["location"] == "/?signin=expired"
+        late_code = late.split("code=")[1]
+        assert client.post("/auth/open", content="code=" + late_code, headers=form,
+                           follow_redirects=False).headers["location"] == "/?signin=expired"
 
 
 def test_rotating_the_token_signs_every_browser_out(tmp_path):

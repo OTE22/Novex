@@ -68,6 +68,7 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
                            budget=config.budget.model_dump(exclude_none=True) if config.budget else None)
     harness.auto_tools, harness.mcp_stdio = auto_tools, stdio
     harness.worker_slots = config.worker_slots
+    harness.agent_config = config
     harness.release = release_versions(config)
     if config.worker_pool:
         harness.store.fenced = True
@@ -80,14 +81,57 @@ def build_agent(config: AgentConfig, *, database: str | Path, config_dir: Path, 
         harness.knowledge = build_knowledge(harness, config.knowledge, knowledge_home or novex_home())
     harness.vision = config.vision
     model.force_images = config.vision == "on"
+    install_policy(harness, config)
     harness.scheduler = Scheduler(harness, config.schedules) if config.schedules else None
     return harness
+
+
+def install_policy(harness, config, origin=None):
+    """Attach the configured hooks, permission rules, disabled modes and tracing to a harness."""
+    from voice_agent.application.harness.hooks import CommandHook, HookBus
+    from voice_agent.application.harness.permission_rules import PermissionRules
+    from voice_agent.config_layers import permission_layers
+    harness.hooks = HookBus()
+    for number, hook in enumerate(config.hooks, 1):
+        harness.hooks.on(hook.event, CommandHook(hook.command, hook.timeout), matcher=hook.matcher,
+                         name=f"{number}:{Path(hook.command[0]).name}")
+    harness.permissions = PermissionRules.from_layers(permission_layers(config, origin or {}))
+    harness.disabled_modes = frozenset(config.disabled_modes)
+    endpoint = config.otel_endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if endpoint:
+        from voice_agent.infrastructure.observability.otel import configure
+        harness.tracer = configure(endpoint, config.name.lower()) or harness.tracer
+
+
+def saved_case_runner(harness, config, config_dir, credential_dir):
+    """Runs the operator's saved test cases with this service's profile, keys and current model."""
+    from voice_agent.infrastructure.case_runner import CaseRunner
+
+    def build(root):
+        cases = build_agent(config, database=root / "evaluation.sqlite3", knowledge_home=root / "knowledge",
+                            config_dir=config_dir, credential_dir=credential_dir)
+        cases.model = harness.model
+        if cases.mcp_stdio:
+            cases.mcp_stdio.workdir = root / "mcp"
+        if config.verify and cases.chat_files:
+            from voice_agent.infrastructure.verification import DockerVerifier
+            cases.chat_files = type("VerifiedChatFiles", (cases.chat_files,),
+                                    {"verifier": DockerVerifier(config.verify, root / "verify")})
+        return cases
+
+    def run(cases, agent, **options):
+        from voice_agent.evaluation import run_cases
+        return run_cases(cases, agent, **options)
+
+    return CaseRunner(harness.store, build, run)
 
 
 def build_harness(directory, config_path=None):
     """Build the configured agent and attach the local service integrations."""
     path = Path(config_path) if config_path else None
-    config = AgentConfig.model_validate_json(path.read_text(encoding="utf-8-sig")) if path else AgentConfig()
+    # User-wide settings, then the profile, then managed settings (see config_layers).
+    from voice_agent.config_layers import ProjectSettings, load as load_settings
+    config, origin, _ = load_settings(path)
     root = Path(directory).resolve()
     home = novex_home()
     shared = root == home / "data"
@@ -99,6 +143,10 @@ def build_harness(directory, config_path=None):
                           config_dir=path.parent if path else root,
                           credential_dir=home / "credentials" if shared else root / "provider-keys")
     harness.report_dir = files / "evaluations"
+    from voice_agent.infrastructure.mcp.setup import MCPSetup
+    harness.mcp_setup = MCPSetup(harness, path or files / "config.json",
+                                 home / "credentials" if shared else root / "provider-keys")
+    harness.mcp_setup.load_tokens()
     if harness.mcp_stdio:
         harness.mcp_stdio.workdir = root / "mcp"
     harness.session_dir = files / "sessions"
@@ -118,6 +166,14 @@ def build_harness(directory, config_path=None):
                        "schedules": [{"name": item.name, "at": item.at, "timezone": item.timezone, "days": item.days,
                                       "mode": item.mode} for item in config.schedules]}
     harness.retention_days = config.retention_days
+    install_policy(harness, config, origin)
+    if harness.chat_files:
+        harness.project_settings = ProjectSettings()
+    harness.case_runner = saved_case_runner(harness, config, path.parent if path else root,
+                                            home / "credentials" if shared else root / "provider-keys")
+    # Phone approval notifications: the signing key lives here; devices opt in from the web page.
+    harness.push_folder = root / "push"
+    harness.push_delay = config.push_delay_seconds
     harness.exporter = OpikExporter(config.opik_endpoint, config.opik_project or config.name,
                                    config.opik_content) if config.opik_endpoint else None
     if harness.exporter:

@@ -83,7 +83,7 @@ async function command(path, body) {
   }
 }
 
-const learningCommand = /^\/(rate|feedback|reflect|learn|learning|improvements|regressions|rollback)(\s|$)/;
+const learningCommand = /^\/(rate|feedback|reflect|learn|learning|improvements|regressions|rollback|case)(\s|$)/;
 export const voice = createVoice({current: () => state.session, api, token: () => credential,
   submit: text => learningCommand.test(text.trim()) ? Promise.reject(Error("Type learning commands to confirm them.")) : send(text),
   update, warn});
@@ -179,8 +179,50 @@ export function disconnect() {
   credential = "";
   link(null);
   update(initial);
-  fetch("/auth/logout", {method: "POST", redirect: "error"}).catch(() => {});
+  // A signed-out device stops getting approval notifications before its cookie goes.
+  disableNotifications().catch(() => {}).finally(() =>
+    fetch("/auth/logout", {method: "POST", redirect: "error"}).catch(() => {}));
 }
+
+// Approval notifications on this device: a service worker plus a push subscription the service wakes.
+const base64url = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+export function notificationSupport() {
+  if (!window.isSecureContext) return "Notifications need the secure https address.";
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    return /iPhone|iPad/.test(navigator.userAgent) ? "On iPhone, add Novex to your Home Screen first (Share, then Add to Home Screen), then open it from there." :
+      "This browser cannot show notifications.";
+  }
+  if (Notification.permission === "denied") return "Notifications are blocked for this site. Allow them in the browser's site settings.";
+  return "";
+}
+async function currentSubscription() {
+  const registration = await navigator.serviceWorker?.getRegistration("/");
+  return registration ? await registration.pushManager.getSubscription() : null;
+}
+export async function notificationStatus() {
+  const reason = notificationSupport();
+  const info = await api("/notifications/key");
+  return {reason, devices: info.devices, delay: info.delay, on: !reason && !!(await currentSubscription())};
+}
+export async function enableNotifications() {
+  const reason = notificationSupport();
+  if (reason) throw Error(reason);
+  if (await Notification.requestPermission() !== "granted") throw Error("Notifications were not allowed.");
+  const {key} = await api("/notifications/key");
+  const registration = await navigator.serviceWorker.register("/sw.js", {scope: "/"});
+  await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) subscription = await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: base64url(key)});
+  return api("/notifications/subscription", {endpoint: subscription.endpoint}, "PUT");
+}
+export async function disableNotifications() {
+  const subscription = await currentSubscription();
+  if (!subscription) return null;
+  const endpoint = subscription.endpoint;
+  await subscription.unsubscribe().catch(() => {});
+  return request("/notifications/subscription", {body: {endpoint}, method: "DELETE"}).catch(() => null);
+}
+export const testNotification = () => api("/notifications/test", {});
 async function follow(g, id, initialSequence, after) {
   if (g !== generation) return;
   stream = new AbortController();
@@ -248,16 +290,34 @@ export async function refreshAccount() {
 export async function compact(session) {
   apply(await command("/sessions/" + session.id + "/compact", {revision: session.revision}));
 }
-export async function send(text) {
-  if (!text.trim() || !state.connected || state.replay) return;
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+export const MAX_IMAGES = 4, IMAGE_LIMIT = 2 * 1024 * 1024;
+// Read a pasted, dropped or chosen picture into the form the service accepts, or explain why it cannot go.
+export async function readImage(file) {
+  if (!IMAGE_TYPES.includes(file.type)) throw Error("Attach PNG, JPEG or WebP images.");
+  if (file.size > IMAGE_LIMIT) throw Error(`${file.name || "That image"} is larger than 2 MiB.`);
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+    reader.onerror = () => reject(Error("Could not read the image."));
+    reader.readAsDataURL(file);
+  });
+  return {media_type: file.type, data, name: file.name || "pasted image", url: URL.createObjectURL(file)};
+}
+export async function send(text, images = []) {
+  if ((!text.trim() && !images.length) || !state.connected || state.replay) return;
+  if (!text.trim()) text = images.length === 1 ? "Look at the attached image." : "Look at the attached images.";
   const session = state.session || await newChat();
   if (!session || state.session?.id !== session.id) return;
+  if (images.length && text.trim().startsWith("/")) throw Error("Attach images to a message, not to a command.");
   if (learningCommand.test(text.trim())) {
     await learning(session, text);
     return session.id;
   }
   voice.interrupt();
-  const result = await command("/sessions/" + session.id + "/turns", {text, revision: session.revision});
+  const body = {text, revision: session.revision};
+  if (images.length) body.images = images.map(({media_type, data}) => ({media_type, data}));
+  const result = await command("/sessions/" + session.id + "/turns", body);
   update({thought: null});
   apply(result);
   return session.id;

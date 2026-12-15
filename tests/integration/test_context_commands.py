@@ -34,7 +34,7 @@ def test_terminal_compacts_next_prompt_and_lists_active_skills(tmp_path):
                                   env=env, text=True, capture_output=True, check=True, timeout=15).stdout
 
         assert json.loads(cli("skills")) == ["brief"]
-        output = cli("tui", "--session", sid, stdin="/skills\n/compact\n/exit\n")
+        output = cli("resume", sid, stdin="/skills\n/compact\n/exit\n")
         assert "> brief" in output and "compacted through message 2" in output
         assert "oversize" not in output
         args = ("compact", sid, "--revision", str(original["revision"]), "--command-id", "retry")

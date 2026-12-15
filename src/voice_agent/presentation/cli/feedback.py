@@ -2,19 +2,20 @@
 from voice_agent.application.harness.learning import COMMANDS, RATINGS
 
 HELP = {
-    "/rate [good|fine|bad|skip]": "Rate this session through its latest completed turn. Add a reason if desired.",
-    "/feedback [RATING [REASON]]": "Rate with optional detail. /feedback FILE still saves diagnostics.",
+    "/rate [good|fine|bad|skip] [REASON]": "Rate this session through its latest completed turn, with an optional reason.",
     "/reflect": "Summarize observed calls, errors, verification and usage.",
     "/learn [REASON]": "Draft a lesson. Test, approve or reject a reviewed ID with /learn ACTION ID.",
     "/learning": "Show scoped rating counts and recent learning history.",
     "/improvements": "Review drafts, isolated test results and active lessons.",
     "/regressions": "Find recurring issues in recent ratings and inspect their checks.",
     "/rollback ID": "Retire a reviewed active lesson without changing files.",
+    "/case [save|list|remove ID]": "Save the latest request as a test case (with --contains, --uses or --avoids), "
+                                   "list saved cases, or remove one. Run them with novex cases run.",
 }
 
 
 def is_learning(command, arg):
-    return command in COMMANDS and (command != "/feedback" or not arg or arg.split()[0] in RATINGS)
+    return command == "/case" or (command in COMMANDS and (command != "/feedback" or not arg or arg.split()[0] in RATINGS))
 
 
 def survey():
@@ -39,6 +40,7 @@ def format_result(result):
     for key in ("facts", "ratings", "issues"):
         if key in result:
             lines.append("  ".join(f"{k.replace('_', ' ')} {v}" for k, v in result[key].items()) or "No observations.")
+    lines += result.get("lines", [])
     if result.get("recurring"):
         lines.append("Recurring · " + ", ".join(result["recurring"]))
     for row in result.get("history", []):

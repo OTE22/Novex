@@ -205,13 +205,13 @@ def test_terminal_renders_completed_search_beside_activity(service, monkeypatch,
         events.append({"kind": "tool_completed", "state": h.get("local", sid)})
         return receipt
 
-    commands = iter(["/knowledge status", "/knowledge search car", "/quit"])
+    commands = iter(["/knowledge status", "/knowledge search car", "/exit"])
 
     def respond(prompt):
         command = next(commands)
         if command != "/knowledge status":
             # The prompt was already open when the previous tool completed and advanced the revision.
-            assert rendered[1 if command == "/quit" else 0].wait(6)
+            assert rendered[1 if command == "/exit" else 0].wait(6)
         return command
 
     monkeypatch.setattr("builtins.input", respond)

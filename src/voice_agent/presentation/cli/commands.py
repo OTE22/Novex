@@ -23,106 +23,140 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def parser():
+    from .cli_guide import COMMAND_ID, INTRO, REVISION, SESSION, TIMEOUT, TIMEZONE, Formatter, details, overview
     prog = "voice-agent" if Path(sys.argv[0]).stem.lower() == "voice-agent" else "novex"
-    root = argparse.ArgumentParser(prog=prog, description=__doc__ + " Run without arguments to open the terminal.")
-    sub = root.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve", help="serve the local API and agent worker")
+    root = argparse.ArgumentParser(prog=prog, description=INTRO.format(prog=prog), epilog=overview(prog),
+                                   formatter_class=Formatter)
+    sub = root.add_subparsers(dest="command", required=True, metavar="COMMAND",
+                              title="commands", help=f"one of the commands below; `{prog} help COMMAND` explains it")
+
+    def command(name):
+        # No help= keeps argparse's flat list out; the grouped overview in the epilog replaces it.
+        return sub.add_parser(name, **details(name, prog))
+
+    session_help, revision_help = SESSION.format(prog=prog), REVISION.format(prog=prog)
+    serve = command("serve")
     serve.add_argument("--data", help="override the service data directory (default NOVEX_HOME/data)")
     serve.add_argument("--config", help="override the profile (default NOVEX_HOME/config.json)")
-    migrate = sub.add_parser("migrate-home", help="preview or copy legacy checkout data into the Novex home")
-    migrate.add_argument("checkout", type=Path)
-    migrate.add_argument("--apply", action="store_true", help="copy verified data after stopping the service and worker")
-    where = sub.add_parser("home", help="show the shared home and the private storage path for a project")
-    where.add_argument("project", nargs="?", type=Path, default=Path.cwd())
-    serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1, this computer only)")
+    serve.add_argument("--port", type=int, default=8765, help="port to listen on (default 8765)")
     serve.add_argument("--no-access-log", action="store_true", help="omit routine HTTP requests from the service log")
-    tui = sub.add_parser("tui", help="enter the interactive terminal")
-    tui.add_argument("--session")
-    tui.add_argument("--timezone", default="UTC")
+    migrate = command("migrate-home")
+    migrate.add_argument("checkout", type=Path, metavar="CHECKOUT", help="folder of the old Novex checkout to copy from")
+    migrate.add_argument("--apply", action="store_true", help="copy verified data after stopping the service and worker")
+    where = command("home")
+    where.add_argument("project", nargs="?", type=Path, default=Path.cwd(), metavar="PROJECT",
+                       help="project folder to look up (default: the current folder)")
+    tui = command("tui")
+    tui.add_argument("--timezone", default="UTC", help=TIMEZONE)
     tui.add_argument("--no-share", action="store_true",
                      help="do not share the launch folder for read-only browsing in a new local session")
-    resume = sub.add_parser("resume", help="open an existing session in the interactive terminal")
-    resume.add_argument("session", help=f"session ID from {prog} list")
-    web = sub.add_parser("web", help="open the web workspace already signed in (single-use link)")
-    web.add_argument("session", nargs="?", help="session ID to open")
-    web.add_argument("--print", action="store_true", help="print the two-minute sign-in link instead of opening it")
+    tui.add_argument("--demo", action="store_true",
+                     help="preview the interface with a scripted task; needs no service, model or network")
+    tui.add_argument("--fast", action="store_true", help="with --demo, play without delays or prompts")
+    tui.add_argument("--theme", choices=("dark", "light", "plain"), help="with --demo, the color theme to preview")
+    acp = command("acp")
+    acp.add_argument("--timezone", default="UTC", help=TIMEZONE)
+    resume = command("resume")
+    resume.add_argument("session", metavar="SESSION", help=session_help)
+    web = command("web")
+    web.add_argument("session", nargs="?", metavar="SESSION", help="session ID to open (default: the session list)")
+    web.add_argument("--print", action="store_true", help="print the five-minute sign-in link instead of opening it")
     web.add_argument("--qr", action="store_true", help="print the sign-in link as a QR code to scan with a phone")
-    sub.add_parser("tools", help="discover authorized external tools")
-    knowledge = sub.add_parser("knowledge", help="manage compiled knowledge for the current project")
-    knowledge.add_argument("action", nargs="?", default="status", choices=(
+    command("tools")
+    knowledge = command("knowledge")
+    knowledge.add_argument("action", nargs="?", default="status", metavar="ACTION", choices=(
         "status", "init", "ingest", "jobs", "cancel", "retry", "search", "inspect", "read", "related",
-        "remember", "resolve", "gaps", "share", "delete", "convert", "rebuild-index", "rebuild", "explain"))
-    knowledge.add_argument("arguments", nargs="*")
-    knowledge.add_argument("--command-id")
+        "remember", "resolve", "gaps", "share", "delete", "convert", "rebuild-index", "rebuild", "explain"),
+        help="what to do (default status); the list is in the description above")
+    knowledge.add_argument("arguments", nargs="*", metavar="ARGUMENT",
+                           help="the action's input: a path for ingest, words for search, a note ID for read")
+    knowledge.add_argument("--command-id", help=COMMAND_ID)
     knowledge.set_defaults(timezone="UTC", timeout=120)
-    skills = sub.add_parser("skills", help="list loaded skills; add, scan or remove skills in the Novex home")
+    skills = command("skills")
     skills.add_argument("action", nargs="?", choices=["add", "scan", "remove", "path"],
-                        help="add/scan: a folder or GitHub URL, checked with SkillSpector first; remove: a skill name")
-    skills.add_argument("source", nargs="?")
+                        help="add/scan: install or only check a skill; remove: uninstall; path: show the skills folder")
+    skills.add_argument("source", nargs="?", metavar="SOURCE",
+                        help="for add/scan: a local folder or GitHub URL; for remove: the skill name")
     skills.add_argument("--accept-caution", action="store_true",
                         help="also install skills SkillSpector rates medium risk (21-50) after you read the findings")
     skills.add_argument("--replace", action="store_true", help="update a skill that is already installed")
     skills.add_argument("--project", action="store_true",
                         help="use this folder's .novex/skills instead of the Novex home (applies to this project only)")
-    init = sub.add_parser("init", help="create the Novex home (~/.novex): token, profile, data folder and bundled skills")
+    init = command("init")
     init.add_argument("--project", action="store_true",
                       help="instead, create this folder's .novex folder: skills/ and settings.json")
-    models = sub.add_parser("models", help="list providers or discover models and published prices")
-    models.add_argument("provider", nargs="?", default="")
+    models = command("models")
+    models.add_argument("provider", nargs="?", default="", metavar="PROVIDER",
+                        help="provider name from the plain `models` list, e.g. openrouter or nvidia")
     models.add_argument("--search", default="", help="filter a provider catalog by ID or display name")
-    model = sub.add_parser("model", help="show or select the service-wide primary model")
-    model.add_argument("selection", nargs="?", help="provider/model-id or configured model name")
-    listing = sub.add_parser("list", aliases=["agents"], help="list your sessions")
-    listing.add_argument("--archived", action="store_true")
-    sub.add_parser("doctor", help="check service liveness and readiness")
-    debug = sub.add_parser("debug", help="show the service configuration or model catalog")
-    debug.add_argument("section", nargs="?", choices=["models"])
-    features = sub.add_parser("features", help="show configured service features")
-    features.add_argument("section", nargs="?", choices=["list"])
-    mcp = sub.add_parser("mcp", help="show discovered MCP tools, servers and grants")
-    mcp.add_argument("operation", nargs="?", choices=["list", "get"])
-    mcp.add_argument("server", nargs="?")
-    apply = sub.add_parser("apply", aliases=["a"], help="apply a unified Git patch from the latest session answer")
-    apply.add_argument("session")
+    model = command("model")
+    model.add_argument("selection", nargs="?", metavar="SELECTION",
+                       help="PROVIDER/MODEL-ID (from `models PROVIDER`) or a configured model name")
+    listing = command("list")
+    listing.add_argument("--archived", action="store_true", help="list archived sessions instead")
+    command("doctor")
+    debug = command("debug")
+    debug.add_argument("section", nargs="?", choices=["models"], help="models: print only the model chain")
+    mcp = command("mcp")
+    mcp.add_argument("operation", nargs="?", metavar="OPERATION", choices=["list", "tools", "add", "allow", "test", "remove"],
+                     help="what to do (default list); see the description above")
+    mcp.add_argument("server", nargs="?", metavar="NAME",
+                     help="your short label for the server, e.g. github; its tools become NAME__tool")
+    mcp.add_argument("url", nargs="?", metavar="URL", help="with add: the server's Streamable HTTP URL")
+    mcp.add_argument("--allow", help="tools to allow, separated by commas, or all (default: you are asked)")
+    mcp.add_argument("--read", help="allowed tools that run without asking (for tools that only read)")
+    mcp.add_argument("--confirm", help="allowed tools that ask for your approval each time")
+    mcp.add_argument("--token-env", metavar="VARIABLE",
+                     help="read the token from this environment variable on the service instead of saving it")
+    mcp.add_argument("--token-stdin", action="store_true", help="read the token from standard input (for scripts)")
+    mcp.add_argument("--no-token", action="store_true", help="the server needs no token")
+    cases = command("cases")
+    cases.add_argument("operation", nargs="?", default="list", choices=["list", "run", "remove"],
+                       help="list (default), run or remove")
+    cases.add_argument("case", nargs="?", metavar="ID", help="with remove: the case ID from `cases list`")
+    apply = command("apply")
+    apply.add_argument("session", metavar="SESSION", help=session_help)
     apply.add_argument("--check", action="store_true", help="validate the patch without changing the checkout")
-    help_cmd = sub.add_parser("help", help="show command help")
-    help_cmd.add_argument("topic", nargs="?")
-    completion = sub.add_parser("completion", help=f"print shell completion for {prog} command names")
-    completion.add_argument("shell", choices=["powershell", "bash", "zsh", "fish"])
-    execute = sub.add_parser("exec", aliases=["e"], help="run a prompt in a new session and wait for its outcome")
-    execute.add_argument("prompt")
-    execute.add_argument("arguments", nargs="*", help="exec resume|fork ID PROMPT, or exec review [PATH]")
-    execute.add_argument("--revision", type=int, help="observed source revision for exec resume or fork")
-    review = sub.add_parser("review", help="review a local Git diff in a fresh session")
-    review.add_argument("path", nargs="?", default="")
-    sandbox = sub.add_parser("sandbox", help="propose a Python file to an approved MCP sandbox worker")
-    sandbox.add_argument("server", help="configured MCP server name")
-    sandbox.add_argument("file", type=Path)
+    help_cmd = command("help")
+    help_cmd.add_argument("topic", nargs="?", metavar="COMMAND", help="the command to explain")
+    completion = command("completion")
+    completion.add_argument("shell", choices=["powershell", "bash", "zsh", "fish"], help="your shell")
+    execute = command("exec")
+    execute.add_argument("prompt", metavar="PROMPT", help="what to ask, in quotes; or resume, fork or review (see the forms above)")
+    execute.add_argument("arguments", nargs="*", metavar="ARGUMENT",
+                         help="for resume/fork: SESSION and PROMPT; for review: an optional PATH")
+    execute.add_argument("--revision", type=int, help="with resume or fork: " + revision_help)
+    review = command("review")
+    review.add_argument("path", nargs="?", default="", metavar="PATH", help="review only this file or folder (default: everything)")
+    sandbox = command("sandbox")
+    sandbox.add_argument("server", metavar="SERVER", help="configured MCP server name that offers run_python")
+    sandbox.add_argument("file", type=Path, metavar="FILE", help="the Python file to run")
     for cmd in (execute, review, sandbox):
-        cmd.add_argument("--command-id", help="stable retry key for this run")
-        cmd.add_argument("--timezone", default="UTC")
-        cmd.add_argument("--timeout", type=float, default=120)
+        cmd.add_argument("--command-id", help=COMMAND_ID)
+        cmd.add_argument("--timezone", default="UTC", help=TIMEZONE)
+        cmd.add_argument("--timeout", type=float, default=120, help=TIMEOUT)
     for name in ("fork", "archive", "unarchive", "delete"):
-        cmd = sub.add_parser(name, help=f"{name} an idle session")
-        cmd.add_argument("session")
-        cmd.add_argument("--revision", type=int, required=True)
-        cmd.add_argument("--command-id")
+        cmd = command(name)
+        cmd.add_argument("session", metavar="SESSION", help=session_help)
+        cmd.add_argument("--revision", type=int, required=True, help=revision_help)
+        cmd.add_argument("--command-id", help=COMMAND_ID)
         if name == "delete":
             cmd.add_argument("--confirm-id", required=True, help="repeat the exact session ID to confirm erasure")
-    start = sub.add_parser("start", help="open an agent session")
-    start.add_argument("--timezone", default="UTC")
-    start.add_argument("--command-id")
+    start = command("start")
+    start.add_argument("--timezone", default="UTC", help=TIMEZONE)
+    start.add_argument("--command-id", help=COMMAND_ID)
     for name in ("show", "turn", "approve", "skip", "cancel", "reconcile", "end", "compact", "events"):
-        cmd = sub.add_parser(name, aliases=["queue"] if name == "turn" else [])
-        cmd.add_argument("session")
+        cmd = command(name)
+        cmd.add_argument("session", metavar="SESSION", help=session_help)
         if name == "events":
-            cmd.add_argument("--after", type=int, default=0)
+            cmd.add_argument("--after", type=int, default=0,
+                             help="only events after this number (default 0, all events)")
         if name == "turn":
-            cmd.add_argument("text")
+            cmd.add_argument("text", metavar="TEXT", help="your message, in quotes")
         if name in {"turn", "approve", "skip", "cancel", "reconcile", "end", "compact"}:
-            cmd.add_argument("--revision", type=int, required=True)
-            cmd.add_argument("--command-id")
+            cmd.add_argument("--revision", type=int, required=True, help=revision_help)
+            cmd.add_argument("--command-id", help=COMMAND_ID)
     return root
 
 
@@ -143,12 +177,12 @@ def read_response(request, retryable):
 
 
 def client_request(args):
-    name = {"queue": "turn", "agents": "list", "mcp": "tools"}.get(args.command, args.command)
+    name = args.command
     path = "/sessions"
     body = None
     if name in {"tools", "skills"}:
         path = "/" + name
-    elif name in {"debug", "features"}:
+    elif name == "debug":
         path = "/configuration"
     elif name == "list" and args.archived:
         path += "?archived=true"
@@ -187,18 +221,18 @@ def execute_prompt(request, args):
     scope = getattr(args, "path", "")
     if operation == "knowledge":
         prompt = " ".join(["/knowledge", args.action, *args.arguments])
-    elif operation in {"exec", "e"} and args.prompt in {"resume", "fork"} and args.arguments:
+    elif operation == "exec" and args.prompt in {"resume", "fork"} and args.arguments:
         if len(args.arguments) != 2 or args.revision is None:
             raise ValueError("Use exec resume|fork ID PROMPT --revision N.")
         operation = args.prompt
         source_path = "/sessions/" + quote(args.arguments[0], safe="")
         prompt = args.arguments[1]
-    elif operation in {"exec", "e"} and args.prompt == "review":
+    elif operation == "exec" and args.prompt == "review":
         if len(args.arguments) > 1:
             raise ValueError("Use exec review [PATH].")
         operation = "review"
         scope = args.arguments[0] if args.arguments else ""
-    elif operation in {"exec", "e"}:
+    elif operation == "exec":
         prompt = " ".join([args.prompt, *args.arguments])
     if operation == "review":
         diff = working_diff(Path.cwd(), scope)
@@ -215,8 +249,9 @@ def execute_prompt(request, args):
         if len(encoded) > 8000:
             raise ValueError("Sandbox source exceeds 8000 bytes.")
         prompt = "/tool " + tool + " " + json.dumps({"source": encoded.decode("utf-8-sig")}, ensure_ascii=False)
-    if not prompt.strip() or len(prompt) > 2000:
-        raise RuntimeError("The prompt or selected diff must fit in a 2000-character turn.")
+    from voice_agent.domain.entities.conversation_turn import MAX_TURN_CHARACTERS
+    if not prompt.strip() or len(prompt) > MAX_TURN_CHARACTERS:
+        raise RuntimeError(f"The prompt or selected diff must fit in a {MAX_TURN_CHARACTERS}-character turn.")
     run_key = args.command_id or uuid4().hex
     key = sha256(run_key.encode()).hexdigest()
     try:
@@ -270,14 +305,47 @@ def execute_prompt(request, args):
         raise SystemExit(2 if state["status"] == "awaiting_approval" else 1)
 
 
+# Each command has one name. A former second name points to it instead of running the same action.
+def service_client(base, token):
+    """A JSON client for the Novex service that keeps the bearer token on its origin and retries safely."""
+    def request_json(path, body=None, *, method=None):
+        payload = json.dumps(body).encode() if body is not None else None
+        request = Request(base + path, data=payload, method=method, headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            return read_response(request, bool(body and body.get("command_id") and path.startswith("/sessions")))
+        except HTTPError as exc:
+            if path.startswith("/configuration/providers/") and path.endswith("/key"):
+                if exc.code == 404:
+                    raise RuntimeError("Provider key setup is unavailable. Restart the updated Novex service and reopen /models.") from None
+                raise RuntimeError(f"HTTP {exc.code}: Could not save the API key. Check your operator access and key format.") from None
+            raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as exc:
+            hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""
+            raise RuntimeError(f"Service unavailable: {exc}.{hint}") from exc
+
+    return request_json
+
+
+RENAMED = {"agents": "list", "a": "apply", "e": "exec", "queue": "turn", "features": "debug"}
+
+
 def main(argv=None):
     root = parser()
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] in RENAMED:
+        sys.exit(f"novex {arguments[0]} is now novex {RENAMED[arguments[0]]}.")
     args = root.parse_args(arguments or ["tui"])
+    if args.command == "tui" and args.demo:
+        from voice_agent.presentation.cli.demo import run_demo
+        from voice_agent.presentation.cli.preferences import settings
+        sys.exit(run_demo(args.theme or settings("display").get("theme"), args.fast))
     if args.command == "help":
-        if args.topic:
-            root.parse_args([args.topic, "--help"])
-        root.print_help()
+        topics = next(action.choices for action in root._actions if isinstance(action, argparse._SubParsersAction))
+        topic = RENAMED.get(args.topic, args.topic)
+        if topic and topic not in topics:
+            sys.exit(f"Unknown command {args.topic}. Run `{root.prog} help` to see every command.")
+        (topics[topic] if topic else root).print_help()
         return
     if args.command == "completion":
         names = next(action.choices for action in root._actions if isinstance(action, argparse._SubParsersAction))
@@ -339,22 +407,7 @@ def main(argv=None):
     url = urlsplit(base)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}):
         sys.exit("Use HTTPS for a remote server or HTTP on loopback.")
-    def request_json(path, body=None, *, method=None):
-        payload = json.dumps(body).encode() if body is not None else None
-        request = Request(base + path, data=payload, method=method, headers={
-            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        try:
-            return read_response(request, bool(body and body.get("command_id") and path.startswith("/sessions")))
-        except HTTPError as exc:
-            if path.startswith("/configuration/providers/") and path.endswith("/key"):
-                if exc.code == 404:
-                    raise RuntimeError("Provider key setup is unavailable. Restart the updated Novex service and reopen /models.") from None
-                raise RuntimeError(f"HTTP {exc.code}: Could not save the API key. Check your operator access and key format.") from None
-            raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
-        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as exc:
-            hint = f" Retry with --command-id {body['command_id']}." if body and "command_id" in body else ""
-            raise RuntimeError(f"Service unavailable: {exc}.{hint}") from exc
-
+    request_json = service_client(base, token)
     request_json.base = base
     try:
         # With VOICE_AGENT_PUBLIC_URL, sign-in links open on the operator's domain instead of loopback.
@@ -373,14 +426,21 @@ def main(argv=None):
             # The service resolves the path on its own computer, so only a loopback service receives it.
             share = (Path.cwd() if args.command == "tui" and base == LOCAL_URL
                      and not getattr(args, "no_share", False) else None)
-            run_terminal(request_json, args.session, getattr(args, "timezone", "UTC"), share)
+            run_terminal(request_json, getattr(args, "session", None), getattr(args, "timezone", "UTC"), share)
+        elif args.command == "acp":
+            from voice_agent.presentation.acp.agent import run as run_acp
+            if base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            # Only a service on this computer can be given the editor's folder or read files for diffs.
+            run_acp(request_json, local=urlsplit(base).hostname in {"localhost", "127.0.0.1", "::1"},
+                    timezone=args.timezone)
         elif args.command == "knowledge":
             if base != LOCAL_URL:
                 raise RuntimeError("Use a local service for project knowledge.")
             if checkout:
                 ensure_local_service(checkout)
             execute_prompt(request_json, args)
-        elif args.command in {"exec", "e", "review", "sandbox"}:
+        elif args.command in {"exec", "review", "sandbox"}:
             execute_prompt(request_json, args)
         elif args.command == "models":
             from .inspection import model_catalog_path
@@ -397,20 +457,22 @@ def main(argv=None):
             print(json.dumps(report, indent=2))
             if request_json.public and not all(item["ok"] for key, item in report["public"].items() if key != "origin"):
                 raise SystemExit(1)
-        elif args.command in {"apply", "a"}:
+        elif args.command == "apply":
             from .workspace import apply_response
             apply_response(Path.cwd(), request_json("/sessions/" + quote(args.session, safe="")), args.check)
             print("Patch checks passed." if args.check else "Patch applied.")
-        elif args.command == "mcp" and args.operation:
-            servers = request_json("/configuration").get("servers", [])
-            if args.operation == "get":
-                if args.server not in servers:
-                    raise ValueError("Choose a configured server from mcp list.")
-                print(json.dumps([t for t in request_json("/tools") if t["name"].startswith(args.server + "__")], indent=2))
-            elif args.server:
-                raise ValueError("Use mcp list or mcp get NAME.")
-            else:
-                print(json.dumps(servers, indent=2))
+        elif args.command == "cases":
+            from .inspection import run_cases_command
+            if base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            run_cases_command(request_json, args.operation, args.case)
+        elif args.command == "mcp":
+            from .mcp_setup import run_mcp
+            if base == LOCAL_URL and checkout:
+                ensure_local_service(checkout)
+            if args.url and args.operation != "add":
+                raise ValueError("Only novex mcp add takes a URL.")
+            run_mcp(request_json, args)
         elif args.command == "debug" and args.section == "models":
             profile = request_json("/configuration")
             print(json.dumps({"primary": profile.get("model"), "fallbacks": profile.get("fallbacks", [])}, indent=2))

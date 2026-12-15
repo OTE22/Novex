@@ -4,6 +4,19 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 
 
+def correction(tools, name, exc):
+    """Explain a rejected model proposal with the tool's accepted arguments."""
+    note = " No call from that response ran. Send corrected calls."
+    tool = tools.get(name)
+    if tool is None:
+        return f"Unknown tool {name}. Available tools: {', '.join(sorted(tools))[:1500]}.{note}"
+    schema = tool.schema if isinstance(tool.schema, dict) else {}
+    allowed = ", ".join(schema.get("properties") or {}) or "none"
+    required = ", ".join(schema.get("required") or []) or "none"
+    reason = str(exc) if "arguments" in str(exc) else "Tool arguments must be a JSON object."
+    return f"{reason} Allowed arguments: {allowed}. Required: {required}.{note}"
+
+
 def validate_call(tool, arguments):
     if not isinstance(arguments, dict):
         raise ValueError("Tool arguments must be a JSON object.")

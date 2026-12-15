@@ -59,6 +59,7 @@ class VerifyConfig(BaseModel):
 
     The image is built once per base image, setup commands and dependency manifests, with network access.
     Checks then run on a copy of the folder with the network off, no credentials and bounded resources.
+    With ``after_edits`` (the default) the agent tests the files it changed before it answers.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -71,6 +72,9 @@ class VerifyConfig(BaseModel):
     memory_mb: int = Field(default=2048, ge=256, le=32768)
     cpus: float = Field(default=2, ge=0.25, le=32)
     network: bool = False
+    # Test what changed: after the agent edits files in a turn, it is told to test them and one final check runs
+    # before its answer, subject to the permission mode. False leaves testing to the user (/verify).
+    after_edits: bool = True
 
     @field_validator("setup")
     @classmethod
@@ -239,6 +243,38 @@ class BudgetConfig(BaseModel):
     turn_tokens: int | None = Field(default=None, ge=1000)
 
 
+class HookConfig(BaseModel):
+    """One operator hook: a program run at a lifecycle event (see application.harness.hooks).
+
+    The program receives the event as JSON on stdin. For tool.before it may print {"decision": "deny" | "ask" |
+    "allow", "reason": "..."} or exit with code 2 to deny; a failure or timeout denies the call."""
+
+    model_config = ConfigDict(extra="forbid")
+    event: Literal["session.start", "session.end", "turn.start", "turn.end", "tool.before", "tool.after",
+                   "approval.requested", "compaction.before", "subagent.start", "subagent.stop"]
+    command: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
+    # Tool-name glob for tool events, e.g. "repo__shell" or "browser__*".
+    matcher: str = Field(default="*", min_length=1, max_length=200)
+    timeout: float = Field(default=10, gt=0, le=600, allow_inf_nan=False)
+
+
+class PermissionConfig(BaseModel):
+    """Deny, ask and allow rules such as "repo__shell(git push*)"; see application.harness.permission_rules."""
+
+    model_config = ConfigDict(extra="forbid")
+    deny: list[str] = Field(default_factory=list, max_length=200)
+    ask: list[str] = Field(default_factory=list, max_length=200)
+    allow: list[str] = Field(default_factory=list, max_length=200)
+
+    @field_validator("deny", "ask", "allow")
+    @classmethod
+    def rules(cls, values):
+        from voice_agent.application.harness.permission_rules import parse_rule
+        for value in values:
+            parse_rule(value)
+        return values
+
+
 class AgentConfig(BaseModel):
     """Defines one agent's name, model, tool grants, skills and optional integrations."""
 
@@ -288,8 +324,22 @@ class AgentConfig(BaseModel):
     # "on" always (for example a local vision model), "off" never.
     vision: Literal["auto", "on", "off"] = "auto"
     channels: ChannelConfig | None = None
+    # Seconds an approval waits before devices that turned on notifications are told about it; 0 tells at once.
+    push_delay_seconds: int = Field(default=20, ge=0, le=3600)
     budget: BudgetConfig | None = None
     schedules: list[ScheduleConfig] = Field(default_factory=list, max_length=32)
+    # Programs run at lifecycle events, in this order; tool.before hooks may deny, ask or allow a call.
+    hooks: list[HookConfig] = Field(default_factory=list, max_length=64)
+    # Rules checked around the permission mode: deny always wins, ask always asks, allow skips the question.
+    permissions: PermissionConfig = Field(default_factory=PermissionConfig)
+    # Permission modes nobody may switch a session to (typically set in managed settings).
+    disabled_modes: list[Literal["accept-edits", "auto"]] = Field(default_factory=list)
+    # OTLP/HTTP collector for OpenTelemetry traces (else OTEL_EXPORTER_OTLP_ENDPOINT); needs the otel extra.
+    otel_endpoint: str | None = Field(default=None, min_length=1, max_length=1024)
+    # Seconds the service waits at shutdown for running steps to finish before stopping.
+    shutdown_grace_seconds: int = Field(default=20, ge=0, le=600)
+    # Ask a separate reviewer call whether the final answer really did what was asked (see answer_review).
+    review_answers: bool = False
 
     @model_validator(mode="after")
     def add_web_tools(self):

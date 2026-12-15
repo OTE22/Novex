@@ -172,7 +172,8 @@ class ChatFileRegistry:
                 self.tools.update(self.wiki.tools(identity))
         if self.is_folder and self.verifier:
             config = self.verifier.config
-            setup = sha256(config.model_dump_json().encode()).hexdigest()[:16]
+            # after_edits only decides when a check is proposed, not what runs, so it keeps approvals valid.
+            setup = sha256(config.model_dump_json(exclude={"after_edits"}).encode()).hexdigest()[:16]
             network = "enabled" if config.network else "disabled"
             self.tools["repo__verify"] = Tool("repo__verify", "Run a configured check (tests, lint, build) or a shell "
                 f"command on a disposable Docker copy of the shared folder. Container network is {network}. "

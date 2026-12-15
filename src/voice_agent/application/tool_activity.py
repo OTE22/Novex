@@ -17,6 +17,24 @@ def turn_tool_results(history):
     return results
 
 
+def untested_changes(history):
+    """Whether a file edit in the current turn succeeded after the turn's last sandbox check (or with none).
+
+    A declined or failed edit changed nothing, and a skipped or failed check still counts as the check, so the
+    user is never asked twice for the same changes."""
+    changed = False
+    for fn, content in turn_tool_results(history):
+        if fn["name"] == "repo__verify":
+            changed = False
+        elif fn["name"] in {"repo__edit", "repo__write"}:
+            try:
+                result = json.loads(content)
+            except (TypeError, ValueError):
+                result = None
+            changed = changed or not (isinstance(result, dict) and "error" in result)
+    return changed
+
+
 def repeated_repository_reads(proposals, results):
     """Recognize a batch that would only repeat already confirmed, identical reads."""
     if not proposals or any(p["tool"] not in {"repo__ls", "repo__read"} for p in proposals):

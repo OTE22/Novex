@@ -22,7 +22,7 @@ export function Dialog({title, onClose, children, drawer = false}) {
   </dialog>;
 }
 
-export function ConnectForm({onConnect}) {
+export function ConnectForm({onConnect, notice}) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   async function submit(e) {
@@ -37,7 +37,7 @@ export function ConnectForm({onConnect}) {
     <p>Run <code>novex web</code> in a terminal to open a signed-in browser, or paste the service token once.
       This browser then stays signed in for 30 days.</p>
     <label>Service token<input name="token" autoFocus type="password" autoComplete="off" required placeholder="Paste service token"/></label>
-    {error && <p className="error" role="alert">{error}</p>}
+    {(error || notice) && <p className="error" role="alert">{error || notice}</p>}
     <button className="primary" disabled={busy}>{busy ? "Connecting…" : "Connect"}</button>
   </form>;
 }
@@ -154,4 +154,32 @@ export function VoiceSettings({modes}) {
     {modes.native && <label className="check"><input type="checkbox" defaultChecked={prefs.native}
       onChange={e => { prefs.native = e.target.checked; }}/>Native voice</label>}
   </div>;
+}
+
+// Account panel: approval notifications on this phone or computer.
+export function PhoneNotifications() {
+  const [status, setStatus] = useState(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = () => ws.notificationStatus().then(setStatus).catch(e => setMessage(e.status === 404 ? "" : e.message));
+  useEffect(() => { load(); }, []);
+  if (!status) return message ? <p className="subtle">{message}</p> : null;
+  async function run(fn, done) {
+    setBusy(true); setMessage("");
+    try { await fn(); await load(); if (done) setMessage(done); } catch (e) { setMessage(e.message || String(e)); }
+    finally { setBusy(false); }
+  }
+  return <section className="notifications" aria-label="Approval notifications">
+    <h4>Approval notifications</h4>
+    <p className="subtle">When Novex waits for your approval for {status.delay} seconds, this device gets a notification.
+      It shows only the action and file name; tap it to review and approve.</p>
+    {status.reason ? <p className="subtle" role="note">{status.reason}</p> :
+      <label className="toggle"><input type="checkbox" checked={status.on} disabled={busy}
+        onChange={e => run(e.target.checked ? ws.enableNotifications : ws.disableNotifications)}/>
+        Notify me on this device</label>}
+    {status.on && <button className="secondary" disabled={busy}
+      onClick={() => run(ws.testNotification, "Test sent. It can take a few seconds to arrive.")}>Send a test notification</button>}
+    <p className="subtle">{status.devices} {status.devices === 1 ? "device gets" : "devices get"} notifications.</p>
+    {message && <p className="subtle" role="status">{message}</p>}
+  </section>;
 }

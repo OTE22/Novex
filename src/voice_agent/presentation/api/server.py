@@ -1,6 +1,7 @@
 """Authenticated HTTP interface and local dispatch-worker lifecycle."""
 import asyncio
 import base64
+import hashlib
 from contextlib import asynccontextmanager, nullcontext
 from html import escape
 import hmac
@@ -17,6 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from voice_agent.domain.entities.conversation_turn import MAX_TURN_CHARACTERS
 from voice_agent.domain import Conflict, Missing
 from urllib.parse import urlsplit
 from voice_agent.config import public_origin
@@ -35,11 +37,20 @@ class StartRequest(BaseModel):
     command_id: str = Field(min_length=1, max_length=128)
 
 
-class TurnRequest(BaseModel):
-    """Carries a text instruction bound to the revision the caller observed."""
+class AttachedImage(BaseModel):
+    """One picture attached to a message: PNG, JPEG or WebP, base64-encoded, at most 2 MiB."""
 
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=2000)
+    media_type: Literal["image/png", "image/jpeg", "image/webp"]
+    data: str = Field(min_length=4, max_length=2 * 1024 * 1024 * 4 // 3 + 4)
+
+
+class TurnRequest(BaseModel):
+    """Carries a text instruction, and optionally up to four images, bound to the revision the caller observed."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=MAX_TURN_CHARACTERS)
+    images: list[AttachedImage] | None = Field(default=None, max_length=4)
     revision: int = Field(ge=0)
     command_id: str = Field(min_length=1, max_length=128)
 
@@ -118,13 +129,14 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
             app.state.delivery = delivery
             feedback = harness.store.feedback
             uploader = asyncio.create_task(feedback.run(stop)) if feedback and worker and not regional else None
+            alerting = asyncio.create_task(alerts.run(stop)) if alerts and worker and not pooled else None
             try:
                 yield
             finally:
                 stop.set()
                 if peers:
                     await peers.close()
-                tasks = [task for task in (delivery, background, uploader) if task is not None]
+                tasks = [task for task in (delivery, background, uploader, alerting) if task is not None]
                 try:
                     if tasks:
                         await asyncio.gather(*tasks, return_exceptions=True)
@@ -286,9 +298,29 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         actor, readonly = from_cookie(request)
         return signed_in(JSONResponse({"actor": actor, "readonly": readonly}), request, actor, readonly)
 
+    def confirm_page(code, session):
+        from html import escape
+        hidden = f'<input type="hidden" name="code" value="{escape(code)}">' + (
+            f'<input type="hidden" name="session" value="{escape(session)}">' if session else "")
+        return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<meta name=\"robots\" content=\"noindex\"><title>Sign in to Novex</title><style>"
+                "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1120;color:#e2e8f0;"
+                "font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}"
+                "main{width:min(360px,88vw);padding:32px;border:1px solid #334155;border-radius:16px;background:#111a2e;"
+                "text-align:center;box-shadow:0 20px 60px #0008}"
+                "h1{margin:0 0 8px;font-size:22px}p{margin:0 0 24px;color:#94a3b8}"
+                "button{width:100%;padding:14px;border:0;border-radius:10px;font:600 17px system-ui,sans-serif;"
+                "color:#0b1120;background:linear-gradient(90deg,#38bdf8,#a78bfa);cursor:pointer}"
+                "small{display:block;margin-top:16px;color:#64748b}</style></head><body><main>"
+                "<h1>Sign in to Novex</h1><p>Sign this device in to your Novex workspace for 30 days.</p>"
+                f"<form method=\"post\" action=\"/auth/open\">{hidden}<button type=\"submit\" autofocus>Sign in</button></form>"
+                "<small>Only continue if you asked for this link. It works once, within five minutes.</small>"
+                "</main></body></html>")
+
     @app.post("/auth/link")
     def browser_link(body: dict, request: Request, authorization: Annotated[str | None, Header()] = None):
-        """Mint a two-minute, single-use sign-in link for a terminal holding the operator token."""
+        """Mint a five-minute, single-use sign-in link for a terminal holding the operator token."""
         actor = authenticate(authorization)
         session = body.get("session")
         if session is not None and not (isinstance(session, str) and SESSION_ID.fullmatch(session)):
@@ -296,18 +328,44 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         query = "code=" + browser.issue(actor, False, "link", LINK_SECONDS) + ("&session=" + session if session else "")
         return {"path": "/auth/open?" + query, "expires_in": LINK_SECONDS}
 
-    @app.get("/auth/open", include_in_schema=False)
-    def browser_open(request: Request, code: str = Query("", max_length=2048), session: str = Query("", max_length=64)):
-        from fastapi.responses import RedirectResponse
-        match = browser.redeem(code)
-        target = "/?session=" + session if session and SESSION_ID.fullmatch(session) else "/"
-        if not match:
-            response = RedirectResponse("/?signin=expired", status_code=303)
-        else:
-            response = signed_in(RedirectResponse(target, status_code=303), request, *match)
+    def link_response(response):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.get("/auth/open", include_in_schema=False)
+    def browser_open(request: Request, code: str = Query("", max_length=2048), session: str = Query("", max_length=64)):
+        """Show a confirmation for a sign-in link without using it up.
+
+        Phone camera apps, chat apps and browsers often load a link once to preview it. Only the button on
+        this page redeems the code, so such a preview cannot spend it before the person opens it."""
+        from fastapi.responses import HTMLResponse, RedirectResponse
+        if not browser.usable(code):
+            return link_response(RedirectResponse("/?signin=expired", status_code=303))
+        session = session if session and SESSION_ID.fullmatch(session) else ""
+        page = link_response(HTMLResponse(confirm_page(code, session)))
+        # With no-referrer, browsers send the button's POST with Origin: null, which the origin check refuses.
+        # The page loads nothing from elsewhere, so a same-origin referrer reaches only this service.
+        page.headers["Referrer-Policy"] = "same-origin"
+        return page
+
+    @app.post("/auth/open", include_in_schema=False)
+    async def browser_confirm(request: Request):
+        """Redeem a confirmed sign-in link once and set the session cookie."""
+        from urllib.parse import parse_qs
+        from fastapi.responses import RedirectResponse
+        if not same_origin(request.headers, request.base_url):
+            raise HTTPException(403, "Cross-origin request refused.")
+        body = await request.body()
+        if len(body) > 4096:
+            raise HTTPException(413, "Request is too large.")
+        form = parse_qs(body.decode("latin-1"))
+        code, session = (form.get("code") or [""])[0], (form.get("session") or [""])[0]
+        match = browser.redeem(code)
+        target = "/?session=" + session if session and SESSION_ID.fullmatch(session) else "/"
+        if not match:
+            return link_response(RedirectResponse("/?signin=expired", status_code=303))
+        return link_response(signed_in(RedirectResponse(target, status_code=303), request, *match))
 
     @app.post("/auth/logout", include_in_schema=False)
     def browser_logout(request: Request):
@@ -320,6 +378,40 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     assets = Path(__file__).resolve().parents[2] / "_frontend"
     if not assets.is_dir():
         assets = Path(__file__).resolve().parents[4] / "frontend"
+    if not regional and getattr(harness, "case_runner", None):
+        def operator(request, actor):
+            # Saved cases hold the operator's requests and file copies, and running them uses the model.
+            if actor != "local" or request.state.readonly or getattr(request.state, "remote", False):
+                raise HTTPException(403, "Local operator required.")
+
+        @app.get("/cases")
+        def saved_cases(request: Request, actor: str = actor_dep):
+            operator(request, actor)
+            rows = harness.store.eval_cases(actor)
+            return {"cases": [{"id": row["case"]["id"], "prompt": row["case"]["prompt"][:200],
+                               "checks": {key: row["case"][key] for key in ("tools_include", "tools_exclude",
+                                                                           "contains", "excludes", "status")
+                                          if key in row["case"]},
+                               "files": sorted(row["case"].get("files", {})), "result": row["result"]}
+                              for row in rows], "run": harness.case_runner.status()}
+
+        @app.post("/cases/run")
+        def run_saved_cases(request: Request, actor: str = actor_dep):
+            operator(request, actor)
+            return harness.case_runner.start(actor)
+
+        @app.delete("/cases/{case_id}")
+        def remove_saved_case(case_id: str, request: Request, actor: str = actor_dep):
+            operator(request, actor)
+            if not harness.store.remove_case(actor, case_id):
+                raise HTTPException(404, "No saved case with that ID.")
+            return {"removed": case_id}
+
+    alerts = None
+    if not regional and getattr(harness, "push_folder", None):
+        from voice_agent.presentation.api.notifications import install_notifications
+        alerts = install_notifications(app, harness, actor_dep, public, assets)
+
     @app.get("/assets/app.js", include_in_schema=False)
     def dashboard_script():
         from fastapi.responses import RedirectResponse
@@ -337,7 +429,15 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     @app.get("/assets/dashboard/index.html", include_in_schema=False)
     def workspace():
         template = (assets / "dashboard/index.html").read_text(encoding="utf-8")
-        return HTMLResponse(template.replace("{{agent_name}}", escape(harness.name)))
+        # Versioned script and style URLs: a rebuilt bundle is fetched at once instead of a cached older copy.
+        for name in ("app.js", "app.css"):
+            try:
+                version = hashlib.sha256((assets / "dashboard" / name).read_bytes()).hexdigest()[:12]
+            except OSError:
+                continue
+            template = template.replace(f'"/assets/dashboard/{name}"', f'"/assets/dashboard/{name}?v={version}"')
+        return HTMLResponse(template.replace("{{agent_name}}", escape(harness.name)),
+                            headers={"Cache-Control": "no-cache"})
 
     app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
@@ -439,6 +539,80 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
         await asyncio.to_thread(harness.model.catalog.set_key, provider, body["key"])
         return Response(status_code=200, content="{}", media_type="application/json", headers={"Cache-Control": "no-store"})
 
+    def mcp_setup(actor):
+        if actor != "local":
+            raise HTTPException(403, "MCP setup requires the service operator.")
+        if regional or harness.store.fenced:
+            raise ValueError("This service runs as several replicas. Change the profile file on each and restart them.")
+        setup = getattr(harness, "mcp_setup", None)
+        if setup is None:
+            raise ValueError("This service has no profile file for MCP setup.")
+        return setup
+
+    async def private_body(request):
+        """A small JSON object that may carry a token. Its content is never echoed, even in validation errors."""
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 65536:
+                raise HTTPException(413, "Request is too large.")
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid request.") from None
+        if not isinstance(body, dict):
+            raise HTTPException(422, "Invalid request.")
+        return body
+
+    def text_field(body, key, required=False):
+        value = body.get(key)
+        if value is None and not required:
+            return None
+        if not isinstance(value, str) or not value or len(value) > 2048:
+            raise HTTPException(422, f"Supply {key} as text.")
+        return value
+
+    @app.get("/configuration/mcp")
+    def mcp_servers(actor: str = actor_dep):
+        return mcp_setup(actor).servers()
+
+    @app.post("/configuration/mcp/probe")
+    async def mcp_probe(request: Request, actor: str = actor_dep):
+        setup = mcp_setup(actor)
+        body = await private_body(request)
+        if set(body) - {"url", "token", "token_env", "name"}:
+            raise HTTPException(422, "Unknown field.")
+        args = {key: text_field(body, key) for key in ("url", "token", "token_env", "name")}
+        if args["url"] is None and args["name"] is None:
+            raise HTTPException(422, "Supply a URL or a configured server name.")
+        tools = await asyncio.to_thread(setup.probe, **args)
+        return Response(json.dumps(tools), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.put("/configuration/mcp/{name}")
+    async def mcp_save(name: str, request: Request, actor: str = actor_dep):
+        setup = mcp_setup(actor)
+        body = await private_body(request)
+        if set(body) - {"url", "token", "token_env", "tools", "auto_mode"}:
+            raise HTTPException(422, "Unknown field.")
+        tools, auto = body.get("tools"), body.get("auto_mode") or []
+        if (not isinstance(tools, dict) or len(tools) > 256
+                or any(not isinstance(k, str) or v not in ("read", "confirm") for k, v in tools.items())):
+            raise HTTPException(422, "Supply tools as a map of tool name to read or confirm.")
+        if not isinstance(auto, list) or any(not isinstance(item, str) for item in auto):
+            raise HTTPException(422, "Supply auto_mode as a list of tool names.")
+        row = await asyncio.to_thread(setup.save, name, text_field(body, "url", True), tools,
+                                      text_field(body, "token"), text_field(body, "token_env"), auto)
+        return Response(json.dumps(row), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.delete("/configuration/mcp/{name}")
+    def mcp_remove(name: str, actor: str = actor_dep):
+        mcp_setup(actor).remove(name)
+        return {"removed": name}
+
+    @app.post("/configuration/mcp/{name}/test")
+    async def mcp_test(name: str, actor: str = actor_dep):
+        return await asyncio.to_thread(mcp_setup(actor).test, name)
+
     @app.get("/evaluations")
     def evaluations(actor: str = actor_dep):
         reports = []
@@ -505,8 +679,10 @@ def create_app(harness, credentials, *, worker=True, public_url=None, restrict_h
     def turn(sid: str, body: TurnRequest, request: Request, actor: str = actor_dep):
         if actor != "local" and harness.share_request(body.text) is not None:
             raise HTTPException(403, "Only the local operator may share service files.")
+        images = [image.model_dump() for image in body.images] if body.images else None
         return harness.submit(actor, sid, body.text, body.revision, body.command_id,
-                              remote=bool(getattr(request.state, "remote", False)), account_rating=bool(regional))
+                              remote=bool(getattr(request.state, "remote", False)), account_rating=bool(regional),
+                              images=images)
 
     @app.post("/sessions/{sid}/decisions")
     def decide(sid: str, body: DecisionRequest, actor: str = actor_dep):

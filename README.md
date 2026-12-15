@@ -111,7 +111,16 @@ uv run --frozen novex init
 $server = Start-Process -FilePath ".\.venv\Scripts\novex.exe" -ArgumentList "serve" -WindowStyle Hidden -PassThru
 ```
 
-Run `uv run novex web` to open **http://127.0.0.1:8765/** already signed in, or enter the service token once in the browser. See [Web sign-in](#web-sign-in). For an interactive terminal, run `uv run novex tui --timezone Asia/Beirut`. CLI commands include `start`, `list`, `show`, `tools`, `turn`, `approve`, `cancel`, `end` and `events`. Reopen the same session with `tui --session ID`. Stop the example background process with `Stop-Process -Id $server.Id`. API documentation is at `/docs`.
+Run `uv run novex web` to open **http://127.0.0.1:8765/** already signed in, or enter the service token once in the browser. See [Web sign-in](#web-sign-in). For an interactive terminal, run `uv run novex tui --timezone Asia/Beirut`. CLI commands include `start`, `list`, `show`, `tools`, `turn`, `approve`, `cancel`, `end` and `events`. Reopen the same session with `novex resume ID`. Stop the example background process with `Stop-Process -Id $server.Id`. API documentation is at `/docs`.
+
+**Restart after an update.** A running service keeps the code it started with. Close any Novex terminal (`/exit`), stop whatever listens on port 8765, then start Novex again. `novex` opens the terminal and `novex web` the web chat; either starts the service. In the browser, press **Ctrl+F5** once to load the new web files.
+
+```powershell
+Get-NetTCPConnection -LocalPort 8765 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
+novex
+```
+
+In Command Prompt (cmd), stop it with `for /f "tokens=5" %p in ('netstat -ano ^| findstr :8765 ^| findstr LISTENING') do taskkill /PID %p /F`, then run `novex`. An editor running `novex acp` keeps working once the service is back; restart the editor's agent only if it shows errors.
 
 The service reads `~/.novex/.env` and `~/.novex/config.json` by default. Run `uv run --frozen novex serve` for a foreground service. Explicit `--data` and `--config` options or environment variables override the defaults. See the [environment template](.env.example).
 
@@ -121,7 +130,7 @@ The service reads `~/.novex/.env` and `~/.novex/config.json` by default. Run `uv
 
 You sign the browser in once, not on every visit:
 
-- **From a terminal:** `novex web` opens the workspace signed in, `novex web --qr` shows the link as a QR code for your phone, and `novex web SESSION_ID` or `/web` inside the terminal opens a specific chat. The link is valid for two minutes, works once, and never contains the token. On a remote server, `novex web --print` prints the link so you can open it on another device.
+- **From a terminal:** `novex web` opens the workspace signed in, `novex web --qr` shows the link as a QR code for your phone, and `novex web SESSION_ID` or `/web` inside the terminal opens a specific chat. The link is valid for five minutes, works once, and never contains the token. Opening it shows a **Sign in** button; the link is used up only when you press it, so a phone camera or chat app that loads the link to show a preview cannot spend it first. On a remote server, `novex web --print` prints the link so you can open it on another device.
 - **In the browser:** choose **Connect to service** and paste the token. The service swaps it for a cookie, and the page does not keep the token.
 
 The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites cannot send it (`SameSite=Strict`), and it is HTTPS-only when the service is reached over HTTPS. Any change sent with the cookie must come from the workspace's own origin. Opening the workspace renews the cookie. **Sign out** in the Workspace panel clears it. Changing `VOICE_AGENT_TOKEN` signs out every browser at once, because cookies are signed with a key derived from that token. A cookie from `VOICE_AGENT_VIEWER_TOKEN` stays read-only and cannot create sign-in links. Scripts and the terminal still send the bearer token in an `Authorization` header.
@@ -134,7 +143,7 @@ The cookie lasts 30 days. JavaScript cannot read it (`HttpOnly`), other sites ca
 VOICE_AGENT_PUBLIC_URL=https://novex.example.com
 ```
 
-`novex web` and `/web` then open sign-in links on that address. To sign in on your phone, run `novex web --qr` (or `/web qr` in the terminal) and scan the code; the link inside works once, for two minutes. The value must be an HTTPS origin with no path. Run `novex doctor` to check the address from outside. It reports whether the site is reachable, whether Cloudflare Access protects it, whether the API docs are hidden and the API requires sign-in, and whether `/hooks/*` bypasses Access so Meta and Telegram can still reach it.
+`novex web` and `/web` then open sign-in links on that address. To sign in on your phone, run `novex web --qr` (or `/web qr` in the terminal) and scan the code, then press **Sign in**; the link inside works once, for five minutes. The value must be an HTTPS origin with no path. Run `novex doctor` to check the address from outside. It reports whether the site is reachable, whether Cloudflare Access protects it, whether the API docs are hidden and the API requires sign-in, and whether `/hooks/*` bypasses Access so Meta and Telegram can still reach it.
 
 With the address set, the service refuses to start unless `VOICE_AGENT_TOKEN` (and `VOICE_AGENT_VIEWER_TOKEN`, if used) is a random value of at least 32 characters, such as the output of `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
@@ -146,7 +155,7 @@ Requests that arrive through the public address are treated as remote:
 | `/docs`, `/redoc`, `/openapi.json` | available | `404` |
 | Auto mode and accept-edits | apply as configured | every action that is not a read waits for your approval |
 | Security headers | CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` | the same, plus HSTS |
-| Request bodies | validated by the API | also refused above 1 MiB (`413`) |
+| Request bodies | validated by the API | also refused above 1 MiB (`413`); a signed-in chat message, which may carry images, up to 12 MiB |
 | Wrong token, cookie or sign-in | after ten failures from one address, that address waits (`429`, one more try every six seconds) | the same, counted per visitor's IP, so a stranger guessing tokens can't lock you out |
 
 WhatsApp, Telegram, phone calls and speech through the public address are also remote turns. The service still listens only on `127.0.0.1`; the tunnel is what carries public traffic to it.
@@ -156,6 +165,19 @@ WhatsApp, Telegram, phone calls and speech through the public address are also r
 Open **http://127.0.0.1:8765/** and sign in as above. On a phone, use the sidebar button in the upper left. Choose **New chat** or resume a conversation from the sidebar. **Enter** sends a message and **Shift+Enter** inserts a new line. **Ctrl+K** or **⌘K** searches your chats.
 
 The model menu at the top opens **Runtime configuration**. Choose a provider, enter its API key if required, and select **Use model**. In the composer, the microphone starts voice input and the sliders open voice settings. **Activity** opens session events, replay, tools and evaluation reports. Tool approvals appear directly in the conversation.
+
+### Approve from your phone
+
+When Novex stops to ask before an action, a phone (or any browser you signed in) can tell you and let you answer:
+
+1. Sign the phone in (`novex web --qr`), open the **Workspace connection** panel from the sidebar and switch on **Notify me on this device**. On iPhone, first add Novex to the Home Screen (Share, then **Add to Home Screen**) and open it from there; Apple delivers web notifications only to Home Screen apps.
+2. When an approval has waited 20 seconds (`push_delay_seconds` in the profile, 0 to 3600), the phone shows **Novex needs approval** with the action and file name, for example `Update · server.py`. An approval you answer at the keyboard within that time is never sent. **Send a test notification** checks the setup.
+3. Tapping the notification opens a full-screen approval with the exact change and its version number. **Yes**, **Skip this one** and **No, tell Novex what to do** work as in the chat.
+4. Or tap **Answer by voice** and say *approve*, *skip* or *cancel*. Novex reads it back, for example "Approve Update to app.py, version 41? Say yes to confirm.", and sends it only if you say *yes* within ten seconds. Any other words, silence, or a change to the proposal sends nothing.
+
+The answer goes through the same approval as the terminal and is tied to the version you saw: if the change moved on (for example you answered it in the terminal), the phone shows "The change was updated. Review it again." and an older answer is refused. The notification itself carries no content. It only wakes the page, which then asks your Novex service what is waiting, so file names and changes never pass through Google's, Mozilla's, Apple's or Microsoft's push services. Notifications need the HTTPS address (`VOICE_AGENT_PUBLIC_URL`) or `127.0.0.1`. Signing out turns them off on that device, and each owner can register up to ten devices.
+
+To show Novex a picture, paste it into the message box, drop it on the composer, or use the image button: up to four PNG, JPEG or WebP images of 2 MiB each per message. Previews appear above the message, each with a remove button, and the pictures stay under your message after it is sent. In the terminal, type `/attach FILE` before your message (`/attach` lists what is waiting, `/attach clear` removes it). The model sees the pictures with that message only; a model that cannot see images says so. A message can be up to 32,000 characters.
 
 The service and Python wheel ship the built React client. To edit the frontend, run `npm ci` at the repository root, edit the components in `frontend/dashboard/src`, then run `npm run build:web` and reload the page.
 
@@ -169,27 +191,59 @@ Enter **/models** to open the provider list. Highlight a provider and press **En
 
 The service stores keys entered here in `~/.novex/credentials/` by default, scoped to the provider ID, endpoint and configured credential variable. Windows uses the service account's DPAPI protection. On POSIX the directory and files are owner-only. These keys take precedence over the corresponding environment credentials. The selected primary model lasts for the running service. Set `model` in your agent JSON to select the startup default.
 
+**Look and feel.** Output uses semantic colors: sky blue for the prompt and model, amber for tools and approvals, green and red for success, failures and diffs, and violet for thinking and helpers. Colors use 24-bit color where the terminal supports it, 256 or 16 colors otherwise, and none for `NO_COLOR`, pipes or `/theme plain`. `/theme` switches between the dark and light palettes. Each finished tool call prints one card with a ✓ or ✗ icon, a family badge (`[READ]`, `[SEARCH]`, `[EXEC]`, `[EDIT]`, `[MCP]` or `[AGENT]`), its duration and up to 15 output lines. Edits show a highlighted, line-numbered diff. Numbers come from the file itself when the shared folder is on this computer, otherwise they count from the change. `/edits` shows every edit in the session. The status bar shows the model, how many helpers are working while a delegation runs, folder and Git branch (`*` when files changed), the context gauge, and tokens and cost. On narrow terminals it drops tokens first, then routing, then the folder.
+
+To preview all of this without a service, model or network, run `uv run --frozen novex tui --demo`. It plays a scripted coding task, with a live spinner, an approval you answer with `y`, `a`, `s` or `n`, a failed test run and its fix, and a highlighted answer. Add `--fast` to skip the delays and the prompt, and `--theme light` to preview the light palette.
+
 Type `/help` at the `>` prompt to see the command list. From your shell, run `uv run novex list` to find a session ID and `uv run novex resume SESSION_ID` to open it. Existing scripts can continue using the `voice-agent` command.
+
+For the shell commands, run `novex --help`. It groups every command by task, with first steps. `novex help COMMAND` explains one command: what it does, each argument and flag, and examples you can copy, for example `novex help mcp` or `novex help turn`.
 
 | At the prompt | Behavior |
 |---|---|
-| `/new` or `/clear` | Start a new session in the current session's timezone. The previous history and pending work stay accessible by ID. Linked channels keep following the session to which they were linked. |
-| `/sessions` or `/resume` | List the sessions accessible to your credential. Use `/resume ID` to switch this terminal to one of them. |
+| `/new` | Start a new session in the current session's timezone. The previous history and pending work stay accessible by ID. Linked channels keep following the session to which they were linked. |
+| `/sessions [archived]` | List the sessions accessible to your credential. |
+| `/resume ID` | Switch this terminal to one of them. |
 | `/history` | Print the active session's recorded messages, tool calls and results. |
-| `/usage` or `/stats` | Show user turns, the last model context size in characters, and cumulative main-agent token counts and cost when the provider reports them. Missing usage appears as `unreported`. Delegated model usage is currently omitted. |
+| `/cost` | Show token counts, cost, the last model call, the context gauge and budgets. Delegated model usage is currently omitted. |
+| `/context [explain]` | Show user turns, the last model context size and tool schema sizes, or explain what entered the context. |
 | `/models [PROVIDER [SEARCH]]` | Open the interactive provider and model picker. Supply a provider to print its catalog, optionally filtered by search text. |
 | `/model [PROVIDER/MODEL-ID]` | Show or select the service-wide primary model. Previously configured model names also work. |
 | `/fork`, `/side QUESTION`, `/plan PROMPT`, `/goal TEXT` | Branch a transcript, ask a side question, research read-only and write a plan, or track a persistent objective. |
 | `/mode [manual\|accept-edits\|plan\|auto]`, Shift+Tab | Show or set the permission mode. Shift+Tab cycles manual → accept edits → plan → auto. See [Permission modes](#permission-modes). |
 | `y`, `a`, `s`, `n` | Answer an approval card: yes; yes and switch to the mode that allows this kind of action; skip only this action and continue with the rest of the request; or no, which stops the request. `/approve`, `/skip` and `/cancel` still work in scripts, and `novex skip SESSION --revision N` from another terminal. |
 | `/rename NAME`, `/archive`, `/export FILE` | Name or archive an idle session, or export its transcript to a new Markdown file on this client. |
-| `/quit` or `/exit` | Disconnect the terminal. Use `/end` to close the session itself. |
+| `/exit` | Disconnect the terminal. Use `/end` to close the session itself. |
+
+Every action has one name. A former second name, such as `/clear`, `/quit` or `/stats`, prints the name to use instead.
 
 Use `/tool NAME [JSON]` for a direct tool call. For ordinary text beginning with a slash, enter two leading slashes, as in `//draft`, to send `/draft` to the agent.
 
 At the interactive `>` prompt, type `/skills` to list the skill names loaded by the server. See [Skills](#skills).
 
 Type `/compact` after a turn finishes to shorten future model prompts. The model writes a markdown summary of the earlier conversation (goal, key facts and decisions, files and changes, open tasks, preferences), which replaces those messages in future prompts. If that call fails, bounded excerpts of up to eight recent exchanges are kept instead. The full transcript stays in the journal for replay. Pending approvals retain their original arguments and revision. A short conversation can already be compact enough. The commands are also available as `novex skills` and `novex compact SESSION_ID --revision REVISION`.
+
+### Use Novex in your editor (Zed, JetBrains, Neovim)
+
+Editors that support the [Agent Client Protocol](https://agentclientprotocol.com) can run Novex in their agent panel. You chat beside your code, proposed edits open as diffs with the editor's own Allow and Reject buttons, and the mode switch and the service's `/` commands appear in the editor's menus. The editor starts `novex acp` itself; you only add it once to the editor's settings.
+
+Zed, in `settings.json`:
+
+```json
+"agent_servers": {
+  "Novex": { "command": "novex", "args": ["acp"] }
+}
+```
+
+JetBrains IDEs and Neovim plugins (CodeCompanion, avante) take the same command and arguments in their ACP agent settings. If `novex` is not on the editor's `PATH`, give the full path, for example `C:\Users\you\.local\bin\novex.exe` (in JSON, double each backslash).
+
+It is the same Novex: sessions started in the editor appear in `novex list`, the terminal and the web workspace, and approvals, permission modes, checkpoints and the Docker test check behave as in the terminal. The editor's open folder is shared with the session when the service runs on this computer. Each permission prompt offers **Allow**, **Skip this one**, **No, stop the task**, and **Allow and switch to accept-edits (or auto) mode** only where that mode would approve the call. Closing the prompt or an answer Novex does not recognize counts as no. If the session changed before you answered, Novex shows the current proposal instead of approving the old one.
+
+You can paste images (up to four PNG, JPEG or WebP images of 2 MiB each) and add files or selections to a message; their text is sent with it. The model sees the images for that request only, and a model that cannot see images says so. A message, files included, can be up to 32,000 characters; refer to larger files with `@path`.
+
+When you link a file with `@` and the editor offers file access (Zed does), Novex reads the file from the editor, so the model sees your unsaved changes. Only files inside the shared folder are read this way, at most five per message and 20,000 characters together; larger ones are left for the model to read from disk. While helpers work, the editor's plan panel lists each one with what it is doing (`Helper 1 · tests: … — Read tests/test_app.py`) and ticks it off when it finishes. Editors that show a context meter get the session's context use and cost, and the chat takes the session's name.
+
+Not supported yet: MCP servers configured in the editor (connect them with `novex mcp add`; Novex runs only tools the operator approved), and writing files or running commands through the editor, so that checkpoints, `/rewind` and the sandbox check keep working. VS Code has no built-in ACP support; the community "ACP Client" extension can start `novex acp` the same way.
 
 ## Connect your model and external tools
 
@@ -282,7 +336,27 @@ uv run novex show $s.id
 uv run novex events $s.id --after 0
 ```
 
-Add an entry under `servers` for each trusted MCP server and grant individual tools. The registry has no fixed tool count. Each model still has a context window and may cap the number of tool schemas accepted per request.
+**Connect a remote MCP server with one command.** This works the same however Novex was installed; only the first word changes:
+
+| Installed with | Command |
+|---|---|
+| The installer, `uv tool` or `pipx` | `novex mcp add work https://example.com/mcp` |
+| npm or npx | `npx novex mcp add work https://example.com/mcp` |
+| This source folder | `uv run novex mcp add work https://example.com/mcp` |
+
+Novex starts the local service if needed and asks for the server's token without showing it. Press Enter if the server needs none. It then connects, lists every tool the server offers and asks which ones to allow. Tools the server marks read-only run without asking; every other tool asks for approval first. The server is saved to the profile and its tools are available at once, with no restart.
+
+| Command | What it does |
+|---|---|
+| `novex mcp` | List servers, their token status and allowed tools. `/mcp` shows the same inside the terminal. |
+| `novex mcp tools NAME` | List one server's allowed tools and their policies. |
+| `novex mcp allow NAME` | Choose the allowed tools again, for example after the server adds new ones. |
+| `novex mcp test NAME` | Connect with the saved settings and report which allowed tools are still offered. |
+| `novex mcp remove NAME` | Remove the server and its saved token. |
+
+For scripts, pass `--allow all` or `--allow list_events,create_event`, `--read TOOLS` or `--confirm TOOLS`, and `--token-stdin` to read the token from standard input. `--token-env VAR` uses a variable already set on the service instead of a saved token. Saved tokens are stored like provider keys: protected by Windows on Windows and owner-only elsewhere. They are bound to the server's name, URL and credential variable and are never shown again. The service operator alone can change servers. A service running as several replicas refuses changes; edit each replica's profile and restart it. Local command servers, such as the test browser, are still edited in the profile file.
+
+You can also add an entry under `servers` by hand for each trusted MCP server and grant individual tools. The registry has no fixed tool count. Each model still has a context window and may cap the number of tool schemas accepted per request.
 
 The tool name exposed to the model is `server__tool`. For a direct call, enter `/tool work__list_calendars {}` in the TUI, replacing the example arguments with the schema returned by your connector. Approval applies to the exact pending arguments and revision. A correction supersedes a pending proposal. If a confirmed write loses its response, the harness records an uncertain outcome for reconciliation at the provider.
 
@@ -442,6 +516,8 @@ Checks run from `/work`, a copy of the folder. The example profile also installs
 
 Type `/verify` to request each configured check. Novex uses a disposable Docker copy and refuses to fall back to your host shell if Docker is unavailable.
 
+**Novex tests what it changes.** With a `verify` block, the agent is told to check its edits before it answers. It runs the tests closest to the change first, then the full check, and adds a test when the project already has tests near the changed code. If a turn edited files and nothing tested them, Novex queues one final check (`test` when configured) before the answer. That check is labelled "final check of this turn's changes". It follows your permission mode: in manual mode you approve or skip it, and in accept-edits or auto mode it runs on its own. A skipped or failed check is not proposed again for the same changes, and declined or failed edits trigger nothing. To leave testing to `/verify`, add `"after_edits": false` to the `verify` block.
+
 | Request | When Novex asks |
 | --- | --- |
 | Custom command, candidate files or edits, enabled container networking, or a profile with image setup | Every time, including auto mode |
@@ -552,7 +628,7 @@ The shared index searches the current private wiki, the optional team wiki in `<
 | `/wiki learn` | Ask for a private, source-backed knowledge draft for review. |
 | `/wiki promote architecture/tracing.md` | Review a copy for every project. Only a page with matching evidence can be promoted. Existing global pages are preserved. |
 | `/wiki read @global/architecture/tracing.md` | Open the shared copy explicitly. |
-| `/context explain`, `/usage` | Inspect matched skills, wiki candidates, recent reads, tool schema size and provider-reported usage. |
+| `/context explain`, `/cost` | Inspect matched skills, wiki candidates, recent reads and tool schema size, or provider-reported usage. |
 
 After a successful repository check Novex prompts the model to propose reusable findings when warranted. A proposed save requires checkout editing and individual review, including in auto mode. Use `/approve` or `/skip`. The proposal lists the page, Markdown and relative source files. Inspect the contents for sensitive information. Secret pattern checks are best effort. An approved page includes the review time and source hashes. Replacing an existing page requires its version from `wiki__read`. A version or source mismatch refuses the save. Ordinary checkout edits to `.novex` also require review. Automatic suggestions and `/wiki learn` depend on model behavior. Promotion asks separately even in auto mode. Review the entire body for private information. The global copy omits project evidence paths and keeps the source version. Later edits to the original do not change the global copy.
 
@@ -655,11 +731,22 @@ With `"delegation": true` in the profile, the model gets a `delegate_research` t
 | `delegation_tokens` | none | Tokens each helper may use, checked after each of its model calls |
 | `delegation_roles` | none | Named roles: `instructions`, up to 4 `skills` and an optional own `reads` limit |
 
-A helper that reaches its time or token limit stops reading and answers from what it has found; its row says which limit stopped it. The model gives each topic a role from `delegation_roles`, or names up to 3 installed skills directly. The role's instructions and the full text of its skills are loaded into that helper's instructions before it starts, so it follows them without having to call `skill__load`. A project's own `.novex/skills` are available to helpers in that project. Roles add instructions only; they never grant tools.
+A helper that reaches its time or token limit stops reading and answers from what it has found; its row says which limit stopped it. Like the main agent, a helper that calls a tool wrongly (an unknown tool, an argument the tool does not accept, or a read after its last one) is told what was wrong and tries again; nothing from that response runs, and the correction does not use up a read. Once a helper has been told its reads are used up, or after two corrections, it is offered no more tools and answers from what it already found, so its work is not lost. The model gives each topic a role from `delegation_roles`, or names up to 3 installed skills directly. The role's instructions and the full text of its skills are loaded into that helper's instructions before it starts, so it follows them without having to call `skill__load`. A project's own `.novex/skills` are available to helpers in that project. Roles add instructions only; they never grant tools.
 
 Each helper is a task in the session, with its topic, role, status (working, done, failed or cancelled), reads, tokens and time:
 
-- The terminal shows each helper's result under the delegation step, and `/subagents` lists the session's helpers.
+- While helpers run, the terminal shows a live panel above the status line, one row per helper, refreshed about once a second:
+
+  ```
+  ╭── Helpers · 2 of 3 working ──────────────────────────────────────────────────────────╮
+  │ ⠦ #1 security Audit the login f… [READ] …ation/api/server.py ▰▰▱▱ 2/4 · 12.4k · 18s  │
+  │ ⠏ #2          Survey the docs f… thinking…                   ▰▱▱▱ 1/4 · 5.3k · 9.6s  │
+  │ ✓ #3 tester   Find how each fin… done                        ▰▰▰▰ 4/4 · 21k · 31s    │
+  ╰──────────────────────────────────────────────────────────────────────────────────────╯
+  ```
+
+  Each helper keeps its own colour. A row shows its role and objective, what it is doing now (thinking, or the tool and the file, search or command it is working on), how many of its reads it has used, its tokens and its time. Finished helpers turn into ✓ or ✗; the panel closes when they are all done. The status bar also counts them (`2/3 helpers working`). Run `novex tui --demo` to see it without a service.
+- The terminal shows each helper's result under the delegation step. `/subagents` counts the session's helpers (working, done, failed) and lists each one, with what a working helper is doing now. The web workspace shows the same under the delegation step.
 - The web workspace shows them live under the **Task** step.
 - Helpers' model calls count in the session's tokens, cost and [budgets](#thinking-token-use-and-the-context-bar). When a budget is reached, every helper stops, and the session pauses before the next model call.
 - Cancelling the request stops every helper before its next step, and their rows say *cancelled*.
@@ -694,6 +781,23 @@ After the helper edits, Novex queues the requested `final_check` or the first av
 Direct `/tool delegate_research` requests keep the queue active across approvals and restarts. Skip declines one edit and continues. Cancel stops the remaining queue. A helper can make multiple tool calls in one response. Once it uses its last read, it can still share findings and propose edits within its remaining limits.
 
 The terminal and web workspace show how many changes each helper proposed. Helpers still run inside the one Novex service; running them on other computers is not available yet.
+
+## Turn bad answers into tests: `/case`
+
+When a request goes wrong, save it as a test case, so every later change to Novex (a new model, a lesson, an update) is checked against it:
+
+```text
+/rate bad verify
+/case save --uses repo__verify --contains "tests pass"
+```
+
+`/case save` keeps the latest request, a copy of the files it read or changed (as they were before its edits) and the checks: `--uses TOOL` (the answer must use this tool), `--avoids TOOL` (must not), `--contains TEXT` and `--excludes TEXT` (the final answer must or must not include it). A `verify` rating adds `--uses repo__verify` when the request edited files. Each option can be repeated, and saving the same request again replaces its case. At most 20 files of 256 KB (1 MB in all) are copied, and files that often hold secrets (`.env`, keys, credentials) never are. `/case` lists the saved cases with their last result and `/case remove ID` deletes one. Only the local operator can save cases, from the terminal, the web chat or an editor.
+
+```text
+novex cases run
+```
+
+replays every saved case with your current model and settings, each in a throwaway copy of its files in accept-edits mode (a command that needs approval ends that case), then prints which cases pass, which **broke** since their last run and which were **fixed**. It makes real model calls. `novex cases` lists the cases and `novex cases remove ID` deletes one. Cases stay in your Novex database; nothing is sent elsewhere.
 
 ## Measure changes with evaluations
 
@@ -775,7 +879,7 @@ A schedule sends a prompt at a set local time, as if you had typed it into a new
 | `mode` | The session's permission mode (default `manual`). Any action the mode doesn't grant waits for your approval in that session |
 | `prompt` | What to ask. Anything you can type works, including `/verify` |
 
-The service must be running at that time. Each run appears in the sidebar as a new session, and in Opik when it is enabled. A run missed by more than an hour (the PC was off) is skipped. Restarting the service during the hour doesn't start a second run, because each step uses a command ID made from the schedule name and time. `novex features` lists the configured schedules. To try a schedule's prompt now, use `novex exec "..."`.
+The service must be running at that time. Each run appears in the sidebar as a new session, and in Opik when it is enabled. A run missed by more than an hour (the PC was off) is skipped. Restarting the service during the hour doesn't start a second run, because each step uses a command ID made from the schedule name and time. `novex debug` lists the configured schedules. To try a schedule's prompt now, use `novex exec "..."`.
 
 ## Reuse the harness for another agent
 
@@ -859,7 +963,7 @@ Novex keeps three kinds of memory, modelled on how coding assistants work:
 | Short-term: the conversation | The session journal (SQLite or PostgreSQL). Every interface reads the same session. | Recent whole exchanges within the context budget. |
 | Compacted history | A model-written markdown summary in the session, mirrored to `~/.novex/sessions/<id>.md` at each compaction. | The summary, in place of the compacted messages. |
 | Project instructions | `AGENTS.md`, `NOVEX.md` and `CLAUDE.md` at the root of the shared folder. | Re-read from disk before every model call, so they survive compaction. Up to 12,000 characters. |
-| Saved preferences | Up to 16 per user in the database, managed with `/memories` or `/memory` HTTP endpoints. | Every prompt, for every session of that user. |
+| Saved preferences | Up to 16 per user in the database, managed with `/memory` in the terminal or the `/memory` HTTP endpoints. | Every prompt, for every session of that user. |
 
 Type `/memory` in the terminal, or open Session details in the web workspace, to see a session's summary, the instruction files in use, saved preferences and the memory file path. Deleting or expiring a session removes its memory file. Novex never writes memories on its own.
 

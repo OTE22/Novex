@@ -34,8 +34,9 @@ def test_edit_card_shows_removed_and_added_lines_without_color_off_a_terminal():
     renderer = Renderer(Stream("utf-8", tty=False))
     card = renderer.approval_card({"tool": "repo__edit", "arguments": {
         "path": "README.md", "old_text": "# Novex", "new_text": "# Novex\nCreated by OTE22"}})
-    assert "Edit README.md" in card and "- # Novex" in card and "+ Created by OTE22" in card
-    assert "\033[" not in card and "y yes" in card and "n no" in card
+    assert "Edit README.md" in card and "   1    1   # Novex" in card and "        2 + Created by OTE22" in card
+    assert "- # Novex" not in card and "relative to this change" in card
+    assert "\033[" not in card and "[y] yes" in card and "[n] no" in card
 
 
 def test_shell_card_names_where_the_command_runs():
@@ -62,10 +63,10 @@ def test_hostile_text_cannot_emit_terminal_controls():
 def test_cards_offer_a_mode_switch_only_when_one_applies_and_badges_name_the_mode():
     renderer = Renderer(io.StringIO(), "plain")
     edit = {"tool": "repo__edit", "arguments": {"path": "a.py", "old_text": "a", "new_text": "b"}}
-    assert "a yes, and accept edits from now on" in renderer.approval_card(edit, "accept-edits")
-    assert "a yes, and switch to auto mode" in renderer.approval_card(edit, "auto")
+    assert "[a] yes, and accept edits from now on" in renderer.approval_card(edit, "accept-edits")
+    assert "[a] yes, and switch to auto mode" in renderer.approval_card(edit, "auto")
     plain = renderer.approval_card(edit)
-    assert " a " not in plain.splitlines()[-1] and "/approve" not in plain
+    assert "[a]" not in plain.splitlines()[-1] and "/approve" not in plain
     assert renderer.mode_badge("manual") == ""
     assert "auto mode on" in renderer.mode_badge("auto") and "plan mode on" in renderer.mode_badge("plan")
     assert "accept edits on" in renderer.mode_badge("accept-edits")
@@ -120,11 +121,32 @@ def test_a_finished_delegation_lists_each_helper_and_subagents_shows_their_rows(
     assert line == "1. done · security · audit login · 3 reads · 1,200 tokens · 12.3s · stopped at its time limit"
 
 
+def test_the_status_bar_counts_working_helpers_and_subagents_sums_them_up():
+    from voice_agent.presentation.cli.inspection import helper_summary
+    plain = Renderer(Stream("utf-8", tty=False))
+    helpers = {"old/1": {"call": "old", "index": 1, "status": "done"},
+               "c2/1": {"call": "c2", "index": 1, "status": "working"},
+               "c2/2": {"call": "c2", "index": 2, "status": "done"},
+               "c2/3": {"call": "c2", "index": 3, "status": "working"}}
+    state = {"context": {"used": 0.1}, "usage": {}, "helpers": helpers}
+    # Only the latest delegation counts: two of its three helpers are still working.
+    assert "2/3 helpers working" in plain.footer(state, {"model": "m"})
+    finished = {key: {**row, "status": "done"} for key, row in helpers.items()}
+    assert "helper" not in plain.footer({**state, "helpers": finished}, {"model": "m"})
+    assert "helper" not in plain.footer({"context": {}, "usage": {}}, {"model": "m"})
+    rows = [*helpers.values(), {"call": "c2", "index": 4, "status": "failed"}]
+    assert helper_summary(rows) == "5 helpers in this session: 2 working, 2 done, 1 failed"
+    from voice_agent.presentation.cli.inspection import helper_line
+    line = helper_line({"index": 2, "status": "working", "objective": "survey", "reads": 1, "limit": 4,
+                        "doing": {"tool": "repo__read", "target": "docs/learning.md"}})
+    assert line == "2. working · survey · 1/4 reads · now: repo__read docs/learning.md"
+
+
 def test_a_helper_proposal_card_names_its_helper_and_offers_skip():
     renderer = Renderer(Stream("utf-8", tty=False))
     card = renderer.approval_card({"tool": "repo__edit", "proposed_by": "helper 2 (frontend)", "arguments": {
         "path": "web/app.js", "old_text": "'Old'", "new_text": "'New'"}})
-    assert "Proposed by helper 2 (frontend)" in card and "s skip this one" in card and "n no" in card
+    assert "Proposed by helper 2 (frontend)" in card and "[s] skip this one" in card and "[n] no" in card
 
 
 def test_docker_card_explains_network_and_resolved_command():

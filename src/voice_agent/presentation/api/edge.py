@@ -1,5 +1,7 @@
 """The service's internet edge: accepted hosts, remote-request marking, hidden API docs, security headers,
-per-client limits on failed sign-ins and a size limit on remote request bodies."""
+per-client limits on failed sign-ins and a size limit on remote request bodies (larger for signed-in chat
+messages, which may carry images)."""
+import re
 from time import monotonic
 
 from voice_agent.config import LOOPBACK_HOSTS
@@ -14,6 +16,9 @@ PAGE_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-
 
 # Remote API requests carry short JSON; audio uses the WebSocket. Anything larger is refused.
 REMOTE_BODY_BYTES = 1024 * 1024
+# A chat message may carry four 2 MiB images, base64-encoded, so a signed-in turn gets more room.
+TURN_BODY_BYTES = 12 * 1024 * 1024
+TURN_PATH = re.compile(r"/sessions/[^/]+/turns")
 SESSION_COOKIE = b"novex_session="
 
 
@@ -112,13 +117,15 @@ class EdgeGuard:
         attempted = (b"authorization" in headers or SESSION_COOKIE in headers.get(b"cookie", b"")
                      or path == "/auth/login")
         if remote:
+            limit = (TURN_BODY_BYTES if attempted and scope.get("method") == "POST" and TURN_PATH.fullmatch(path)
+                     else REMOTE_BODY_BYTES)
             try:
                 declared = int(headers.get(b"content-length", b"0"))
             except ValueError:
                 return await self._plain(send, 400, b"Invalid Content-Length.")
-            if declared > REMOTE_BODY_BYTES:
+            if declared > limit:
                 return await self._plain(send, 413, b"Request body too large.")
-            receive = self._bounded(receive)
+            receive = self._bounded(receive, limit)
 
         async def guarded(message):
             if message["type"] == "http.response.start":
@@ -140,7 +147,7 @@ class EdgeGuard:
         await self.app(scope, receive, guarded)
 
     @staticmethod
-    def _bounded(receive):
+    def _bounded(receive, limit):
         """Stop reading a chunked body past the limit; the app then sees the client as disconnected."""
         seen = 0
 
@@ -149,7 +156,7 @@ class EdgeGuard:
             message = await receive()
             if message["type"] == "http.request":
                 seen += len(message.get("body", b""))
-                if seen > REMOTE_BODY_BYTES:
+                if seen > limit:
                     return {"type": "http.disconnect"}
             return message
         return bounded

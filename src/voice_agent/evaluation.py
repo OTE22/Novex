@@ -69,7 +69,7 @@ def validate_cases(cases, sandbox_check, live=False, base=Path(".")):
         name = case["id"]
         if "tools" not in case and "tools_include" not in case:
             raise ValueError(f"{name}: give tools (the exact calls) or tools_include (calls that must appear).")
-        for field in ("tools", "tools_include", "contains", "excludes", "events"):
+        for field in ("tools", "tools_include", "tools_exclude", "contains", "excludes", "events"):
             if field in case and not strings(case[field]):
                 raise ValueError(f"{name}: {field} must be a list of strings.")
         status = case.get("status", "done")
@@ -406,6 +406,8 @@ def run_case(case, harness, base, start, check_image=None):
         checks["tools"] = calls == case["tools"]
     if "tools_include" in case:
         checks["tools_include"] = set(case["tools_include"]) <= set(calls)
+    if "tools_exclude" in case:
+        checks["tools_exclude"] = not set(case["tools_exclude"]) & set(calls)
     message = (state.get("message") or "").casefold()
     if "contains" in case:
         checks["contains"] = all(term.casefold() in message for term in case["contains"])

@@ -10,6 +10,8 @@ NOTE = ("Screenshots returned by your tools during this request, newest last. Lo
         "the page actually shows: overlapping or cut-off elements, wrong colours or contrast, broken layout, "
         "missing images or text that the snapshot does not reveal.")
 OMITTED = "[Screenshots were taken, but this model cannot view images. Rely on the text snapshot.]"
+ATTACHED = "Images the user attached to this request, in the order given."
+ATTACHED_OMITTED = ("[The user attached images, but this model cannot view them. Say so, and ask the user to describe them or to choose a model that can see images.]")
 
 
 def request_images(history):
@@ -49,6 +51,20 @@ def screenshot_message(history, load):
     return {"role": "user", "content": [{"type": "text", "text": NOTE}, *parts]}
 
 
+def attached_message(state, load):
+    """A user message carrying the images attached to the current request, or None."""
+    parts = []
+    for image in state.get("turn_images") or []:
+        try:
+            name, encoded = load(image["id"])
+        except Exception:
+            continue
+        media = MEDIA_TYPES.get(name.rsplit(".", 1)[-1].lower())
+        if media and isinstance(encoded, str):
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{media};base64,{encoded}"}})
+    return {"role": "user", "content": [{"type": "text", "text": ATTACHED}, *parts]} if parts else None
+
+
 def has_images(messages):
     return any(isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"]
                                                           if isinstance(p, dict)) for m in messages)
@@ -62,7 +78,7 @@ def without_images(messages):
         if isinstance(content, list):
             texts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
             if any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
-                texts = [OMITTED]
+                texts = [ATTACHED_OMITTED if texts[:1] == [ATTACHED] else OMITTED]
             message = {**message, "content": "\n".join(t for t in texts if t)}
         plain.append(message)
     return plain

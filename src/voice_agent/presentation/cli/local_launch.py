@@ -36,7 +36,7 @@ def public_url(root):
 
 
 def open_in_browser(request, base, session=None, launch=True, public=None):
-    """Open the web workspace signed in through a two-minute, single-use link; never put the token in a URL.
+    """Open the web workspace signed in through a five-minute, single-use link; never put the token in a URL.
 
     The link is minted by the service at ``base``; with a public origin it opens there instead, so a phone or
     another computer reaches the same service through the operator's domain.
@@ -72,7 +72,10 @@ def show_link(url, opened, public, qr=False):
         if not public:
             lines.append("Your phone cannot open 127.0.0.1. Set VOICE_AGENT_PUBLIC_URL to your HTTPS address first; "
                          "see the README section 'Open Novex at your own domain'.")
-    lines.append(f"Open this link within two minutes (it works once):\n{url}")
+    lines.append(f"Open this link within five minutes (it works once):\n{url}")
+    if qr and public:
+        lines.append("To approve actions from the phone, open Workspace connection there and switch on "
+                     "'Notify me on this device'.")
     return "\n".join(lines)
 
 

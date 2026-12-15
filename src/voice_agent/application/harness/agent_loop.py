@@ -18,7 +18,7 @@ from voice_agent.application.harness.compaction import (AUTO_COMPACT_AT, DEFAULT
                                                         compaction_span, context_messages, summary_request,
                                                          context_gauge, effective_budget)
 from voice_agent.application.harness.live_progress import LiveProgress
-from voice_agent.application.harness import learning
+from voice_agent.application.harness import cases, learning
 from voice_agent.application.helper_tasks import record_finding, track_helper
 from voice_agent.application.harness.subagent_manager import default_check, verify_checks
 from voice_agent.application.usage import budget_stop, record_call
@@ -27,33 +27,24 @@ from voice_agent.application.harness.knowledge import INSPECT, bounded_result, i
 from voice_agent.application.harness.retrieval import (SEARCH, add_guidance, matching_tools, objective,
                                                        remember_read, schema_size, shortlist, wiki_request)
 from voice_agent.application.harness.permission_gate import check_revision
-from voice_agent.application.harness.permission_modes import standing_approval, upgrade_mode
-from voice_agent.application.harness.tool_executor import repair_arguments, resolve_tool, validate_call
+from voice_agent.application.harness.hooks import HookBus, Verdict
+from voice_agent.application.harness.permission_rules import PermissionRules, review
+from voice_agent.application.tracing import NoTracer
+from voice_agent.application.harness.permission_modes import upgrade_mode
+from voice_agent.application.harness.tool_executor import correction, repair_arguments, resolve_tool, validate_call
 from voice_agent.application.use_cases.start_session import start_session
 from voice_agent.application.use_cases.process_turn import process_turn
 from voice_agent.application.use_cases.approve_action import decide_action
 from voice_agent.application.use_cases.end_session import end_session
 from voice_agent.application.use_cases.manage_session import manage_session
 from voice_agent.domain.entities.agent_task import DEFAULT_TOOL_STEPS, consume_step
-from voice_agent.application.tool_activity import incomplete_answer, repeated_repository_reads, turn_tool_results
+from voice_agent.application.tool_activity import (incomplete_answer, repeated_repository_reads, turn_tool_results,
+                                                   untested_changes)
 from voice_agent.domain.value_objects.tool_call import ToolCall
 from voice_agent.domain.value_objects.tool_result import record_result
 from voice_agent.application.ports import LanguageModel, ToolRegistry
-from voice_agent.application.vision import screenshot_message
+from voice_agent.application.vision import attached_message, screenshot_message
 from voice_agent.domain import Conflict
-
-
-def correction(tools, name, exc):
-    """Explain a rejected model proposal with the tool's accepted arguments."""
-    note = " No call from that response ran. Send corrected calls."
-    tool = tools.get(name)
-    if tool is None:
-        return f"Unknown tool {name}. Available tools: {', '.join(sorted(tools))[:1500]}.{note}"
-    schema = tool.schema if isinstance(tool.schema, dict) else {}
-    allowed = ", ".join(schema.get("properties") or {}) or "none"
-    required = ", ".join(schema.get("required") or []) or "none"
-    reason = str(exc) if "arguments" in str(exc) else "Tool arguments must be a JSON object."
-    return f"{reason} Allowed arguments: {allowed}. Required: {required}.{note}"
 
 
 def failure_types(exc):
@@ -64,7 +55,17 @@ def failure_types(exc):
 
 
 WIKI_WRITES = {"wiki__propose", "wiki__promote"}
+TURN_ENDS = {"done", "failed", "uncertain", "cancelled"}
 EDIT_CHECKPOINTS = {"repo__write", "repo__edit"} | WIKI_WRITES
+
+
+TEST_CHANGES = (
+    "\nTest what you change. After editing files, and before your final answer, check the change with "
+    "repo__verify: first the tests closest to the change (pass a command that runs only the affected test file "
+    "or test), then the full configured check. If no test covers the changed code and the project already has "
+    "tests nearby, add one in the same style; do not add tests to a project that has none. If a check fails, "
+    "fix the cause and check again. Report what passed, what failed and anything you could not check.")
+CHANGE_CHECK = "final check of this turn's changes"
 
 
 def verify_request(text):
@@ -122,7 +123,28 @@ class AgentHarness:
         self.tool_limit = 24
         self.knowledge = None
         self.learning_test = None
+        # Integrations the composition root (bootstrap) attaches; None or the default when absent.
+        self.worker_slots = 4  # concurrent dispatch slots of the local worker
+        self.agent_config = None  # the validated AgentConfig this harness was built from
+        self.release = {}  # release_versions(config): code, prompt and tool versions recorded with traces
+        self.scheduler = None  # Scheduler running the profile's scheduled prompts
+        self.mcp_setup = None  # MCPSetup: add, test and remove MCP servers from the service
+        self.case_runner = None  # CaseRunner replaying the operator's saved test cases
+        self.push_folder = None  # folder of the Web Push signing key; None turns phone notifications off
+        self.push_delay = 20  # seconds an approval waits before phones are woken
+        self.hooks = HookBus()  # lifecycle hooks: tool.before/after, turn, session, compaction, helpers
+        self.permissions = PermissionRules()  # deny, ask and allow rules evaluated around the permission mode
+        self.tracer = NoTracer()  # OpenTelemetry GenAI spans for turns, model calls and tool runs
+        self.project_settings = None  # folder -> a trusted project's .novex/settings.json, or None
+        self.disabled_modes = frozenset()  # permission modes nobody may use (managed settings)
         self._learning_lock = Lock()
+        self._sealed = True
+
+    def __setattr__(self, name, value):
+        # Every dependency is declared above, so a misspelled or undeclared integration fails at startup.
+        if getattr(self, "_sealed", False) and name not in self.__dict__ and not hasattr(type(self), name):
+            raise AttributeError(f"AgentHarness has no dependency named {name!r}; declare it in __init__.")
+        object.__setattr__(self, name, value)
 
     def _session_registry(self, owner, state):
         bind = getattr(self.registry, "for_session", None)
@@ -224,6 +246,8 @@ class AgentHarness:
         span = compaction_span(state, keep_current)
         if self.model is None or span is None or budget_stop(state, self.budget):
             return None
+        if self.hooks:
+            self.hooks.emit("compaction.before", self.hook_payload(state, automatic=keep_current))
         selector, info = self._model_facts()
         started = monotonic()
         started_ns = time_ns()
@@ -288,7 +312,11 @@ class AgentHarness:
             logging.getLogger(__name__).warning("Session memory file not written (%s).", type(exc).__name__)
 
     def start(self, owner, timezone_name, key, *, remote=False):
-        return start_session(self.store, owner, timezone_name, key, None if remote else self._default_share(owner))
+        fresh = bool(self.hooks) and not self.store.received(owner, key)
+        state = start_session(self.store, owner, timezone_name, key, None if remote else self._default_share(owner))
+        if fresh:
+            self.hooks.emit("session.start", self.hook_payload(state))
+        return state
 
     def _default_share(self, owner):
         """The configured workspace folder for a new operator session, or None when unset or unavailable."""
@@ -314,12 +342,27 @@ class AgentHarness:
             return text
         return None
 
-    def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False, account_rating=False):
+    def submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False, account_rating=False,
+               images=None):
+        """Accept one typed message (see _submit); a newly queued model turn fires the turn.start hooks once."""
+        fresh = bool(self.hooks) and not self.store.received(owner, key)
+        state = self._submit(owner, sid, text, revision, key, remote, linked_sender=linked_sender,
+                             account_rating=account_rating, images=images)
+        if fresh and isinstance(state, dict) and state.get("status") == "queued" and "history" in state:
+            self.hooks.emit("turn.start", self.hook_payload(state, text_characters=len(text)))
+        return state
+
+    def _submit(self, owner, sid, text, revision, key, remote=False, *, linked_sender=False, account_rating=False,
+                images=None):
         """Route typed commands for learning and checkout selection separately from model turns.
 
         A typed request in an operator session without a grant (one created before workspace_folder was set,
         and not cleared with /repo --clear) adopts the default folder. Speech and webhook turns never do."""
         parts = text.split(maxsplit=1)
+        if images and (text.startswith("/") or self.share_request(text) is not None):
+            raise ValueError("Attach images to a message, not to a command.")
+        if parts and parts[0] == cases.COMMAND:
+            return cases.execute(self, owner, sid, text, revision, key, remote)
         if parts and parts[0] in learning.COMMANDS:
             if parts[0] == "/learn" and len(parts) > 1 and parts[1].startswith("test "):
                 with self._learning_lock:
@@ -335,10 +378,14 @@ class AgentHarness:
         text = knowledge_request(wiki_request(verify_request(text)))
         selection = None if remote else self._default_share(owner)
         adopt = (selection, f"Shared {selection['kind']} for {self._access()}: {selection['name']}.") if selection else None
-        return process_turn(self.store, owner, sid, text, revision, key, adopt, remote)
+        return process_turn(self.store, owner, sid, text, revision, key, adopt, remote, images)
 
     def end(self, owner, sid, revision, key):
-        return end_session(self.store, owner, sid, revision, key)
+        fresh = bool(self.hooks) and not self.store.received(owner, key)
+        state = end_session(self.store, owner, sid, revision, key)
+        if fresh and isinstance(state, dict) and "id" in state:
+            self.hooks.emit("session.end", self.hook_payload(state))
+        return state
 
     def get(self, owner, sid):
         return self.store.get(owner, sid)
@@ -347,6 +394,8 @@ class AgentHarness:
         return [s for s in self.store.sessions(owner) if bool(s.get("archived")) == archived]
 
     def manage(self, owner, sid, action, value, revision, key):
+        if action == "mode" and value in self.disabled_modes:
+            raise ValueError(f"The {value} permission mode is turned off in this Novex's settings.")
         result = manage_session(self.store, owner, sid, action, value, revision, key)
         if action == "delete":
             self.forget_memory([sid])
@@ -501,7 +550,7 @@ class AgentHarness:
                 state["history"].append({"role": "assistant", "content": answer})
                 state.update(status="done", message=answer, budget_paused=True)
                 return "budget_reached", None
-            count = len(tools)
+            count, every = len(tools), tools
             tools = shortlist(tools, objective(state), state.get("discovered_tools", ()), self.tool_limit)
             schema_chars = schema_size(tools)
             messages = build_messages(state, owner, self.store, self._skills_view(owner, state), self.name,
@@ -517,6 +566,8 @@ class AgentHarness:
                         "repo__write, repo__edit and repo__shell change the user's real files. Depending on the "
                         f"permission mode ({state.get('approval_mode', 'manual')}) the user may review each one, "
                         "so propose focused changes and verify them. Worker tools use a separate sandbox.")
+                    if self._tests_changes(every):
+                        messages[0]["content"] += TEST_CHANGES
                 elif selection:
                     messages[0]["content"] += (f"\nThe user shared a {selection['kind']} for reading. "
                         "Use the available repo tools with relative paths, starting at '.'. Worker tools use a separate sandbox.")
@@ -569,9 +620,10 @@ class AgentHarness:
                                       tool_result_characters=sum(len(m["content"]) for m in messages if m["role"] == "tool"))
             if self.vision != "off":
                 # Screenshots ride along with this call only; they are not counted in the context gauge or kept.
-                shown = screenshot_message(state["history"], partial(self.store.artifact, owner, state["id"]))
-                if shown:
-                    messages.insert(len(messages) - 1 if finalizing else len(messages), shown)
+                load = partial(self.store.artifact, owner, state["id"])
+                for shown in (attached_message(state, load), screenshot_message(state["history"], load)):
+                    if shown:
+                        messages.insert(len(messages) - 1 if finalizing else len(messages), shown)
             progress = {"on_progress": lambda event: self.live.feed(owner, state["id"], event)} if self.streams_progress else {}
             self.live.start(owner, state["id"], state["steps"])
             started = monotonic()
@@ -586,6 +638,8 @@ class AgentHarness:
             except Exception as exc:
                 if self.exporter and not isinstance(exc, Conflict):
                     self.exporter.model_call(state, started_ns, {"model": selector}, None, messages, exc)
+                self.tracer.record("chat", selector or "", started_ns, error=exc,
+                                   **{"gen_ai.request.model": selector, "gen_ai.conversation.id": state["id"]})
                 raise
             finally:
                 self.live.finish(owner, state["id"])
@@ -593,6 +647,10 @@ class AgentHarness:
             served_info = info if served == selector else self._model_facts(served)[1]
             thinking_ms = self.live.get(owner, state["id"]).get("thinking_ms", 0)
             call = record_call(state, reply, served, served_info, (monotonic() - started) * 1000, thinking_ms)
+            self.tracer.record("chat", served or "", started_ns, **{
+                "gen_ai.request.model": selector, "gen_ai.response.model": served,
+                "gen_ai.conversation.id": state["id"], "gen_ai.usage.input_tokens": call.get("input"),
+                "gen_ai.usage.output_tokens": call.get("output"), "novex.tool_calls": len(reply.get("tool_calls") or [])})
             if isinstance(reply.get("routing"), dict):
                 call["routing"] = reply["routing"]
                 state["last_routing"] = reply["routing"]
@@ -603,6 +661,11 @@ class AgentHarness:
             state.pop("budget_paused", None)
             calls = reply.get("tool_calls") or []
             answer = reply.get("content")
+            if not finalizing and not calls and isinstance(answer, str) and answer.strip():
+                if check := self._change_check(state, every):
+                    # Like Codex, the agent does not finish on untested edits: the check runs first (subject to
+                    # the permission mode) and the model answers again with its result.
+                    return self._request(state, check, None)
             if finalizing or (not calls and isinstance(answer, str) and answer.strip()):
                 if calls or not isinstance(answer, str) or not answer.strip():
                     if not calls and not state.get("finalize_reason"):
@@ -648,6 +711,25 @@ class AgentHarness:
             proposal = proposals[0]
             if len(proposals) > 1:
                 state["tool_batch"] = {"remaining": proposals[1:], "history_index": len(state["history"])}
+        return self._request(state, proposal, continuation)
+
+    def _tests_changes(self, tools):
+        """Whether this session tests its own edits: a sandbox check exists and the profile keeps after_edits on."""
+        verifier = getattr(self.chat_files, "verifier", None)
+        return bool(verify_checks(tools)) and bool(getattr(getattr(verifier, "config", None), "after_edits", False))
+
+    def _change_check(self, state, tools):
+        """The sandbox check to run before the answer when this turn's edits are untested, else None."""
+        if not self._tests_changes(tools) or not untested_changes(state["history"]):
+            return None
+        if state["steps"] >= self.max_tool_steps:
+            return None
+        check = self._propose(tools, "repo__verify", {"check": default_check(verify_checks(tools))})
+        check["proposed_by"] = CHANGE_CHECK
+        return check
+
+    def _request(self, state, proposal, continuation):
+        """Prepare a proposal's review details, apply any standing approval and queue it."""
         if proposal["identity"].startswith("compiled-v1:") and proposal["policy"] == "confirm":
             proposal["knowledge_review"] = self.knowledge.prepare(state, proposal)
         if (proposal["tool"] in WIKI_WRITES and proposal["identity"].startswith("wiki-v2:")
@@ -658,19 +740,71 @@ class AgentHarness:
             files = self.chat_files(None, state["shared_path"])
             proposal["file_version"] = files.edit_version(proposal["arguments"]["path"])
         consume_step(state, self.max_tool_steps)
+        # One fixed order for every call: hooks, deny rules, ask rules, the mode, allow rules, then a person.
+        verdict = self.hooks.decide(self.hook_payload(state, proposal)) if self.hooks else Verdict()
+        outcome = review(self.effective_mode(state), proposal, self.rules_for(state), verdict, self.auto_tools)
+        if outcome.decision == "deny":
+            # Like an invalid call, a refused one goes back to the model with the reason; nothing runs.
+            record_result(state, proposal, {"error": outcome.reason, "blocked_by": outcome.source})
+            if not state.get("tool_batch", {}).get("remaining"):
+                state.pop("tool_batch", None)
+            done = state["direct"] and not state.get("tool_batch")
+            state.update(status="done" if done else "queued", pending=None, message=outcome.reason)
+            return "tool_denied", continuation
+        granted = outcome.grant
         # The policy stays "confirm" when a mode grants the call, so recovery and failure handling still
         # treat its outcome as an external effect.
-        granted = standing_approval(state, proposal, self.auto_tools)
         if granted and granted != "read":
             proposal["approval"] = granted
-        elif not granted and (upgrade := upgrade_mode(state, proposal, self.auto_tools)):
+        elif outcome.reason:
+            # An ask rule or hook: shown on the approval card, and no mode upgrade would skip it.
+            proposal["review_reason"] = outcome.reason
+        elif not granted and (upgrade := upgrade_mode(state, proposal, self.auto_tools)) \
+                and upgrade not in self.disabled_modes:
             # A display hint for clients offering "allow and stop asking"; approval still needs a person.
             proposal["upgrade"] = upgrade
         state["pending"] = proposal
         state["status"] = "approved" if granted else "awaiting_approval"
         state["message"] = ("Reading from external tool." if granted == "read" else
+                            "Approved by a permission rule." if granted == "rule" else
+                            "Approved by a hook." if granted == "hook" else
                             f"Approved by {granted} mode." if granted else "Review tool and arguments.")
+        if not granted and self.hooks:
+            self.hooks.emit("approval.requested", self.hook_payload(state, proposal))
         return "tool_requested", continuation
+
+    def rules_for(self, state):
+        """The permission rules for this session: the service's, plus a trusted shared project's own."""
+        selection = state.get("shared_path")
+        if self.project_settings and selection and selection.get("kind") == "folder":
+            project = self.project_settings(selection["path"])
+            if project and project.get("permissions"):
+                return self.permissions.with_project(project["permissions"])
+        return self.permissions
+
+    def effective_mode(self, state):
+        """The session as the permission checks see it: a mode turned off by settings counts as manual."""
+        if state.get("approval_mode") in self.disabled_modes:
+            return {**state, "approval_mode": "manual"}
+        return state
+
+    def still_granted(self, state, call):
+        """Whether a standing grant (mode, rule or hook) still holds when its call is dispatched."""
+        verdict = Verdict("allow", source="earlier hook") if call.get("approval") == "hook" else Verdict()
+        outcome = review(self.effective_mode(state), call, self.rules_for(state), verdict, self.auto_tools)
+        return outcome.decision == "grant" and outcome.grant != "read"
+
+    @staticmethod
+    def hook_payload(state, proposal=None, **extra):
+        """What hooks see: ids, mode and the call as shown on its approval card; never secrets or results."""
+        payload = {"session": state["id"], "turn": state.get("turn_started_ns"),
+                   "mode": "plan" if state.get("plan_mode") else state.get("approval_mode", "manual"),
+                   "remote": bool(state.get("remote_turn")), "folder": (state.get("shared_path") or {}).get("path")}
+        if proposal:
+            payload.update(tool=proposal["tool"], call_id=proposal["id"], arguments=proposal.get("arguments"),
+                           boundary=proposal.get("boundary"), policy=proposal.get("policy"),
+                           proposed_by=proposal.get("proposed_by"))
+        return {**payload, **extra}
 
     def _model_facts(self, selector=None):
         """The selector and cached catalog facts of the model that will answer, when the adapter exposes them."""
@@ -767,6 +901,13 @@ class AgentHarness:
         return proposal
 
     def dispatch_one(self, job=None, *, lease=None):
+        """Run one step of one session: a model call or an approved tool call (see _dispatch_one)."""
+        if not self.tracer.enabled:
+            return self._dispatch_one(job, lease=lease)
+        with self.tracer.span("agent", self.name, **{"gen_ai.agent.name": self.name}) as span:
+            return self._dispatch_one(job, lease=lease, span_out=span)
+
+    def _dispatch_one(self, job=None, *, lease=None, span_out=None):
         if getattr(self.store, "fenced", False) and not lease:
             raise RuntimeError("Claim a session step before dispatch.")
         if job is None:
@@ -781,6 +922,9 @@ class AgentHarness:
                 return False
         if state["status"] not in {"queued", "approved"}:
             return False
+        if span_out is not None:
+            span_out.set(**{"gen_ai.conversation.id": state["id"], "novex.step": state["status"]})
+        tool_started_ns = None
         expected = state["sequence"]
         artifacts = []
         attempted = False
@@ -823,7 +967,7 @@ class AgentHarness:
                         raise ValueError("Approved source, provider or version changed. Review a fresh request.")
                 # A standing grant may have been revoked between planning and dispatch, including
                 # across an upgrade. Only an explicit decision can release a newly gated action.
-                if call.get("approval") and not standing_approval(state, call, self.auto_tools):
+                if call.get("approval") and not self.still_granted(state, call):
                     call.pop("approval", None)
                     call.pop("upgrade", None)
                     state.update(status="awaiting_approval", message="Standing permission changed. Review this action.")
@@ -842,6 +986,7 @@ class AgentHarness:
                 if self.exporter:
                     span = self.exporter.submit(state, "tool_started")
                 attempted = True
+                tool_started_ns = time_ns()
                 checkpoint = self._before_edit(owner, state, call)
                 if tool is INSPECT:
                     selection = state.get("shared_path")
@@ -873,9 +1018,16 @@ class AgentHarness:
                         nonlocal expected
                         with reporting:
                             key = f"{call['id']}/{child}"
+                            before = state.get("children", {}).get(key)
                             state.setdefault("children", {})[key] = ("started" if phase in {"working", "shared"}
                                                                      else phase)
                             track_helper(state, key, call["id"], child, phase, detail or {})
+                            if self.hooks and phase not in {"working", "shared"}:
+                                self.hooks.emit("subagent.stop", self.hook_payload(
+                                    state, helper=child, call_id=call["id"], status=phase))
+                            elif self.hooks and phase == "working" and before is None:
+                                self.hooks.emit("subagent.start", self.hook_payload(
+                                    state, helper=child, call_id=call["id"]))
                             if phase == "shared":
                                 record_finding(state, call["id"], child, detail or {})
                             usage = (detail or {}).get("usage")
@@ -942,10 +1094,21 @@ class AgentHarness:
             kind = state["status"]
         if span:
             self.exporter.finish_tool(span, result, state["status"])
+        if tool_started_ns is not None:
+            self.tracer.record("tool", call["tool"], tool_started_ns, **{
+                "gen_ai.tool.name": call["tool"], "gen_ai.tool.call.id": call["id"],
+                "gen_ai.conversation.id": state["id"], "novex.tool.boundary": call.get("boundary"),
+                "novex.tool.status": state["status"], "novex.tool.approval": call.get("approval") or "person"})
         state["last_step_ms"] = round((monotonic() - started) * 1000, 1)
         if self.store.advance(owner, state, expected, kind, artifacts, continuation=continuation, lease=lease):
             if self.exporter:
                 self.exporter.submit(state, kind)
+            if self.hooks:
+                if attempted:
+                    self.hooks.emit("tool.after", self.hook_payload(state, call, status=state["status"],
+                                                                    ok=kind == "tool_completed"))
+                if state["status"] in TURN_ENDS:
+                    self.hooks.emit("turn.end", self.hook_payload(state, status=state["status"]))
             if self.knowledge and owner == "local" and state["status"] == "done" and state.get("question_pointer"):
                 try:
                     self.knowledge.consolidate(state)

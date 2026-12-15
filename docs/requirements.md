@@ -20,8 +20,12 @@ Actors are the end user, session collaborator, administrator, evaluator and work
 | FR-14 | Human approval | Authorize exact external effects before dispatch |
 | FR-15 | Live dashboard | Display live execution, usage and approvals |
 | FR-16 | Multilingual conversation | Handle English, Levantine and MSA plus mixed turns |
-| FR-17 | Headless operation | Use CLI, TUI, API and channels without audio |
+| FR-17 | Headless operation | Use CLI, TUI, API, channels and ACP editors without audio |
 | FR-18 | Replay and evaluation | Reconstruct traces and evaluate versioned fixtures |
+| FR-19 | Image input | Attach up to four images to a typed message from web, terminal, API or editor; a model without vision says so |
+| FR-20 | Check own changes | After untested edits, run one sandboxed check before answering, within the session's permission mode |
+| FR-22 | Saved test cases | Save a finished request with chosen checks and copies of its files, and replay saved requests against the current model, reporting what broke or was fixed |
+| FR-21 | Phone approvals | Notify opted-in devices of a waiting approval without sending its content, and accept a tap or confirmed spoken decision bound to the shown revision |
 | NFR-01 | First audible response | Simple turn p95 ≤ 1 s from actual speech end |
 | NFR-02 | Playback stop latency | p95 ≤ 200 ms from speech onset to silence |
 | NFR-03 | Availability | Proposed 99.9% monthly successful session SLO |

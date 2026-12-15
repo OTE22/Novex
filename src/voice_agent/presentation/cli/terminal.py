@@ -1,22 +1,28 @@
 """Interactive terminal client with cross-channel updates and revision-bound commands."""
 import json
 import os
+import shutil
 import sys
+from pathlib import Path
 from subprocess import SubprocessError
 from threading import Event, Lock, Thread
 from time import monotonic
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.patch_stdout import patch_stdout
+from voice_agent.domain.entities.conversation_turn import MAX_TURN_CHARACTERS
 from voice_agent import DEFAULT_AGENT_NAME
 from voice_agent.application.harness.permission_modes import MODES, NEXT_MODE, upgrade_mode
 
-from .inspection import HELP as INSPECTION_HELP, inspect_command
+from .inspection import HELP as INSPECTION_HELP, inspect_command, preferences
 from . import feedback
 from voice_agent.application.harness.learning import eligible
 from .activity import activity_lines, describe_call, replay_steps
-from .render import Renderer, money, tokens, wiki_display
+from .render import Renderer, git_place, money, tokens, wiki_display
+from .view import TerminalView
+from .command_help import usage_lines
 from .editor import editor_command, make_editor
 from .model_picker import select_model
 from .preferences import settings
@@ -37,40 +43,51 @@ DEFERRED = {
 }
 
 
+# Each action has one name. A former second name points to it instead of running the same action.
+RENAMED = {
+    "/clear": "/new", "/agents": "/resume ID (list them with /sessions)", "/btw": "/side", "/pets": "/pet",
+    "/clean": "/stop", "/quit": "/exit", "/usage": "/cost (context size: /context)", "/stats": "/cost",
+    "/debug-config": "/config", "/experimental": "/config", "/daemon": "/doctor", "/cwd": "/pwd",
+    "/apps": "/mcp", "/memories": "/memory", "/feedback": "/rate (diagnostics file: /diagnostics FILE)",
+}
+
 COMMANDS = {
     **feedback.HELP,
     "/help [codex]": "List terminal commands. Add codex to include deferred integrations.",
-    "/new, /clear": "Start a fresh session. The previous session stays available.",
-    "/sessions": "List your sessions.",
+    "/new": "Start a fresh session. The previous session stays available.",
+    "/sessions [archived]": "List your sessions, or the archived ones.",
     "/reconcile": "Acknowledge a checked uncertain outcome without retrying the action.",
-    "/resume [ID]": "List your sessions or switch to one by ID.",
+    "/resume ID": "Switch this terminal to another session. Find IDs with /sessions.",
     "/status": "Show the session status and any pending action.",
     "/history": "Show the recorded conversation and tool calls.",
     "/steps": "Replay tool requests, approvals, execution and results in this session.",
-    "/usage, /stats": "Show session turns, context size and usage reported for the main agent.",
     "/model [NAME]": "Show the primary model or select provider/model-id. Browse with /models. "
                      "/model auto [quality|balanced|economy|local|off] routes this session.",
-    "/agents [ID]": "List or switch between conversations served by this agent.",
     "/rename NAME": "Rename an idle session.",
-    "/archive, /unarchive": "Hide or restore an idle session. Use /sessions archived to list it.",
+    "/archive": "Hide an idle session. Use /sessions archived to list it.",
+    "/unarchive": "Restore an archived session.",
     "/delete": "Permanently erase this idle session after confirming its ID.",
-    "/fork, /side, /btw": "Branch the current transcript and switch to the new session.",
+    "/fork": "Branch the current transcript and switch to the new session.",
+    "/side QUESTION": "Branch the transcript and ask a side question there, leaving this session as it is.",
     "/mode [manual | accept-edits | plan | auto]": "Show or set the permission mode. Shift+Tab cycles through the modes.",
     "/plan [PROMPT | on | off]": "Research read-only and plan without changing anything, or leave plan mode.",
     "/goal [TEXT | pause | resume | clear]": "Inspect or change the persistent session objective.",
     "/permissions [configured | read-only]": "Inspect or restrict this session's tool grants.",
     "/raw": "Toggle plain answer output for this terminal.",
     "/presets [save NAME TEXT | run NAME | remove NAME]": "Manage client-local prompt presets.",
-    "/theme [plain | light | dark]": "Choose the terminal status color.",
+    "/theme [dark | light | plain]": "Switch between the dark and light color themes, or turn color off.",
+    "/edits": "Show this session's file edits as numbered, highlighted diffs.",
+    "/attach [FILE | clear]": "Attach a PNG, JPEG or WebP image (up to 4, 2 MiB each) to your next message, or remove them.",
     "/statusline [FIELDS]": "Select status, revision and session fields, separated by spaces.",
     "/title TEXT": "Set the local terminal window title.",
     "/tui [inline | fullscreen]": "Use normal or alternate-screen output on the next interactive launch.",
-    "/vim [on | off], /keymap": "Use Vim editing or bind keyboard shortcuts.",
-    "/pets, /pet [cat | dog | off]": "Choose a terminal companion for the session status line.",
+    "/vim [on | off]": "Turn Vim editing on or off.",
+    "/keymap [bind KEY COMMAND | unbind KEY]": "Show or change keyboard shortcuts.",
+    "/pet [cat | dog | off]": "Choose a terminal companion for the session status line.",
     "/ps [JOB_ID]": "List session sandbox job IDs or query one through MCP.",
-    "/stop JOB_ID, /clean JOB_ID": "Propose cancellation of a recorded job for approval.",
+    "/stop JOB_ID": "Propose cancellation of a recorded job for approval.",
     **INSPECTION_HELP,
-    "/tools": "List available tools and their approval policies.",
+    "/tools [verbose]": "List available tools and their approval policies. Add verbose for their schemas.",
     "/repo [PATH | --clear]": "Share a file or folder for read-only browsing in this chat. New local chats share the launch folder.",
     "/tool NAME [JSON]": "Submit an explicit tool call through the harness.",
     "/skills [search WORDS | info NAME]": "List, search or inspect available skills.",
@@ -79,17 +96,18 @@ COMMANDS = {
     "/wiki [search WORDS | read PAGE#HEADING | links PAGE | lint | rebuild | learn | promote PAGE]":
         "Search knowledge, draft a private update or review a global promotion.",
     "/compact": "Compact completed exchanges for future prompts. Novex also compacts on its own at 85% context.",
-    "/cost, /context [explain]": "Show usage or explain how skills, wiki and tools entered context.",
+    "/cost": "Show tokens, cost, the last model call, the context gauge and budgets.",
+    "/context [explain]": "Show context size and tool schema sizes, or explain how skills, wiki and tools entered it.",
     "/web [qr]": "Open this session in the web workspace, already signed in, or show a QR code to scan with a phone.",
     "/verify [URL]": "Run the configured checks in the sandbox, or check a web page in the test browser.",
     "/checkpoints": "List the requests whose file edits can be rewound.",
     "/rewind [N]": "Restore files edited by Novex to how they were before request N (default: the latest).",
-    "/memory": "Show what this session remembers: its compaction summary, project instruction files and saved preferences.",
+    "/memory [set LABEL TEXT | forget LABEL]": "Show what this session remembers, or save or forget a preference.",
     "/thinking [off | summary | full | last]": "Choose how model thinking is shown, or show the last thought (Ctrl+O).",
     "/budget [raise]": "Show the usage budget, or allow another budget's worth after a pause.",
-    "y, a, n": "Answer an approval card: yes, yes and stop asking for this kind of action, or no. Ctrl+C stops a task.",
+    "y, a, s, n": "Answer an approval card: yes, yes and switch to the mode that allows it, skip this one, or no. Ctrl+C stops a task.",
     "/end": "End the session and leave the terminal.",
-    "/exit, /quit": "Leave the terminal. The session stays available.",
+    "/exit": "Leave the terminal. The session stays available.",
 }
 
 
@@ -269,6 +287,23 @@ def run_terminal(request, session_id, timezone, share_folder=None):
     prefs = settings("display")
     tty = sys.stdout.isatty()
     renderer = Renderer(theme=prefs.get("theme"))
+    view = TerminalView(renderer)
+
+    def local_root():
+        """The shared folder, when the service runs on this computer and the folder exists here."""
+        shared = state.get("shared_path") or {}
+        host = urlsplit(getattr(request, "base", "") or "").hostname
+        if host not in {"localhost", "127.0.0.1", "::1"} or shared.get("kind") != "folder":
+            return None
+        folder = Path(shared.get("path") or "")
+        return folder if folder.is_absolute() and folder.is_dir() else None
+
+    def refresh_place():
+        root = local_root()
+        renderer.root = root
+        renderer.place = git_place(root) if root else None
+
+    refresh_place()
     phase_since = monotonic()
     # The proposal most recently rendered for review. Approval binds to it, not to the state when typing began.
     shown = {}
@@ -314,12 +349,24 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     detail = "  " + terminal_text(" ".join(state["fragment"].split())[-70:])
                 line = renderer.working(label, elapsed if not current_live.get("active") else
                                         current_live.get("elapsed_ms", 0) / 1000, current_live, detail)
-                return ANSI(f" {pet}{line}  {renderer.paint('step ' + str(step), 'gray')}{footer}")
+                # Helpers at work get a live panel; the answer being written fills the free rows above the status.
+                panel = renderer.helper_panel(state, monotonic())
+                writing = current_live.get("output") if current_live.get("active") else ""
+                rows = shutil.get_terminal_size((100, 24)).lines - 8 - len(panel)
+                shown = renderer.preview(writing, rows) if writing and rows > 2 else []
+                live_area = "".join(line + "\n" for line in [*shown, *panel])
+                return ANSI(f"{live_area} {pet}{line}  {renderer.paint('step ' + str(step), 'gray')}{footer}")
             if status == "awaiting_approval":
                 return ANSI(f" {pet}{renderer.paint('Waiting for your approval', 'yellow', 'bold')}  ·  y yes  ·  a always  ·  s skip  ·  n no{footer}")
             shared = state.get("shared_path") or {}
             folder = f"{terminal_text(shared.get('name', ''))}  ·  " if shared else ""
-            return ANSI(f" {pet}{renderer.paint(folder + '/ for commands  ·  shift+tab mode  ·  ctrl+o last thought', 'gray')}{footer}")
+            waiting = len(workspace.images.get(state["id"]) or [])
+            if waiting:
+                folder += f"{waiting} image{'s' if waiting > 1 else ''} attached  ·  "
+            hints = (("enter", "send"), ("/", "commands"), ("esc", "interrupt"), ("shift+tab", "mode"),
+                     ("ctrl+o", "last thought"), ("/theme", renderer.theme if renderer.theme != "plain" else "colors"))
+            keys = "  ".join(renderer.paint(k, "accent") + " " + renderer.paint(v, "gray") for k, v in hints)
+            return ANSI(f" {pet}{renderer.paint(folder, 'gray')}{keys}{footer}")
 
     def configured_editor():
         return make_editor(prefs, COMMANDS, toolbar) if tty and sys.stdin.isatty() else None
@@ -358,16 +405,18 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         status, message = current["status"], current.get("message") or ""
         pending = current.get("pending")
         if status == "awaiting_approval" and pending:
-            print("\n" + renderer.approval_card(pending, upgrade_for(current, pending)), flush=True)
+            view.on_approval(pending, upgrade_for(current, pending))
         elif status == "done":
-            print("\n" + renderer.answer(wiki_display(current)), flush=True)
             summary = renderer.turn_summary(current)
-            print((summary + "\n") if summary else "", flush=True)
+            view.on_answer(wiki_display(current), (summary + "\n") if summary else "")
+            if not summary:
+                print("", flush=True)
+            refresh_place()
             if current.get("plan_mode"):
                 print(renderer.notice("info", "Plan mode is on, so nothing was changed. Press Shift+Tab or type "
                                       "/mode accept-edits or /mode auto to carry out the plan."), flush=True)
         elif status == "failed":
-            print(renderer.notice("error", message), flush=True)
+            view.on_error(message)
         elif status == "uncertain":
             print(renderer.notice("warn", message + " After checking the result, use /reconcile."), flush=True)
             if current.get("pending"):
@@ -382,23 +431,6 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         else:
             print(renderer.notice("info", message), flush=True)
 
-    def interactive_lines(kind, current):
-        """Agent-style lines for journal events; an empty list lets the snapshot itself be shown."""
-        pending = current.get("pending")
-        if kind == "tool_requested" and pending and current["status"] == "approved":
-            return [renderer.tool_line(pending["tool"], pending.get("arguments") or {})]
-        if kind == "approved" and pending:
-            return [renderer.tool_line(pending["tool"], pending.get("arguments") or {})]
-        if kind == "tool_started":
-            return [""]
-        if kind == "tool_completed":
-            return renderer.result_lines(current)
-        if kind == "tool_rejected":
-            return renderer.rejected_lines(current)
-        if kind and kind.startswith("subagent_"):
-            return ["  " + renderer.paint(f"{renderer.branch}  subagent {kind.removeprefix('subagent_')}", "gray")]
-        return []
-
     def observe(current, kind=None, *, from_journal=False):
         nonlocal state, journal_cursor, phase_since
         with lock:
@@ -409,7 +441,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     return
                 journal_cursor = current["sequence"]
             if from_journal and fancy():
-                lines = interactive_lines(kind, current)
+                lines = view.journal(kind, current)
                 printable = [line for line in lines if line]
                 if printable:
                     print("\n".join(printable), flush=True)
@@ -620,7 +652,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 awaiting = state["status"] == "awaiting_approval"
             try:
                 if editor:
-                    marker = ANSI(renderer.paint(renderer.prompt, "magenta", "bold") if fancy() else "> ")
+                    marker = ANSI(renderer.paint(renderer.prompt, "accent", "bold") if fancy() else "> ")
                     with patch_stdout(raw=True):
                         text = editor.prompt(marker).strip()
                 else:
@@ -644,6 +676,9 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         raise ValueError("No mode approves this kind of action automatically. Answer y or n.")
                     set_mode(upgrade, path)
                     text = command = "/approve"
+                if command in RENAMED:
+                    print(f"{command} is now {RENAMED[command]}.", file=sys.stderr)
+                    continue
                 if text == "/interrupt":
                     with lock:
                         running = state["status"] in {"queued", "approved", "executing", "awaiting_approval"}
@@ -658,18 +693,31 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                                                   launch=not qr, public=public)
                     print("Opened this session in your browser, signed in." if opened else show_link(url, False, public, qr))
                     continue
+                if command == "/memory" and arg:
+                    preferences(arg, request, output)
+                    continue
                 if command == "/memory":
                     memory = request(path + "/memory")
                     print(terminal_text(memory["markdown"]).rstrip())
                     files = ", ".join(memory["instructions"]) or "none (add AGENTS.md to the shared folder)"
                     print(f"Project instructions: {files}")
-                    print(f"Saved preferences: {len(memory['preferences'])} (manage with /memories)")
+                    print(f"Saved preferences: {len(memory['preferences'])} (manage with /memory set LABEL TEXT or /memory forget LABEL)")
                     if memory.get("file"):
                         print(f"Memory file: {memory['file']}")
                     continue
+                if command == "/context" and arg != "explain":
+                    snapshot = request(path)
+                    print("User turns:", sum(m["role"] == "user" for m in snapshot["history"]))
+                    print("Last model context (characters):", snapshot.get("context_characters", "unreported"))
+                    if report := snapshot.get("retrieval"):
+                        print(f"Tool schemas: {report.get('tools_sent', 0)}/{report.get('tools_available', 0)} "
+                              f"({report.get('schema_characters', 0)} characters). "
+                              f"Skill instructions: {report.get('skill_characters', 0)} characters. "
+                              f"Wiki matches: {report.get('wiki_candidates', 0)}. See /context explain.")
+                    continue
                 if command in {"/cost", "/context"}:
                     snapshot = request(path)
-                    if command == "/context" and arg == "explain":
+                    if command == "/context":
                         report = snapshot.get("retrieval")
                         if not report:
                             print("No model request measured yet.")
@@ -728,25 +776,24 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         print(renderer.notice("info", f"A tool is running. Switching to {value} when it finishes."),
                               flush=True)
                     continue
-                closing = text in {"/exit", "/quit", "/end"}
+                closing = text in {"/exit", "/end"}
                 if feedback.is_learning(command, arg) or (closing and tty and sys.stdin.isatty() and eligible(state)):
                     # The prompt may predate several tool steps. Bind a new survey when it
                     # opens. Decisions keep the revision at which the operator saw the draft.
                     decision = command == "/rollback" or (command == "/learn" and arg.startswith(("test ", "approve ", "reject ")))
                     snapshot = None if decision else request(path)
                     if not closing or eligible(snapshot):
-                        payload = feedback.survey() if closing or text in {"/rate", "/feedback"} else text
+                        payload = feedback.survey() if closing or text == "/rate" else text
                         receipt = request(path + "/turns", {"text": payload, "command_id": uuid4().hex,
                                                            "revision": revision if decision else snapshot["revision"]})
                         observe(receipt)
                         revision = receipt["revision"]
                     if not closing:
                         continue
-                if text in {"/exit", "/quit"}:
+                if text == "/exit":
                     break
                 if text in {"/", "/help", "/help codex"}:
-                    for command, description in COMMANDS.items():
-                        print(f"{command:20} {description}")
+                    print("\n".join(usage_lines(COMMANDS)))
                     if text == "/help codex":
                         print("Deferred integrations")
                         for name, reason in DEFERRED.items():
@@ -755,7 +802,9 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 if command in DEFERRED:
                     print(f"{command} is deferred. {DEFERRED[command]}", file=sys.stderr)
                     continue
-                if text in {"/sessions", "/resume", "/agents", "/sessions archived"}:
+                if text in {"/sessions", "/sessions archived", "/resume"}:
+                    if text == "/resume":
+                        print("Add the session ID: /resume ID. These are your sessions:")
                     for item in request("/sessions?archived=true" if arg else "/sessions"):
                         print(item["id"], terminal_text(item.get("name", "")), item["status"], "revision", item["revision"])
                     continue
@@ -763,22 +812,20 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 def manage(action, value=""):
                     return request(path + "/manage", {**body, "action": action, "value": value})
 
-                if text in {"/new", "/clear", "/fork"} or command in {"/side", "/btw", "/resume", "/agents"}:
-                    if command in {"/resume", "/agents"}:
+                if text in {"/new", "/fork"} or command in {"/side", "/resume"}:
+                    if command == "/resume":
                         selected = request(session_path(arg))
-                    elif command in {"/fork", "/side", "/btw"}:
+                    elif command in {"/fork", "/side"}:
                         selected = manage("fork")
                     else:
                         selected = new_session(zone)
-                        if text == "/clear" and sys.stdout.isatty():
-                            print("\033[2J\033[H", end="")
                     with lock:
                         if selected["id"] != state["id"] or selected["sequence"] >= state["sequence"]:
                             state = selected
                             journal_cursor = selected["sequence"]
                         print("Session", state["id"])
                         display(state)
-                    if command in {"/side", "/btw"} and arg:
+                    if command == "/side" and arg:
                         observe(request(session_path(selected["id"]) + "/turns",
                                         {"command_id": uuid4().hex, "revision": selected["revision"], "text": arg}))
                     continue
@@ -814,23 +861,45 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     prefs = settings("display")
                     editor = configured_editor()
                     continue
-                if command in {"/pet", "/pets"}:
+                if command == "/pet":
                     if arg:
                         if arg not in {"cat", "dog", "off"}:
                             raise ValueError("Choose cat, dog or off.")
                         prefs = settings("display", "pet", arg)
                     print("Terminal pet:", prefs.get("pet", "off"), "(cat, dog, off)")
                     continue
+                if command == "/edits":
+                    view.diffs(request(path))
+                    continue
+                if command == "/attach":
+                    sid = path.rsplit("/", 1)[-1]
+                    if arg == "clear":
+                        workspace.images.pop(sid, None)
+                        print("Attached images removed.")
+                    elif arg:
+                        queued = workspace.attach(sid, arg)
+                        print(f"Attached {terminal_text(queued[-1]['name'])} ({len(queued)} of 4). "
+                              "It goes with your next message; /attach clear removes it.")
+                    else:
+                        queued = workspace.images.get(sid) or []
+                        print("Attached to your next message: " + ", ".join(terminal_text(i["name"]) for i in queued)
+                              if queued else "No images attached. Use /attach FILE.")
+                    continue
                 if command in {"/theme", "/tui", "/statusline"}:
                     setting = command[1:]
-                    choices = {"theme": ("plain", "light", "dark"), "tui": ("inline", "fullscreen"),
+                    choices = {"theme": ("dark", "light", "plain"), "tui": ("inline", "fullscreen"),
                                "statusline": ("status", "revision", "session")}[setting]
+                    if setting == "theme" and not arg:
+                        # With no argument, /theme flips between the dark and light palettes.
+                        arg = "light" if prefs.get("theme", "dark") != "light" else "dark"
                     if arg:
                         values = arg.split() if setting == "statusline" else [arg]
                         if not all(v in choices for v in values):
                             raise ValueError("Available choices: " + ", ".join(choices))
                         prefs = settings("display", setting, " ".join(values))
                         renderer = Renderer(theme=prefs.get("theme"))
+                        view = TerminalView(renderer)
+                        refresh_place()
                     output(prefs.get(setting, "status revision" if setting == "statusline" else choices[0]))
                     continue
                 if command == "/title" and arg:
@@ -849,7 +918,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                         continue
                     if not name or len(name) > 80 or not name.isprintable():
                         raise ValueError("Supply a preset name.")
-                    if op == "save" and prompt and len(prompt) <= 2000 and not prompt.startswith("/"):
+                    if op == "save" and prompt and len(prompt) <= MAX_TURN_CHARACTERS and not prompt.startswith("/"):
                         settings("presets", name, prompt)
                         print("Preset saved.")
                         continue
@@ -871,8 +940,11 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     with lock:
                         display(state)
                     continue
-                if text == "/tools":
-                    for tool in request("/tools?session=" + state["id"]):
+                if command == "/tools" and arg in {"", "verbose"}:
+                    tools = request("/tools?session=" + state["id"])
+                    if arg:
+                        output(tools)
+                    for tool in [] if arg else tools:
                         print(tool["name"], tool["policy"], terminal_text(tool["description"]))
                     continue
                 if text == "/steps":
@@ -898,25 +970,8 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     if found.get("settings_error"):
                         print(terminal_text(found["settings_error"]))
                     continue
-                if text in {"/history", "/usage", "/stats"}:
-                    snapshot = request(path)
-                    if text == "/history":
-                        print_history(snapshot)
-                    else:
-                        print("User turns:", sum(m["role"] == "user" for m in snapshot["history"]))
-                        print("Last model context (characters):", snapshot.get("context_characters", "unreported"))
-                        if report := snapshot.get("retrieval"):
-                            print(f"Tool schemas: {report.get('tools_sent', 0)}/{report.get('tools_available', 0)} "
-                                  f"({report.get('schema_characters', 0)} characters). "
-                                  f"Skill instructions: {report.get('skill_characters', 0)} characters. "
-                                  f"Wiki matches: {report.get('wiki_candidates', 0)}. See /context explain.")
-                        usage = snapshot.get("usage")
-                        if usage:
-                            cost = f" · {money(usage['cost'])}" if usage.get("cost") is not None else ""
-                            print(f"Reported usage: {usage.get('total_tokens', 0)} tokens ({tokens(usage.get('input', 0))} in, "
-                                  f"{tokens(usage.get('output', 0))} out, {tokens(usage.get('reasoning', 0))} thinking){cost}")
-                        else:
-                            print("Reported usage: unreported")
+                if text == "/history":
+                    print_history(request(path))
                     continue
                 if command == "/model" and arg.split()[:1] == ["auto"]:
                     choice = (arg.split() + ["balanced"])[1]
@@ -955,7 +1010,7 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                 if text in {"/approve", "/skip", "/cancel", "/reconcile"}:
                     decide(text[1:], path)
                 else:
-                    if command in {"/ps", "/stop", "/clean"}:
+                    if command in {"/ps", "/stop"}:
                         jobs = recorded_jobs(request(path))
                         if command == "/ps" and not arg:
                             output(jobs or "No background sandbox jobs recorded.")
@@ -980,13 +1035,19 @@ def run_terminal(request, session_id, timezone, share_folder=None):
                     else:
                         payload = workspace.compose(sid, text)
                     body["text"] = payload
-                    if command == "/knowledge" or not command.startswith("/") or command.startswith("//"):
+                    chat = not command.startswith("/") or command.startswith("//")
+                    if chat and workspace.images.get(sid):
+                        body["images"] = [{"media_type": i["media_type"], "data": i["data"]}
+                                          for i in workspace.images[sid]]
+                    if command == "/knowledge" or chat:
                         receipt = submit_chat_text(request, path, body, unacknowledged)
                     else:
                         receipt = request(path + "/turns", body)
                     observe(receipt)
                     if command not in {"/tool", "/repo"}:
                         workspace.mentions.pop(sid, None)
+                    if "images" in body:
+                        workspace.images.pop(sid, None)
             except KeyboardInterrupt:
                 if not editor or interrupt(path):
                     break

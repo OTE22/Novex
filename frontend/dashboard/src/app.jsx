@@ -1,11 +1,11 @@
-import {useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore} from "react";
+import {Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore} from "react";
 import {createRoot} from "react-dom/client";
 import Markdown from "react-markdown";
 import {Activity, ArrowDownToLine, ArrowUp, AudioLines, BookOpen, ChevronDown, ChevronUp,
-  CircleUserRound, ClipboardList, Code2, CornerDownLeft, Feather, MessageSquare, Mic, PanelLeft,
+  CircleUserRound, ClipboardList, Code2, CornerDownLeft, Feather, ImagePlus, MessageSquare, Mic, PanelLeft,
   PenLine, Search, Settings2, Square, Wrench, X} from "lucide-react";
-import {ConnectForm, Details, Dialog, ModelPanel, SearchChats, VoiceSettings} from "./panels.jsx";
-import {ApprovalCard, ModePicker, RoutingPicker, Thinking, ToolStep, TurnSummary, UsageFooter, Working, timeline} from "./agent.jsx";
+import {ConnectForm, Details, Dialog, ModelPanel, PhoneNotifications, SearchChats, VoiceSettings} from "./panels.jsx";
+import {ApprovalCard, ModePicker, PhoneApproval, RoutingPicker, Thinking, ToolStep, TurnSummary, UsageFooter, Working, timeline} from "./agent.jsx";
 import * as ws from "./workspace.js";
 
 const mount = document.getElementById("root");
@@ -65,15 +65,40 @@ function Waveform({analyser}) {
   }, [analyser]);
   return <canvas ref={ref} width={180} height={24} aria-label="Microphone input level"/>;
 }
-function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy, cancel, session}) {
+function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy, cancel, session, images, setImages}) {
+  const picker = useRef(null);
+  const [dragging, setDragging] = useState(false);
+  async function attach(files) {
+    const chosen = [...files].filter(f => f.type.startsWith("image/"));
+    if (!chosen.length) return false;
+    if (images.length + chosen.length > ws.MAX_IMAGES) { ws.warn(Error(`Attach at most ${ws.MAX_IMAGES} images to one message.`)); return true; }
+    try {
+      const read = await Promise.all(chosen.map(ws.readImage));
+      setImages(current => [...current, ...read].slice(0, ws.MAX_IMAGES));
+    } catch (e) { ws.warn(e); }
+    return true;
+  }
+  function remove(index) {
+    setImages(current => { URL.revokeObjectURL(current[index]?.url); return current.filter((_, i) => i !== index); });
+  }
   useLayoutEffect(() => {
     if (input.current) {
       input.current.style.height = "auto";
       input.current.style.height = Math.min(input.current.scrollHeight, 160) + "px";
     }
   }, [draft, input]);
-  return <form id="compose" className="composer" onSubmit={e => { e.preventDefault(); onSend(); }}>
+  return <form id="compose" className={"composer" + (dragging ? " dragging" : "")} onSubmit={e => { e.preventDefault(); onSend(); }}
+    onDragOver={e => { if ([...e.dataTransfer.items].some(i => i.type.startsWith("image/"))) { e.preventDefault(); setDragging(true); } }}
+    onDragLeave={() => setDragging(false)}
+    onDrop={e => { setDragging(false); if (e.dataTransfer.files.length) { e.preventDefault(); attach(e.dataTransfer.files); } }}>
+    {images.length > 0 && <div className="attachments" aria-label="Attached images">
+      {images.map((image, i) => <figure key={image.url} className="attachment">
+        <img src={image.url} alt={image.name}/>
+        <button type="button" className="remove" aria-label={"Remove " + image.name} title="Remove"
+          onClick={() => remove(i)}><X size={13}/></button></figure>)}</div>}
     <textarea ref={input} aria-label="Message" rows="1" placeholder={"Message " + name + "…"} value={draft}
+      onPaste={e => { if (e.clipboardData.files.length && [...e.clipboardData.files].some(f => f.type.startsWith("image/"))) {
+        e.preventDefault(); attach(e.clipboardData.files); } }}
       onChange={e => setDraft(e.target.value)} onKeyDown={e => {
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
           e.preventDefault(); onSend();
@@ -91,14 +116,18 @@ function Composer({draft, setDraft, input, onSend, onVoice, onPanel, state, busy
       <ModePicker session={session}/>
       <RoutingPicker session={session}/>
       <button type="button" className="tools-button" onClick={() => onPanel("details")}><Wrench size={15}/>Tools</button>
+      <button type="button" className="icon-button attach" aria-label="Attach images" title="Attach images (or paste or drop them)"
+        onClick={() => picker.current?.click()}><ImagePlus size={17}/></button>
+      <input ref={picker} type="file" accept={ws.IMAGE_TYPES.join(",")} multiple hidden
+        onChange={e => { attach(e.target.files); e.target.value = ""; }}/>
       <button type="button" className="icon-button voice-settings" title="Voice settings" aria-label="Voice settings"
         onClick={() => onPanel("voice")}><Settings2 size={17}/></button>
       <div className="grow"/>
       <button type="button" className={"icon-button mic" + (state.recording ? " recording-on" : "")}
         aria-label={state.recording ? "Stop voice" : "Start voice"} title={state.recording ? "Stop voice" : "Start voice"}
         onClick={onVoice}>{state.recording ? <AudioLines size={19}/> : <Mic size={18}/>}</button>
-      {cancel && !draft.trim() ? <button className="send" type="button" aria-label="Cancel task" title="Cancel task" onClick={cancel}><Square size={14}/></button> :
-        <button className="send" aria-label="Send" title="Send message" disabled={busy || !draft.trim()}><ArrowUp size={21}/></button>}
+      {cancel && !draft.trim() && !images.length ? <button className="send" type="button" aria-label="Cancel task" title="Cancel task" onClick={cancel}><Square size={14}/></button> :
+        <button className="send" aria-label="Send" title="Send message" disabled={busy || (!draft.trim() && !images.length)}><ArrowUp size={21}/></button>}
     </div>
   </form>;
 }
@@ -111,6 +140,31 @@ function ArtifactImage({sid, artifact}) {
   }, [sid, artifact.id]);
   return url ? <figure className="artifact-image"><img src={url} alt={"Screenshot " + artifact.name}/>
     <figcaption>{artifact.name}</figcaption></figure> : null;
+}
+function SentImages({sid, items}) {
+  if (!items.length) return null;
+  return <div className="sent-images">{items.map(a => <SentImage key={a.id} sid={sid} artifact={a}/>)}</div>;
+}
+function SentImage({sid, artifact}) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    let live = true;
+    ws.artifactPreview(sid, artifact).then(u => live && setUrl(u)).catch(() => {});
+    return () => { live = false; };
+  }, [sid, artifact.id]);
+  return url ? <img src={url} alt={"Attached " + artifact.name}/> : null;
+}
+// Artifact IDs are "<tool call id>-<index>", so each file belongs to the step that produced it.
+function artifactsOf(session, callId) {
+  return (session.artifacts || []).filter(a => typeof a.id === "string" && a.id.slice(0, a.id.lastIndexOf("-")) === callId);
+}
+function Artifacts({sid, items}) {
+  if (!items.length) return null;
+  return <div className="artifacts">
+    {items.filter(ws.isImage).map(a => <ArtifactImage key={"img" + a.id} sid={sid} artifact={a}/>)}
+    {items.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(sid, a).catch(ws.warn)}>
+      <ArrowDownToLine size={16}/>Download {a.name}</button>)}
+  </div>;
 }
 function SessionFeedback({session}) {
   const [rating, setRating] = useState("");
@@ -154,6 +208,7 @@ function SessionFeedback({session}) {
       <strong>{report.summary}</strong> <small>{report.scope}</small>
       {["facts","ratings","issues"].map(k => report[k] && <p key={k}>{Object.entries(report[k]).map(
         ([key,val]) => key.replaceAll("_"," ") + " " + val).join(" · ")}</p>)}
+      {report.lines?.map((line, i) => <p key={"l" + i}>{line}</p>)}
       {report.recurring?.length > 0 && <p>Recurring · {report.recurring.join(", ")}</p>}
       {report.history?.map(r => <p key={r.version}>v{r.version} · {r.rating || r.status} · {r.reason}</p>)}
       {report.items.map(r => <div key={r.id} className="lesson">
@@ -173,6 +228,9 @@ function SessionFeedback({session}) {
 
 function Transcript({session, replay, onAction, conversation, progress, thought}) {
   const stick = useRef(true);
+  // Files whose step is no longer in the visible history (for example after compaction) are listed at the end.
+  const shownCalls = new Set(conversation.filter(m => m.type === "tool").map(m => m.id));
+  const unplaced = (session.artifacts || []).filter(a => !shownCalls.has(String(a.id).slice(0, String(a.id).lastIndexOf("-"))));
   const log = useRef(null);
   useLayoutEffect(() => { stick.current = true; }, [session.id, replay?.index]);
   useLayoutEffect(() => {
@@ -182,8 +240,10 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     const node = log.current;
     stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 75;
   }}><div id="conversation" className="thread" aria-label="Conversation" role="log" aria-live="polite">
-    {conversation.map((m, i) => m.type === "user" ? <article className="user-message" aria-label="You" key={i}>{m.text}</article> :
-      m.type === "tool" ? <ToolStep row={m} helpers={session.helpers} findings={session.findings} key={m.id || i}/> :
+    {conversation.map((m, i) => m.type === "user" ? <Fragment key={i}><article className="user-message" aria-label="You">{m.text}</article>
+        <SentImages sid={session.id} items={(session.attached_images || []).filter(a => a.message === m.index)}/></Fragment> :
+      m.type === "tool" ? <Fragment key={m.id || i}><ToolStep row={m} helpers={session.helpers} findings={session.findings}/>
+        <Artifacts sid={session.id} items={artifactsOf(session, m.id)}/></Fragment> :
       <article className="assistant-message" key={i}><div className="speaker"><Mark/>{name}</div><div className="prose"><Markdown components={markdownComponents}>{m.text}</Markdown></div></article>)}
     {!replay && <Thinking progress={progress} thought={thought} live={!!progress?.active}/>}
     {session.fragment && session.status === "queued" && <div className="prose"><Markdown components={markdownComponents}>{session.fragment}</Markdown></div>}
@@ -192,9 +252,7 @@ function Transcript({session, replay, onAction, conversation, progress, thought}
     {["failed","uncertain"].includes(session.status) || (session.direct && session.status === "done") ?
       <div className="result-note">{session.message}</div> : null}
     {!replay && <SessionFeedback key={session.id + "/" + session.turn_started_ns} session={session}/>}
-    {session.artifacts?.filter(ws.isImage).map(a => <ArtifactImage key={"img" + a.id} sid={session.id} artifact={a}/>)}
-    {session.artifacts?.map(a => <button className="secondary" key={a.id} onClick={() => ws.downloadArtifact(session.id, a).catch(ws.warn)}>
-      <ArrowDownToLine size={16}/>Download {a.name}</button>)}
+    <Artifacts sid={session.id} items={unplaced}/>
     {!replay && session.status === "uncertain" && <div className="approval-card">
       <strong>Check the outcome of {session.pending?.tool} before continuing.</strong>
       <pre>{JSON.stringify(session.pending?.arguments, null, 2)}</pre>
@@ -208,7 +266,10 @@ function App() {
   const state = useSyncExternalStore(ws.subscribe, ws.snapshot);
   const [sidebar, setSidebar] = useState(() => !matchMedia("(max-width: 760px)").matches);
   const [panel, setPanel] = useState("");
+  // Opened from an approval notification: show the waiting action full screen.
+  const [phone, setPhone] = useState(() => new URLSearchParams(location.search).get("approve") === "1");
   const [draft, setDraft] = useState("");
+  const [images, setImages] = useState([]);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false), intent = useRef(""), input = useRef(null);
   const replay = state.replay;
@@ -256,12 +317,14 @@ function App() {
   }, [state.connected]);
   useEffect(() => {
     const url = new URL(location.href);
-    if (url.searchParams.get("signin") === "expired") {
+    const expired = url.searchParams.get("signin") === "expired";
+    if (expired) {
       url.searchParams.delete("signin");
       window.history.replaceState(null, "", url);
-      ws.warn(Error("That sign-in link has expired or was already used. Run novex web for a new one."));
+      ws.warn(Error("That sign-in link has expired or was already used. Each link works once, within five minutes. Run novex web, or novex web --qr for a phone, to get a new one."));
     }
-    ws.restore().catch(ws.warn);
+    // A signed-out browser that arrived with a spent link goes straight to sign-in, with the reason shown there.
+    ws.restore().then(() => { if (expired && !ws.snapshot().connected) setPanel("connect"); }).catch(ws.warn);
   }, []);
   useEffect(() => {
     const resize = e => setSidebar(!e.matches);
@@ -285,12 +348,13 @@ function App() {
   async function login(token) {
     const target = intent.current;
     await ws.connect(token, target === "new" || target === "send" || !!draft);
+    ws.warn("");  // a sign-in notice such as an expired link no longer applies
     if (target === "new") { await ws.newChat(); setDraft(""); }
     setPanel(["models","details","voice","search"].includes(target) ? target : "");
     intent.current = "";
   }
   async function send() {
-    if (!draft.trim() || pending.current) return;
+    if ((!draft.trim() && !images.length) || pending.current) return;
     if (!ws.snapshot().connected && ws.snapshot().restoring) {
       // Enter pressed while the saved sign-in is still loading: send once it is ready.
       pending.current = true; setBusy(true);
@@ -299,11 +363,14 @@ function App() {
       if (!connected) { open("send"); return; }
     }
     if (!ws.snapshot().connected) { open("send"); return; }
-    const text = draft;
+    const text = draft, sent = images;
     pending.current = true; setBusy(true);
     try {
-      const sid = await ws.send(text);
-      if (sid && ws.snapshot().session?.id === sid) setDraft(value => value === text ? "" : value);
+      const sid = await ws.send(text, sent);
+      if (sid && ws.snapshot().session?.id === sid) {
+        setDraft(value => value === text ? "" : value);
+        setImages(current => { if (current !== sent) return current; sent.forEach(i => URL.revokeObjectURL(i.url)); return []; });
+      }
     } catch (e) { ws.warn(e); }
     finally { pending.current = false; setBusy(false); }
   }
@@ -318,11 +385,21 @@ function App() {
     } catch (e) { ws.warn(e); }
   }
   const act = action => ws.act(session, action).catch(ws.warn);
+  function closePhone() {
+    const url = new URL(location.href);
+    url.searchParams.delete("approve");
+    window.history.replaceState(null, "", url);
+    setPhone(false);
+  }
+  const phoneAct = (action, seen) => ws.act(seen, action).catch(e => {
+    ws.warn(e.status === 409 || /changed/.test(e.message) ? Error("The change was updated. Review it again.") : e);
+  });
   const headings = {connect: "Connect to " + name, models: "Runtime configuration", search: "Search chats",
     details: "Session details", voice: "Voice settings", account: "Workspace connection"};
   const model = state.profile.model;
   const composer = <Composer draft={draft} setDraft={setDraft} input={input} onSend={send} onVoice={toggleVoice}
-    onPanel={open} state={state} busy={busy} cancel={canCancel ? () => act("cancel") : null} session={session}/>;
+    onPanel={open} state={state} busy={busy} cancel={canCancel ? () => act("cancel") : null} session={session}
+    images={images} setImages={setImages}/>;
   return <div className={"app-shell" + (sidebar ? " sidebar-open" : "")}>
     <Sidebar state={state} open={sidebar} close={() => setSidebar(false)} onNew={newChat} onSearch={() => open("search")}
       onChoose={choose} onAccount={() => open("account")}/>
@@ -348,14 +425,16 @@ function App() {
         {session && !replay && <UsageFooter session={session} profile={state.profile}/>}
         {canCompose && <span className="keyboard-hint"><CornerDownLeft size={12}/> Enter to send <i/> Shift+Tab mode <i/> Esc stop</span>}</footer>
     </div></main>
-    {state.notice && <div className="toast" role="alert">{state.notice}<button className="icon-button" aria-label="Dismiss notice" onClick={() => ws.warn("")}><X size={16}/></button></div>}
+    {phone && state.connected && session && !replay && <PhoneApproval session={session} onAction={phoneAct} onClose={closePhone}/>}
+    {state.notice && panel !== "connect" && <div className="toast" role="alert">{state.notice}<button className="icon-button" aria-label="Dismiss notice" onClick={() => ws.warn("")}><X size={16}/></button></div>}
     {panel && <Dialog key={panel} title={headings[panel]} drawer={panel === "details"} onClose={() => { intent.current = ""; setPanel(""); }}>
-      {panel === "connect" && <ConnectForm onConnect={login}/>}
+      {panel === "connect" && <ConnectForm onConnect={login} notice={state.notice}/>}
       {panel === "search" && <SearchChats sessions={state.sessions} onChoose={choose}/>}
       {panel === "models" && <ModelPanel state={state}/>}
       {panel === "details" && <Details state={state} session={session} onAction={act}/>}
       {panel === "voice" && <VoiceSettings modes={state.modes}/>}
       {panel === "account" && <div className="form-stack"><p>Connected to {location.host}.</p>
+        <PhoneNotifications/>
         <button className="secondary" onClick={() => { ws.disconnect(); setDraft(""); setPanel(""); }}>Sign out</button></div>}
     </Dialog>}
   </div>;

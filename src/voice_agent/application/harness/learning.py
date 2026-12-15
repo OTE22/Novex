@@ -236,6 +236,9 @@ def execute(harness, owner, sid, text, revision, key, remote, *, account_rating=
                                         at=time_ns(), rating=rating, reason=reason, facts=facts))
                     result.update(rating=rating, reason=reason, facts=facts,
                                   summary=f"Recorded {rating} · {reason}. Optional wording was discarded.")
+                    if rating in {"bad", "fine"}:
+                        result["lines"] = ["To check future versions of Novex against this request, save it as a test: "
+                                           "/case save (add --contains TEXT, --uses TOOL or --avoids TOOL)."]
             if reason in RULES:
                 row = next((r for r in live if r["reason"] == reason), None)
                 if not row:

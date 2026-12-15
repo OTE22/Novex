@@ -110,6 +110,11 @@ def test_mobile_draft_keyboard_and_conversation_search(tmp_path):
             draft.press("Enter")
             expect(page.locator("#conversation")).to_contain_text("Plan a meeting")
             expect(draft).to_have_value("")
+            for control in ("Send", "Start voice", "Attach images", "Voice settings"):
+                box = page.get_by_role("button", name=control).bounding_box()
+                assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390, control
+            assert page.evaluate("[...document.querySelectorAll('.app-shell, .composer, .statusbar')]"
+                                 ".every(e => e.scrollWidth <= e.clientWidth)")
             sid = page.evaluate("new URL(location.href).searchParams.get('session')")
             assert harness.get("local", sid)["history"][0]["content"] == "Plan a meeting\nx"
             expect(page.get_by_role("heading", name="Agenda")).to_be_visible()
@@ -341,12 +346,25 @@ def test_the_browser_stays_signed_in_across_reloads_and_opens_terminal_links(tmp
             headers = {"Authorization": "Bearer " + token}
             sid = httpx.post(base + "/sessions", json={"command_id": "s", "timezone": "UTC"}, headers=headers).json()["id"]
             link = httpx.post(base + "/auth/link", json={"session": sid}, headers=headers).json()["path"]
+            # A link preview loads the page first; the person's own click still signs in.
+            assert httpx.get(base + link).status_code == 200
             page.goto(base + link)
+            page.get_by_role("button", name="Sign in").click()
             expect(account).to_be_visible()
             assert page.url.endswith("/?session=" + sid)
             fresh = browser.new_page()
             fresh.goto(base + link)
             expect(fresh.get_by_role("alert")).to_contain_text("expired")
+            # A signed-out browser, like a phone, shows the notice inside the sign-in dialog that covers the page.
+            phone = browser.new_context().new_page()
+            phone.goto(base + link)
+            notice = phone.get_by_role("dialog").get_by_role("alert")
+            expect(notice).to_contain_text("expired")
+            expect(notice).to_contain_text("five minutes")
+            phone.get_by_label("Service token").fill(token)
+            phone.get_by_role("button", name="Connect", exact=True).click()
+            expect(phone.get_by_role("dialog")).to_have_count(0)
+            expect(phone.get_by_role("alert")).to_have_count(0)
         finally:
             browser.close()
 
@@ -538,3 +556,192 @@ def test_routing_picker_limits_the_session_through_the_shared_command_path(tmp_p
         finally:
             browser.close()
             h.store.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_a_screenshot_stays_under_the_step_that_took_it_as_the_chat_continues(tmp_path):
+    """Images sit with their tool step in the timeline, not pinned below the newest messages."""
+    from tests.unit.test_agent_evaluation import PNG
+    from voice_agent.application.ports import Tool
+    shot = Tool("browser__browser_take_screenshot", "Screenshot", {"type": "object", "properties": {}}, "read", "b-shot")
+    harness = build_harness(tmp_path)
+    harness.registry = SimpleNamespace(discover=lambda: {shot.name: shot},
+                                       invoke=lambda tool, arguments: {"content": ["Took a screenshot"],
+                                                                       "artifacts": [{"name": "page.png", "base64": PNG}]})
+
+    replies = [{"tool_calls": [{"id": "shot1", "type": "function", "function": {"name": shot.name, "arguments": "{}"}}]},
+               {"content": "First answer."}, {"content": "Second answer."}]
+
+    class Model:
+        def respond(self, messages, tools, *args, **kwargs):
+            return replies.pop(0)
+
+    harness.model = Model()
+    token = "artifact-placement-fixture" * 2
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("take a screenshot")
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            draft.press("Enter")
+            conversation = page.locator("#conversation")
+            expect(conversation).to_contain_text("First answer.", timeout=15000)
+            expect(page.locator(".artifact-image")).to_have_count(1, timeout=10000)
+            draft.fill("thanks, anything else?")
+            draft.press("Enter")
+            expect(conversation).to_contain_text("Second answer.", timeout=15000)
+            order = page.evaluate("""() => {
+                const image = document.querySelector('.artifact-image');
+                const step = document.querySelector('.tool-step');
+                const later = [...document.querySelectorAll('.user-message')].at(-1);
+                const before = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+                return {afterStep: before(step, image), beforeNextMessage: before(image, later)};
+            }""")
+            assert order == {"afterStep": True, "beforeNextMessage": True}
+            expect(page.locator(".artifact-image")).to_have_count(1)
+        finally:
+            browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_an_attached_image_is_previewed_sent_with_the_message_and_stays_under_it(tmp_path):
+    import base64
+    token = "image-attach-fixture" * 3
+    harness = build_harness(tmp_path)
+    seen = []
+
+    def respond(messages, *args, **kwargs):
+        seen.append(sum(1 for m in messages if isinstance(m.get("content"), list)
+                        for p in m["content"] if p.get("type") == "image_url"))
+        return {"content": f"Reply {len(seen)}."}
+
+    harness.model = SimpleNamespace(respond=respond)
+    # A real 1x1 PNG, so the browser can decode the preview.
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    (tmp_path / "bug.png").write_bytes(png)
+    (tmp_path / "notes.gif").write_bytes(b"GIF89a")
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            page = browser.new_page()
+            page.goto(base)
+            draft = page.get_by_role("textbox", name="Message", exact=True)
+            draft.fill("What is wrong here?")
+            draft.press("Enter")
+            page.get_by_label("Service token").fill(token)
+            page.get_by_role("button", name="Connect", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            picker = page.locator("#compose input[type=file]")
+            picker.set_input_files(str(tmp_path / "notes.gif"))
+            expect(page.get_by_label("Attached images")).to_have_count(0)
+            picker.set_input_files(str(tmp_path / "bug.png"))
+            preview = page.get_by_label("Attached images").get_by_role("img", name="bug.png")
+            expect(preview).to_be_visible()
+            expect(draft).to_have_value("What is wrong here?")
+            page.get_by_role("button", name="Send").click()
+            expect(page.locator("#conversation")).to_contain_text("Reply 1.")
+            expect(page.get_by_label("Attached images")).to_have_count(0)
+            sent = page.locator("#conversation .sent-images img")
+            expect(sent).to_have_count(1)
+            draft.fill("Thanks")
+            draft.press("Enter")
+            expect(page.locator("#conversation")).to_contain_text("Reply 2.")
+            expect(sent).to_have_count(1)
+            assert page.evaluate("document.querySelector('#conversation .sent-images img').naturalWidth") == 1
+            assert seen == [1, 0], "the model saw the picture with its own request only"
+        finally:
+            browser.close()
+            harness.store.close()
+
+
+FAKE_SPEECH = """
+window.__heard = [];
+window.SpeechRecognition = class {
+  start() {
+    const said = window.__heard.length ? window.__heard.shift() : "";
+    setTimeout(() => said ? this.onresult?.({results: [[{transcript: said}]]}) : this.onerror?.({error: "no-speech"}), 30);
+  }
+  abort() {}
+};
+Object.defineProperty(window, "speechSynthesis", {configurable: true,
+  value: {cancel() {}, speak(line) { window.__spoken = (window.__spoken || []).concat(line.text); setTimeout(() => line.onend?.(), 10); }}});
+"""
+
+
+@pytest.mark.skipif(not os.environ.get("HARNESS_TEST_CHROME"), reason="requires headless Chrome")
+def test_a_phone_approves_by_tap_sees_changes_made_elsewhere_and_approves_by_voice_only_after_yes(tmp_path):
+    import time
+    from uuid import uuid4
+    from tests.integration.test_permission_modes import Scripted, editing_harness
+    model = Scripted(("repo__edit", {"path": "app.py", "old_text": "old", "new_text": "new"}),
+                     ("repo__edit", {"path": "app.py", "old_text": "new", "new_text": "newer"}),
+                     ("repo__edit", {"path": "app.py", "old_text": "newer", "new_text": "newest"}))
+    harness, sid, project = editing_harness(tmp_path, model)
+    token = "phone-approval-fixture" * 2
+
+    def wait_for(check):
+        for _ in range(200):
+            state = harness.get("local", sid)
+            if check(state):
+                return state
+            time.sleep(0.05)
+        raise AssertionError(harness.get("local", sid)["status"])
+
+    harness.turn("local", sid, "rename", harness.get("local", sid)["revision"], uuid4().hex)
+    with serve(create_app(harness, {"local": token})) as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["HARNESS_TEST_CHROME"])
+        try:
+            first = wait_for(lambda s: s["status"] == "awaiting_approval")
+            context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            context.add_init_script(FAKE_SPEECH)
+            page = context.new_page()
+            assert page.request.post(base + "/auth/login", data={"token": token},
+                                     headers={"Origin": base}).ok
+            page.goto(base + "/?session=" + sid + "&approve=1")
+            screen = page.get_by_role("dialog", name="Phone approval")
+            expect(screen).to_contain_text("Novex needs your approval")
+            expect(screen).to_contain_text("version " + str(first["revision"]))
+            expect(screen).to_contain_text("app.py")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            if os.environ.get("HARNESS_TEST_SCREENSHOT"):
+                page.screenshot(path=os.environ["HARNESS_TEST_SCREENSHOT"])
+            # A tap approves; the next proposal is shown without a warning.
+            screen.get_by_role("button", name="Approve action").click()
+            expect(screen).to_contain_text("+ newer")
+            expect(screen.get_by_role("alert")).to_have_count(0)
+            wait_for(lambda s: s["status"] == "awaiting_approval" and s["revision"] > first["revision"])
+            assert (project / "app.py").read_text() == "value = 'new'\n"
+            # Answered elsewhere (the terminal): the phone flags the newer proposal before anything more.
+            second = harness.get("local", sid)
+            harness.decide("local", sid, "approve", second["revision"], uuid4().hex)
+            expect(screen.get_by_role("alert")).to_contain_text("The change was updated. Review it again.")
+            expect(screen).to_contain_text("+ newest")
+            screen.get_by_role("button", name="OK", exact=True).click()
+            # Voice: "approve" is read back; silence instead of "yes" sends nothing.
+            third = wait_for(lambda s: s["status"] == "awaiting_approval" and s["revision"] > second["revision"])
+            page.evaluate("window.__heard.push('Approve.', '')")
+            screen.get_by_role("button", name="Answer by voice").click()
+            expect(screen.get_by_role("status")).to_contain_text("Not confirmed. Nothing was sent.")
+            spoken = page.evaluate("window.__spoken")
+            assert spoken == ["Approve Update to app.py, version " + str(third["revision"]) + "? Say yes to confirm."]
+            assert harness.get("local", sid)["revision"] == third["revision"]
+            page.evaluate("window.__heard.push('approve', 'Yes')")
+            screen.get_by_role("button", name="Answer by voice").click()
+            expect(screen).to_contain_text("Nothing is waiting")
+            wait_for(lambda s: s["status"] == "done")
+            assert (project / "app.py").read_text() == "value = 'newest'\n"
+            screen.get_by_role("button", name="Open the chat").click()
+            expect(screen).to_have_count(0)
+            assert "approve=" not in page.url
+            # The account panel offers notifications for this device.
+            page.get_by_role("button", name="Open sidebar").click()
+            page.get_by_role("button", name="Workspace connection").click()
+            expect(page.get_by_role("region", name="Approval notifications")).to_contain_text("seconds")
+        finally:
+            browser.close()

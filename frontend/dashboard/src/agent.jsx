@@ -1,7 +1,8 @@
 // Agent-style transcript pieces: tool steps, thinking, approvals, the mode picker and the usage footer.
-import {useEffect, useState} from "react";
-import {Brain, Check, ChevronRight, Gauge, ShieldAlert, Sparkles, TerminalSquare, X} from "lucide-react";
+import {useEffect, useRef, useState} from "react";
+import {Brain, Check, ChevronRight, Gauge, Mic, ShieldAlert, Sparkles, TerminalSquare, X} from "lucide-react";
 import * as ws from "./workspace.js";
+import {confirmed, listen, say, spokenChoice, voiceSupported} from "../../audio/approval-voice.js";
 
 const VERBS = {
   repo__ls: "List", repo__read: "Read", repo__write: "Write", repo__edit: "Update", repo__shell: "Host shell", repo__verify: "Verify in Docker",
@@ -56,8 +57,8 @@ function summary(result, name) {
 // Turn the stored history into rows: messages, and tool calls joined with their results.
 export function timeline(history) {
   const rows = [], calls = new Map();
-  for (const m of history || []) {
-    if (m.role === "user" && typeof m.content === "string" && m.content) rows.push({type: "user", text: m.content});
+  for (const [index, m] of (history || []).entries()) {
+    if (m.role === "user" && typeof m.content === "string" && m.content) rows.push({type: "user", text: m.content, index});
     else if (m.role === "assistant") {
       if (typeof m.content === "string" && m.content) rows.push({type: "assistant", text: m.content});
       for (const call of m.tool_calls || []) {
@@ -103,7 +104,8 @@ function Helpers({row, helpers, findings}) {
   return <><ul className="helpers" aria-label="Helpers">{rows.map(h => <li key={h.index} className={"helper " + h.status}>
     <span className="helper-mark" aria-label={h.status}>{HELPER_MARK[h.status] || "·"}</span>
     {h.role && <b>{h.role}</b>}<span className="helper-topic">{h.objective}</span>
-    <small>{[typeof h.reads === "number" ? h.reads + " reads" : "", h.tokens ? tokens(h.tokens) + " tokens" : "", h.proposed ? h.proposed + " change" + (h.proposed === 1 ? "" : "s") + " proposed" : "",
+    <small>{[h.status === "working" && h.doing ? (h.doing === "thinking" ? "thinking…" : "now: " + h.doing.tool + (h.doing.target ? " " + h.doing.target : "")) : "",
+      typeof h.reads === "number" ? h.reads + (h.limit ? "/" + h.limit : "") + " reads" : "", h.tokens ? tokens(h.tokens) + " tokens" : "", h.proposed ? h.proposed + " change" + (h.proposed === 1 ? "" : "s") + " proposed" : "",
       h.shared ? "shared " + h.shared + " finding" + (h.shared === 1 ? "" : "s") : "",
       typeof h.seconds === "number" ? h.seconds.toFixed(1) + "s" : "", h.stopped ? "stopped at " + h.stopped + " limit" : "",
       h.error || ""].filter(Boolean).join(" · ")}</small></li>)}</ul>
@@ -194,6 +196,69 @@ export function ApprovalCard({session, onAction}) {
   </div>;
 }
 
+// What a spoken read-back calls the waiting action, such as "Update · server.py".
+export function actionLabel(call) {
+  const path = String(call?.arguments?.path || "");
+  const file = path.split(/[\\/]/).pop();
+  return (VERBS[call?.tool] || call?.tool || "this action") + (file ? " to " + file : "");
+}
+
+const SPOKEN = {approve: "Approve", skip: "Skip", cancel: "Cancel the request at"};
+
+// Full-screen approval for a phone opened from a notification. Decisions use the same endpoint and
+// revision check as every other client; a voice choice is read back and needs a spoken "yes".
+export function PhoneApproval({session, onAction, onClose}) {
+  // The proposal the person has seen. It changes without them only when another client answered it,
+  // so a different proposal then is flagged; after their own decision the next one is simply shown.
+  const waiting = session?.status === "awaiting_approval";
+  const [known, setKnown] = useState(() => waiting ? session.pending?.id : null);
+  const decided = useRef(null);
+  const [hint, setHint] = useState("");
+  const [listening, setListening] = useState(false);
+  const current = waiting ? session.pending?.id : null;
+  // After the person's own decision (or when nothing was waiting at first), the next proposal is just shown.
+  useEffect(() => { if (current && current !== known && known === decided.current) setKnown(current); }, [current, known]);
+  const moved = !!current && known !== null && current !== known && known !== decided.current;
+  const decide = async (action, seen) => { decided.current = seen.pending?.id ?? null; await onAction(action, seen); };
+  async function speak() {
+    if (listening || !waiting || moved) return;
+    const seen = session;
+    setListening(true);
+    try {
+      setHint("Listening… say approve, skip or cancel.");
+      const action = spokenChoice(await listen(8));
+      if (!action) { setHint("I didn't catch approve, skip or cancel. Nothing was sent."); return; }
+      const question = SPOKEN[action] + " " + actionLabel(seen.pending) + ", version " + seen.revision + "? Say yes to confirm.";
+      setHint(question);
+      await say(question);
+      setHint("Listening for yes…");
+      if (!confirmed(await listen(10))) { setHint("Not confirmed. Nothing was sent."); return; }
+      const now = ws.snapshot().session;
+      if (now?.id !== seen.id || now.revision !== seen.revision || now.status !== "awaiting_approval") {
+        setHint("The change was updated. Review it again."); return;
+      }
+      await decide(action, seen);
+      setHint("");
+    } catch (e) { setHint(e.message || String(e)); }
+    finally { setListening(false); }
+  }
+  return <div className="phone-approval" role="dialog" aria-modal="true" aria-label="Phone approval">
+    <header><ShieldAlert size={18}/><b>{waiting ? "Novex needs your approval" : "Nothing is waiting"}</b>
+      {waiting && <span className="version">version {session.revision}</span>}
+      <button className="icon-button" aria-label="Close approval" onClick={onClose}><X size={18}/></button></header>
+    {moved && <p className="phone-note" role="alert">The change was updated. Review it again.
+      <button className="secondary" onClick={() => setKnown(current)}>OK</button></p>}
+    {waiting ? <ApprovalCard key={session.pending?.id} session={session} onAction={action => decide(action, session)}/> :
+      <div className="phone-idle"><p>This approval was already answered, or the request moved on.</p>
+        <button className="secondary" onClick={onClose}>Open the chat</button></div>}
+    {waiting && voiceSupported() && <div className="phone-voice">
+      <button className={"secondary" + (listening ? " listening" : "")} disabled={listening} onClick={speak}>
+        <Mic size={16}/>{listening ? "Listening…" : "Answer by voice"}</button>
+      {hint && <p role="status">{hint}</p>}
+    </div>}
+  </div>;
+}
+
 export function ModePicker({session, disabled}) {
   const mode = ws.modeOf(session);
   const change = value => ws.setMode(session, value).catch(ws.warn);
@@ -257,7 +322,7 @@ export function UsagePanel({state, session}) {
     ["Tokens", `${tokens(usage.input)} in · ${tokens(usage.output)} out · ${tokens(usage.reasoning)} thinking · ${tokens(usage.cached)} cached`],
     ["Cost", money(usage.cost) + (usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced calls)` : "")],
     ["Model calls", String(usage.calls || 0)]];
-  if (call) rows.push(["Last call", `${call.model} · ${tokens(call.input)} in · ${tokens(call.output)} out · ${money(call.cost)} · ${seconds(call.ms)}` +
+  if (call) rows.push(["Last call", `${call.model || "model not reported"} · ${tokens(call.input)} in · ${tokens(call.output)} out · ${money(call.cost)} · ${seconds(call.ms)}` +
     (call.reported ? "" : " · no usage reported")]);
   return <div className="usage-panel">
     {rows.map(([k, v]) => <p key={k}><b>{k}</b><span>{v}</span></p>)}

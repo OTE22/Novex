@@ -23,11 +23,18 @@ CREATE TABLE IF NOT EXISTS quality_signals (
 CREATE TABLE IF NOT EXISTS quality_outcomes (
     session TEXT, seq BIGINT, owner TEXT, declined INTEGER, failed_last INTEGER, unverified INTEGER,
     tokens BIGINT, model_ms BIGINT, PRIMARY KEY(session,seq));
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY, owner TEXT NOT NULL, created DOUBLE PRECISION);
+CREATE TABLE IF NOT EXISTS push_alerts (
+    session TEXT, revision BIGINT, sent DOUBLE PRECISION, PRIMARY KEY(session,revision));
 """
+# Devices one owner may register for approval notifications.
+PUSH_DEVICES = 10
 
 
 class Coordination:
-    """Bind a dedicated regional store, enforce workspace quotas and track device replay positions."""
+    """Bind a dedicated regional store, enforce workspace quotas, track device replay positions and keep the
+    push addresses of devices that asked to be told about approvals, with the approvals already announced."""
 
     def __init__(self, store):
         self.store = store
@@ -148,3 +155,39 @@ class Coordination:
     def release(self, sid, token):
         with self.store._connection(write=True) as db:
             db.execute("DELETE FROM worker_claims WHERE session=? AND token=?", (sid, token))
+
+    def subscribe(self, owner, endpoint):
+        """Register a device's push address for ``owner``; re-registering moves it to this owner."""
+        with self.store._connection(write=True) as db:
+            known = db.execute("SELECT owner FROM push_subscriptions WHERE endpoint=?", (endpoint,)).fetchone()
+            if not known or known["owner"] != owner:
+                count = db.execute("SELECT COUNT(*) AS n FROM push_subscriptions WHERE owner=?", (owner,)).fetchone()
+                if count["n"] >= PUSH_DEVICES:
+                    raise Conflict(f"At most {PUSH_DEVICES} devices may get notifications. Turn one off first.")
+            db.execute("""INSERT INTO push_subscriptions VALUES(?,?,?) ON CONFLICT(endpoint)
+                          DO UPDATE SET owner=excluded.owner, created=excluded.created""", (endpoint, owner, time()))
+
+    def unsubscribe(self, owner, endpoint=None):
+        """Forget one of ``owner``'s push addresses, or all of them; returns how many were removed."""
+        with self.store._connection(write=True) as db:
+            if endpoint is None:
+                return db.execute("DELETE FROM push_subscriptions WHERE owner=?", (owner,)).rowcount
+            return db.execute("DELETE FROM push_subscriptions WHERE owner=? AND endpoint=?", (owner, endpoint)).rowcount
+
+    def subscriptions(self, owner):
+        with self.store._connection() as db:
+            rows = db.execute("SELECT endpoint FROM push_subscriptions WHERE owner=? ORDER BY created", (owner,))
+            return [row["endpoint"] for row in rows]
+
+    def forget_endpoint(self, endpoint):
+        """Drop an address the push service reports as gone."""
+        with self.store._connection(write=True) as db:
+            db.execute("DELETE FROM push_subscriptions WHERE endpoint=?", (endpoint,))
+
+    def claim_alert(self, session, revision):
+        """Record that the approval at (session, revision) is being announced; False if it already was."""
+        with self.store._connection(write=True) as db:
+            if db.execute("SELECT 1 FROM push_alerts WHERE session=? AND revision=?", (session, revision)).fetchone():
+                return False
+            db.execute("INSERT INTO push_alerts VALUES(?,?,?)", (session, revision, time()))
+            return True

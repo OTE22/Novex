@@ -83,6 +83,13 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .composer textarea { display: block; width: 100%; border: 0; background: transparent; outline: none; padding: 2px 8px; resize: none; min-height: 32px; max-height: 160px; line-height: 1.5; font-size: 16px; }
 .composer textarea::placeholder { color: #757e77; }
 .composer-controls { display: flex; gap: 5px; align-items: center; margin-top: 13px; }
+.composer.dragging { border-color: #18705a; box-shadow: 0 0 0 3px #18705a22; }
+.attachments { display: flex; gap: 8px; flex-wrap: wrap; padding: 0 8px 10px; }
+.attachment { position: relative; margin: 0; width: 64px; height: 64px; border-radius: 10px; overflow: hidden; border: 1px solid #d8dfd7; background: #f4f6f3; }
+.attachment img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.attachment .remove { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border: 0; border-radius: 50%; display: grid; place-items: center; background: #1d2a22cc; color: #fff; cursor: pointer; padding: 0; }
+.sent-images { align-self: flex-end; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; max-width: 86%; }
+.sent-images img { max-width: 220px; max-height: 220px; border-radius: 12px; border: 1px solid #d8dfd7; display: block; }
 .tools-button { font-size: 12px; font-weight: 500; border: 1px solid var(--faint); padding: 5px 9px; color: #525f55; background: #fff; }
 .voice-settings { width: 29px; }
 .mic { margin-right: 3px; }
@@ -270,8 +277,9 @@ summary { cursor: pointer; }
 .checkpoint ul { margin: 0 0 8px; padding-left: 18px; }
 .checkpoint small { color: var(--muted, #666); }
 
+.artifacts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 2px 0 10px 22px; }
 .artifact-image { margin: 8px 0; }
-.artifact-image img { max-width: 100%; border: 1px solid var(--line, #e5e5e5); border-radius: 10px; display: block; }
+.artifact-image img { max-width: 100%; max-height: 420px; object-fit: contain; border: 1px solid var(--line, #e5e5e5); border-radius: 10px; display: block; }
 .artifact-image figcaption { font-size: 12px; color: var(--muted, #666); margin-top: 4px; }
 .helpers { list-style: none; margin: 2px 0 0; padding-left: 22px; font: 12.5px/1.6 var(--mono); color: var(--muted); }
 .helper { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
@@ -284,3 +292,44 @@ summary { cursor: pointer; }
 .findings { list-style: none; margin: 2px 0 0; padding-left: 22px; font: 12.5px/1.6 var(--mono); color: var(--muted); }
 .findings li::before { content: "↳ "; }
 .findings b { color: var(--ink); font-weight: 600; }
+
+/* Phone approval (opened from a notification) and the notification setting */
+.phone-approval { position: fixed; inset: 0; z-index: 60; overflow-y: auto; background: #fdfefc;
+  padding: 12px 14px calc(16px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 10px; }
+.phone-approval header { display: flex; align-items: center; gap: 8px; font-size: 16px; }
+.phone-approval header b { flex: 1; }
+.phone-approval .version { font: 12px var(--mono); color: var(--muted); }
+.phone-approval .approval-card { flex: 1; display: flex; flex-direction: column; }
+.phone-approval .approval-card pre { max-height: none; }
+.phone-approval .choices { position: sticky; bottom: 0; margin-top: auto; padding-top: 10px; background: inherit; flex-direction: column; }
+.phone-approval .choices button { width: 100%; min-height: 48px; font-size: 16px; justify-content: center; }
+.phone-approval .phone-note { margin: 0; padding: 8px 10px; border-radius: 10px; background: #fff3d6; color: #7a4b00; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-voice button { width: 100%; min-height: 48px; font-size: 16px; justify-content: center; }
+.phone-voice .listening { outline: 2px solid #a78bfa; }
+.phone-voice p { margin: 6px 0 0; color: var(--muted); }
+.phone-idle { display: grid; gap: 12px; padding: 24px 4px; }
+.notifications { border-top: 1px solid var(--faint); padding-top: 10px; display: grid; gap: 8px; }
+.notifications h4 { margin: 0; font-size: 14px; }
+.notifications .toggle { display: flex; align-items: center; gap: 8px; font-weight: 550; }
+@media (prefers-color-scheme: dark) {
+  .phone-approval { background: #1c1c1a; }
+  .phone-approval .phone-note { background: #3a2f17; color: #f0c477; }
+}
+
+/* Phones: keep every control on screen ------------------------------------------------------------------------ */
+@media(max-width:760px) {
+  html, body { overflow-x: hidden; }
+  .composer { padding: 12px 10px 9px; border-radius: 20px; }
+  .composer-controls { flex-wrap: wrap; row-gap: 8px; margin-top: 10px; }
+  .composer-controls .mode-picker { flex: 1 1 40%; min-width: 0; }
+  .composer-controls .mode-picker select { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-controls .mic, .composer-controls .send { flex: none; }
+  .composer-controls .icon-button, .composer-controls .send { min-width: 36px; min-height: 36px; }
+  .statusbar { flex-wrap: wrap; gap: 4px 12px; padding-inline: 10px; text-align: center; }
+  .usage-footer { gap: 4px 10px; }
+  .approval-card, .tool-step, .thread p, .thread li { overflow-wrap: anywhere; }
+  .thread pre { max-width: 100%; overflow-x: auto; }
+  .diff { overflow-x: auto; }
+  .usage-panel .context-meter { flex-wrap: wrap; min-width: 0; }
+  .usage-panel .context-meter .bar { width: min(120px, 100%); }
+}

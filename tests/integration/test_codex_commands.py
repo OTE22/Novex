@@ -72,20 +72,23 @@ def test_real_cli_and_terminal_controls(tmp_path):
                                   env=env, cwd=tmp_path, text=True, check=True, timeout=20).stdout
         result = json.loads(cli("exec", "Summarize", "--command-id", "same"))
         assert result["status"] == "done" and result["message"] == "fixture answer"
-        assert json.loads(cli("e", "Summarize", "--command-id", "same"))["id"] == result["id"]
+        assert json.loads(cli("exec", "Summarize", "--command-id", "same"))["id"] == result["id"]
+        renamed = subprocess.run([sys.executable, "-m", "voice_agent.cli", "e", "Summarize"], capture_output=True,
+                                 env=env, cwd=tmp_path, text=True, timeout=20)
+        assert renamed.returncode and "novex e is now novex exec" in renamed.stderr
         assert harness.model.respond.call_count == 1
         assert json.loads(cli("doctor"))["ready"]["status"] == "ready"
-        commands = ["/help codex", "/rename Meeting", "/mcp verbose", "/permissions read-only", "/goal Ship notes", "/goal",
-                    "/memories set language Arabic", "/memories", "/memories forget language", "/recap", "/subagents",
-                    "/init", "/export summary.md", "/export summary.md", "/feedback report.json",
-                    "/presets save brief Explain briefly", "/presets", "/fork", "/sessions", "/quit"]
+        commands = ["/help codex", "/rename Meeting", "/tools verbose", "/permissions read-only", "/goal Ship notes", "/goal",
+                    "/memory set language Arabic", "/memory", "/memory forget language", "/recap", "/subagents",
+                    "/init", "/export summary.md", "/export summary.md", "/diagnostics report.json", "/stats",
+                    "/presets save brief Explain briefly", "/presets", "/fork", "/sessions", "/exit"]
         out = cli("resume", result["id"], stdin="\n".join(commands)+"\n")
         assert "Ship notes" in out and "Arabic" in out and "Explain briefly" in out and "Meeting" in out
         assert "Deferred integrations" in out and "/setup-default-sandbox" in out
         assert (tmp_path/"AGENTS.md").exists()
         assert "fixture answer" in (tmp_path/"summary.md").read_text()
         assert "fixture answer" not in (tmp_path/"report.json").read_text()
-        assert len(json.loads(cli("agents"))) == 2 and harness.store.notes("alice") == {}
+        assert len(json.loads(cli("list"))) == 2 and harness.store.notes("alice") == {}
         old = harness.get("alice", result["id"])
         for operation in ("fork", "resume"):
             later = json.loads(cli("exec", operation, old["id"], "Next question", "--revision", str(old["revision"])))
@@ -149,9 +152,9 @@ def test_optional_editor_executes_configured_binding(tmp_path, monkeypatch):
     from voice_agent.presentation.cli.editor import bindings_for, editor_command
     monkeypatch.setenv("VOICE_AGENT_CLIENT_DATA", str(tmp_path))
     assert editor_command("/vim","on") == "Vim mode on"
-    mapping = editor_command("/keymap","bind c-g /usage")
+    mapping = editor_command("/keymap","bind c-g /cost")
     with create_pipe_input() as stream:
         session = PromptSession(input=stream, output=DummyOutput(), key_bindings=bindings_for(mapping), vi_mode=True)
         stream.send_text("\x07")
-        assert session.prompt() == "/usage"
+        assert session.prompt() == "/cost"
     assert editor_command("/keymap","unbind c-g") == {}

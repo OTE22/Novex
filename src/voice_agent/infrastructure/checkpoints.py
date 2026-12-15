@@ -61,6 +61,14 @@ class FileCheckpoints:
             os.replace(partial, blob)
         return digest
 
+    def content(self, sid, digest):
+        """The stored bytes for ``digest``, or None when the copy is missing or damaged."""
+        try:
+            data = (self._dir(sid) / digest).read_bytes()
+        except (OSError, ValueError):
+            return None
+        return data if sha256(data).hexdigest() == digest else None
+
     def restore(self, sid, target, digest):
         """Put back the version with this hash; None deletes a file that an edit created."""
         target = Path(target)

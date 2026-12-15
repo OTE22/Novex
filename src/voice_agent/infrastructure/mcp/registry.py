@@ -63,29 +63,42 @@ class MCPRegistry:
     """Lists allowed MCP tools and invokes their real, advertised names over HTTP or a local process."""
 
     def __init__(self, servers):
-        self.servers = servers
         self.workspace_scope = None
-        self.routes = {}
-        self.route_server = {}
         self.stdio = None
+        # Tokens saved through ``novex mcp add``, by credential variable name. They take precedence over the
+        # environment, like saved provider keys.
+        self.secrets = {}
         # The planning catalog is reused briefly; session copies share it. Dispatch never relies on it.
         self.catalog_seconds = CATALOG_SECONDS
         self._catalog = {"at": None, "tools": None, "lock": Lock()}
         # In-process read tools (installed skills): a function returning name -> (Tool, handler). No server needed.
         self.local = dict
-        if any(config.command for config in servers.values()):
-            from voice_agent.infrastructure.mcp.stdio import StdioSessions
-            self.stdio = StdioSessions()
-        # Confirm tools of local servers that the auto permission mode may run without asking.
-        self.auto_tools = frozenset(f"{server}__{name}" for server, config in servers.items()
-                                    if config.command for name in config.auto_mode)
+        self.configure(servers)
+
+    def configure(self, servers):
+        """Use a new set of servers. Validated in full before anything changes; the cached catalog is dropped."""
+        routes, route_server = {}, {}
         for server, config in servers.items():
             for name in config.tools:
                 alias = f"{server}__{name}"
-                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", alias) or alias in self.routes:
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", alias) or alias in routes:
                     raise ValueError(f"Invalid or duplicate model tool name: {alias}")
-                self.routes[alias] = (config, name)
-                self.route_server[alias] = server
+                routes[alias] = (config, name)
+                route_server[alias] = server
+        if any(config.command for config in servers.values()) and self.stdio is None:
+            from voice_agent.infrastructure.mcp.stdio import StdioSessions
+            self.stdio = StdioSessions()
+        self.servers, self.routes, self.route_server = servers, routes, route_server
+        # Confirm tools of local servers that the auto permission mode may run without asking.
+        self.auto_tools = frozenset(f"{server}__{name}" for server, config in servers.items()
+                                    if config.command for name in config.auto_mode)
+        with self._catalog["lock"]:
+            self._catalog.update(at=None, tools=None)
+
+    def headers(self, config):
+        if config.token_env and self.secrets.get(config.token_env):
+            return {"Authorization": "Bearer " + self.secrets[config.token_env]}
+        return bearer_headers(config.token_env)
 
     def for_session(self, owner, sid):
         if not any(config.session_workspace for config in self.servers.values()):
@@ -97,7 +110,7 @@ class MCPRegistry:
     @asynccontextmanager
     async def _connect(self, config, timeout=30):
         limits = httpx.Timeout(timeout, connect=min(timeout, 10))
-        async with httpx.AsyncClient(headers=bearer_headers(config.token_env), timeout=limits) as http:
+        async with httpx.AsyncClient(headers=self.headers(config), timeout=limits) as http:
             async with streamable_http_client(config.url, http_client=http) as (reader, writer, _):
                 async with ClientSession(reader, writer) as client:
                     await client.initialize()

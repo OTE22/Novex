@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+from voice_agent.domain.entities.conversation_turn import MAX_TURN_CHARACTERS
+
 
 def git(root, *args):
     result = subprocess.run(["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs", *args],
@@ -71,12 +73,35 @@ def clipboard(text):
     subprocess.run([executable, *args], input=text.encode(encoding), check=True, timeout=10)
 
 
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+MAX_IMAGES, IMAGE_BYTES = 4, 2 * 1024 * 1024
+
+
 class TerminalWorkspace:
-    """Tracks client-local working directories and unsent file mentions by harness session."""
+    """Tracks client-local working directories, unsent file mentions and images attached to the next message,
+    by harness session."""
 
     def __init__(self):
         self.directories = {}
         self.mentions = {}
+        self.images = {}
+
+    def attach(self, sid, value):
+        """Queue an image file for the session's next message; returns the queued images."""
+        target = (self.root(sid) / Path(value.strip().strip("\"'")).expanduser()).resolve(strict=True)
+        media = IMAGE_TYPES.get(target.suffix.lower())
+        if not target.is_file() or not media:
+            raise ValueError("Attach a PNG, JPEG or WebP image file.")
+        queued = self.images.setdefault(sid, [])
+        if len(queued) >= MAX_IMAGES:
+            raise ValueError(f"Attach at most {MAX_IMAGES} images to one message.")
+        with target.open("rb") as source:
+            data = source.read(IMAGE_BYTES + 1)
+        if not data or len(data) > IMAGE_BYTES:
+            raise ValueError(f"{target.name} is empty or larger than 2 MiB.")
+        import base64
+        queued.append({"media_type": media, "data": base64.b64encode(data).decode(), "name": target.name})
+        return queued
 
     def root(self, sid):
         return self.directories.get(sid, Path.cwd())
@@ -95,18 +120,18 @@ class TerminalWorkspace:
         if not target.is_relative_to(root) or not target.is_file():
             raise ValueError("Choose a regular text file inside the terminal workspace.")
         with target.open("rb") as source:
-            data = source.read(8001)
-        if len(data) > 8000:
+            data = source.read(MAX_TURN_CHARACTERS + 1)
+        if len(data) > MAX_TURN_CHARACTERS:
             raise ValueError("File is too large for one harness turn.")
         body = f"\n\nFile {target.relative_to(root)}\n" + data.decode("utf-8-sig")
-        if len(body) >= 2000:
+        if len(body) >= MAX_TURN_CHARACTERS:
             raise ValueError("File is too large for one harness turn.")
         self.mentions[sid] = body
 
     def compose(self, sid, text):
         body = text + self.mentions.get(sid, "")
-        if len(body) > 2000:
-            raise ValueError("The prompt and attachment exceed the 2000-character turn limit.")
+        if len(body) > MAX_TURN_CHARACTERS:
+            raise ValueError(f"The prompt and attachment exceed the {MAX_TURN_CHARACTERS}-character turn limit.")
         return body
 
     def write_new(self, sid, filename, content):

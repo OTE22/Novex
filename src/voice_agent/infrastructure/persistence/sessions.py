@@ -13,6 +13,7 @@ from uuid import uuid4
 from voice_agent.domain import Conflict, Missing
 from voice_agent.domain.events import session_event
 from voice_agent.infrastructure.persistence.storage import connection
+from voice_agent.infrastructure.persistence.migrations import migrate, status as schema_status
 from voice_agent.infrastructure.persistence.coordination import Coordination, SCHEMA
 from voice_agent.infrastructure.feedback import SCHEMA as FEEDBACK_SCHEMA, withdraw
 
@@ -78,9 +79,12 @@ class SessionStore:
                     PRIMARY KEY(owner,scope,id));
                 CREATE INDEX IF NOT EXISTS learning_lookup ON learning_items(owner,scope,status,version);
                 CREATE INDEX IF NOT EXISTS learning_source ON learning_items(session);
+                CREATE TABLE IF NOT EXISTS eval_cases (
+                    owner TEXT, id TEXT, created DOUBLE PRECISION, data TEXT, result TEXT, PRIMARY KEY(owner,id));
             """)
             db.executescript(SCHEMA)
             db.executescript(FEEDBACK_SCHEMA)
+            migrate(db)
             if workspace is None and db.execute("SELECT 1 FROM workspace_binding").fetchone():
                 raise ValueError("This is a regional workspace database.")
         if workspace:
@@ -105,6 +109,11 @@ class SessionStore:
     def ping(self):
         with self._connection() as db:
             db.execute("SELECT 1").fetchone()
+
+    def schema(self):
+        """The applied and latest schema versions of this database."""
+        with self._connection() as db:
+            return schema_status(db)
 
     def close(self):
         with self._writer:
@@ -147,7 +156,7 @@ class SessionStore:
         with self._connection() as db:
             return self._learning_rows(db, owner, scope, active)
 
-    def command(self, owner, session_id, key, request, transition, *, learning_scope=None):
+    def command(self, owner, session_id, key, request, transition, *, learning_scope=None, artifacts=()):
         if not isinstance(key, str) or not key.strip() or len(key) > 128:
             raise ValueError("Supply a command ID of 1 to 128 characters.")
         signature = json.dumps(request)
@@ -174,6 +183,8 @@ class SessionStore:
                         session=excluded.session, version=excluded.version, data=excluded.data""",
                         (owner, learning_scope, item["id"], source, item["status"], item["version"], json.dumps(item)))
             self._save(db, owner, state, kind)
+            for artifact, name, encoded in artifacts:
+                db.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (state["id"], artifact, name, encoded))
             share_rating = kind == "session_rated" and self.coordination.quality(db, owner, state)
             if self.feedback and owner == "local" and kind == "session_rated":
                 self.feedback.record(db, state)
@@ -187,6 +198,35 @@ class SessionStore:
             except Exception as exc:
                 logging.getLogger(__name__).warning("Command telemetry failed (%s)", type(exc).__name__)
         return state
+
+    def save_case(self, owner, case):
+        """Keep a test case the owner saved from a turn; saving the same turn again replaces it."""
+        with self._connection(write=True) as db:
+            db.execute("""INSERT INTO eval_cases VALUES(?,?,?,?,NULL) ON CONFLICT(owner,id)
+                          DO UPDATE SET data=excluded.data""", (owner, case["id"], time.time(), json.dumps(case)))
+
+    def eval_cases(self, owner):
+        """The owner's saved cases, oldest first, each with its latest run result (or None)."""
+        with self._connection() as db:
+            rows = db.execute("SELECT data,result FROM eval_cases WHERE owner=? ORDER BY created,id", (owner,))
+            return [{"case": json.loads(row["data"]), "result": json.loads(row["result"]) if row["result"] else None}
+                    for row in rows]
+
+    def remove_case(self, owner, case_id):
+        with self._connection(write=True) as db:
+            return db.execute("DELETE FROM eval_cases WHERE owner=? AND id=?", (owner, case_id)).rowcount
+
+    def record_case_result(self, owner, case_id, result):
+        with self._connection(write=True) as db:
+            db.execute("UPDATE eval_cases SET result=? WHERE owner=? AND id=?", (json.dumps(result), owner, case_id))
+
+    def awaiting_approvals(self, owner=None):
+        """Sessions stopped for approval, as (owner, state) pairs; one owner's only when ``owner`` is given."""
+        sql, args = "SELECT owner,state FROM sessions WHERE status='awaiting_approval'", ()
+        if owner is not None:
+            sql, args = sql + " AND owner=?", (owner,)
+        with self._connection() as db:
+            return [(row["owner"], json.loads(row["state"])) for row in db.execute(sql + " ORDER BY id", args)]
 
     def get(self, owner, sid):
         with self._connection() as db:
@@ -219,7 +259,7 @@ class SessionStore:
                     db.execute("UPDATE receipts SET request='purged', response=? WHERE owner=? AND key=?",
                                (encoded, owner, row["key"]))
             for table in ("events", "artifacts", "activity", "model_continuations", "learning_items",
-                          "device_cursors", "worker_claims", "quality_signals", "quality_outcomes"):
+                          "device_cursors", "worker_claims", "quality_signals", "quality_outcomes", "push_alerts"):
                 db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
             withdraw(db, session=sid)
             db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, owner))
@@ -394,7 +434,7 @@ class SessionStore:
             for sid in expired:
                 withdraw(db, session=sid)
                 for table in ("deliveries", "events", "activity", "artifacts", "model_continuations", "learning_items",
-                              "device_cursors", "worker_claims", "quality_signals", "quality_outcomes"):
+                              "device_cursors", "worker_claims", "quality_signals", "quality_outcomes", "push_alerts"):
                     db.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         return expired

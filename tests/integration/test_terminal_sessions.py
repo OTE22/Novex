@@ -22,20 +22,19 @@ def test_terminal_session_commands_over_http(tmp_path):
     harness.turn("alice", original, "original question", 0, "turn")
     harness.dispatch_one()
     token = "a" * 32
-    commands = ["/help", "/sessions", "/resume", "/history", "/stats", "/usage", "/model", "/clear",
-                "second conversation", "/new", "/history", "/usage", "/resume " + original, "/history",
-                "/resume " + private, "/resume ../configuration", "/bogus", "//literal", "/quit"]
+    commands = ["/help", "/sessions", "/resume", "/history", "/stats", "/context", "/model", "/new",
+                "second conversation", "/new", "/history", "/context", "/resume " + original, "/history",
+                "/resume " + private, "/resume ../configuration", "/bogus", "//literal", "/quit", "/exit"]
     with serve(create_app(harness, {"alice": token, "bob": "b" * 32}, worker=False)) as base:
         result = subprocess.run([sys.executable, "-m", "voice_agent.cli", "resume", original],
                                 input="\n".join(commands) + "\n", text=True, capture_output=True,
                                 env={**os.environ, "VOICE_AGENT_URL": base, "VOICE_AGENT_TOKEN": token,
                                      "NO_PROXY": "127.0.0.1"}, timeout=30, check=True)
         assert "Novex" in result.stdout.splitlines()[0]
-        assert "/resume [ID]" in result.stdout and "Model: unconfigured" in result.stdout
-        assert "/usage, /stats" in result.stdout
-        assert result.stdout.count("User turns: 1") == 2
-        assert result.stdout.count('Reported usage: 17 tokens') == 2
-        assert "User turns: 0" in result.stdout and "Reported usage: unreported" in result.stdout
+        assert "/resume ID" in result.stdout and "Model: unconfigured" in result.stdout
+        assert "Add the session ID: /resume ID" in result.stdout and "/context [explain]" in result.stdout
+        assert "/stats is now /cost." in result.stderr and "/quit is now /exit." in result.stderr
+        assert result.stdout.count("User turns: 1") == 1 and "User turns: 0" in result.stdout
         assert result.stdout.count("[user] original question") == 2 and "No messages yet." in result.stdout
         assert "HTTP 404" in result.stderr and "Unknown command" in result.stderr and "Invalid session ID" in result.stderr
         assert private not in result.stdout
@@ -313,7 +312,7 @@ def test_terminal_usage_thinking_and_budget_commands(tmp_path, monkeypatch, caps
             pass
         sleep(1)
 
-    steps = iter(["first question", "/cost", "/usage", "second question", "/budget", "/budget raise",
+    steps = iter(["first question", "/cost", "/context", "second question", "/budget", "/budget raise",
                   "third question", "/thinking full", "/thinking", "/thinking bogus", "/memory", "/exit"])
 
     def respond(prompt):
@@ -325,11 +324,11 @@ def test_terminal_usage_thinking_and_budget_commands(tmp_path, monkeypatch, caps
     run_terminal(request, sid, "UTC")
     out, err = capsys.readouterr()
     assert "2k in · 100 out · 40 thinking" in out and "Cost        $0.0100" in out
-    assert "Reported usage: 2100 tokens (2k in, 100 out, 40 thinking) · $0.0100" in out
+    assert "User turns: 1" in out and "Last model context (characters):" in out
     assert "Paused:" in out and "session budget" in out and "Budget raised" in out
     assert "Thinking display: full" in out and "Choose off, summary, full or last." in err
     assert f"# Session {sid}" in out and "No model summary yet" in out
-    assert "Project instructions: none" in out and "Saved preferences: 0 (manage with /memories)" in out
+    assert "Project instructions: none" in out and "Saved preferences: 0 (manage with /memory set LABEL TEXT or /memory forget LABEL)" in out
     state = harness.get("local", sid)
     assert state["budget_raises"] == 1 and state["usage"]["calls"] == 2 and state["message"] == "Answer."
     assert (tmp_path / "client" / "terminal.sqlite3").exists()

@@ -79,3 +79,18 @@ def test_artifact_extraction_and_scoped_download(tmp_path):
         path = "/sessions/" + state["id"] + "/artifacts/call-0"
         assert client.get(path,headers={"Authorization":"Bearer "+"a"*32}).content == b"42"
         assert client.get(path,headers={"Authorization":"Bearer "+"b"*32}).status_code == 404
+
+
+def test_the_workspace_page_versions_its_bundle_so_updates_are_not_served_from_cache(tmp_path):
+    import re
+    from fastapi.testclient import TestClient
+    from voice_agent.bootstrap import build_harness
+    from voice_agent.presentation.api import create_app
+    harness = build_harness(tmp_path)
+    try:
+        page = TestClient(create_app(harness, {"local": "x" * 32})).get("/")
+        assert page.headers["cache-control"] == "no-cache"
+        assert re.search(r'src="/assets/dashboard/app\.js\?v=[0-9a-f]{12}"', page.text)
+        assert re.search(r'href="/assets/dashboard/app\.css\?v=[0-9a-f]{12}"', page.text)
+    finally:
+        harness.store.close()

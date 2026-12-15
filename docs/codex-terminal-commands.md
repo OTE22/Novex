@@ -2,6 +2,41 @@
 
 Baseline on December 8, 2026. The local binary identifies itself as `codex-cli 0.171.0`. The first table inventories the public interactive CLI commands in OpenAI's CLI reference. Feature availability varies by build, account and operating system. The second inventory comes from the installed binary's `--help`. Flags, hidden developer commands, plugin-defined commands and desktop-only slash commands are outside these inventories. [OpenAI CLI slash commands](https://developers.openai.com/codex/cli/slash-commands/) · [OpenAI CLI reference](https://developers.openai.com/codex/cli/reference/)
 
+## One name per action (14 December 2026)
+
+The comparison below records how Novex first matched Codex, including its aliases. Since 14 December 2026 every Novex action has exactly one name. A former second name prints the name to use and does nothing else.
+
+| Former name | Use instead |
+|---|---|
+| `/clear` | `/new` |
+| `/agents`, `/resume` without an ID | `/sessions` to list, `/resume ID` to switch |
+| `/btw` | `/side` |
+| `/quit` | `/exit` |
+| `/usage`, `/stats` | `/cost`, and `/context` for context size |
+| `/config` siblings `/debug-config`, `/experimental` | `/config` |
+| `/daemon` | `/doctor` (same as `novex doctor`) |
+| `/apps`, `/mcp verbose` | `/mcp` for servers, `/tools verbose` for schemas |
+| `/memories` | `/memory`, `/memory set LABEL TEXT`, `/memory forget LABEL` |
+| `/feedback` | `/rate`, and `/diagnostics FILE` for the diagnostics file |
+| `/cwd` | `/pwd` |
+| `/pets`, `/clean` | `/pet`, `/stop` |
+| `novex agents`, `novex a`, `novex e`, `novex queue`, `novex features`, `novex tui --session ID` | `novex list`, `novex apply`, `novex exec`, `novex turn`, `novex debug`, `novex resume ID` |
+
+`/diff` still shows Git changes. The session's own edits are `/edits`. A [unit test](../tests/unit/test_command_names.py) fails if two names lead to the same command again.
+
+## Added after the comparison
+
+| Command | What it does |
+|---|---|
+| `novex help`, `novex help COMMAND` | `novex --help` groups every shell command by task. `novex help COMMAND` explains one command, each argument and flag, and gives examples to copy. |
+| `novex mcp add NAME URL`, `tools`, `allow`, `test`, `remove` | Connect a remote MCP server from the shell: Novex asks for the token, lists the tools and asks which to allow. No restart is needed. This replaces editing the service JSON for remote servers. |
+| `novex acp` | Run Novex as an agent inside an editor that speaks the Agent Client Protocol (Zed, JetBrains, Neovim plugins). See the [README](../README.md#use-novex-in-your-editor-zed-jetbrains-neovim). |
+| `/case save`, `/case`, `/case remove ID` | Save the latest request as a test case (`/case save --uses TOOL --contains TEXT`), list cases or remove one; `novex cases run` replays them against the current model. |
+| `/attach FILE`, `/attach clear` | Attach up to four images (PNG, JPEG or WebP, 2 MiB each) to the next message. In the web chat, paste, drop or use the image button. |
+| `/edits`, `/theme`, `novex tui --demo` | Show this session's edits as diffs, switch the dark or light palette, or preview the terminal without a service. |
+
+A typed message may be up to 32,000 characters, from any client. Spoken turns keep a 2,000-character limit.
+
 ## Interactive commands before this change
 
 | Harness status | Commands and scope |
@@ -42,12 +77,12 @@ Of the 64 names in the public CLI table plus the documented `/clean` alias, **56
 | `/learn`, `/improvements`, `/regressions`, `/rollback ID` | [Review a lesson](learning.md), run its isolated Docker checks, approve or reject a version, inspect recurring issues and retire active guidance. |
 | `/ps [ID]`, `/stop ID`, `/clean ID` | List background MCP sandbox handles recorded in this session, query one through its job-status tool, or propose cancellation through its confirmation-gated cancel tool. When several jobs exist, choose the target explicitly. OS terminal processes are outside this registry. |
 | `/voice` | Print a link to the current session's authenticated browser voice controls. The user activates the microphone in the browser. Credentials stay out of the URL. |
-| `/raw`, `/theme`, `/title TEXT`, `/statusline`, `/tui`, `/vim`, `/keymap`, `/pets`, `/pet` | Control terminal output, status colors/fields, title, alternate-screen mode, Vim editing, read-only inspection shortcuts and text companions. Examples include `/theme dark`, `/statusline session revision`, `/tui fullscreen`, `/vim on`, `/keymap bind c-g /usage` and `/pet cat`. Display settings, shortcuts and presets live in the client's SQLite preferences under `VOICE_AGENT_CLIENT_DATA` or `~/.novex/memory`. |
+| `/raw`, `/theme`, `/title TEXT`, `/statusline`, `/tui`, `/vim`, `/keymap`, `/pets`, `/pet` | Control terminal output, status colors/fields, title, alternate-screen mode, Vim editing, read-only inspection shortcuts and text companions. Examples include `/theme dark`, `/statusline session revision`, `/tui fullscreen`, `/vim on`, `/keymap bind c-g /cost` and `/pet cat`. Display settings, shortcuts and presets live in the client's SQLite preferences under `VOICE_AGENT_CLIENT_DATA` or `~/.novex/memory`. |
 | **Deferred** · `/ide`, `/setup-default-sandbox`, `/plugins`, `/hooks`, `/import`, `/logout`, `/fast`, `/daybreak`, `/app` | These need an editor bridge, Codex platform component, trusted extension runtime, external data importer or account/provider integration. Entering any of them explains its dependency. |
 
 ## Shell commands after implementation
 
-**17 of 28 top-level names** have harness equivalents. Use `voice-agent help COMMAND` for exact arguments.
+**17 of 28 top-level names** have harness equivalents. Use `novex help COMMAND` for exact arguments.
 
 | Commands | Harness behavior |
 |---|---|
@@ -63,7 +98,7 @@ Of the 64 names in the public CLI table plus the documented `/clean` alias, **56
 | Parent | Subcommands | Native harness coverage |
 |---|---|---|
 | `exec` | `resume`, `fork`, `review` | All three have harness equivalents. |
-| `mcp` | `list`, `get`, `add`, `remove`, `login`, `logout` | List and get are available. Operators grant or remove tools in the service JSON. Connector authentication belongs to the external provider. |
+| `mcp` | `list`, `get`, `add`, `remove`, `login`, `logout` | `novex mcp list`, `tools`, `add`, `allow`, `test` and `remove` are available. Login and logout belong to the external provider. |
 | `debug` | `models`, `app-server`, `prompt-input` | Models is available. Codex wire-level diagnostics are deferred. |
 | `features` | `list`, `enable`, `disable` | List is available. Provider and service feature settings come from deployment configuration. |
 | `login`, `sandbox`, `debug app-server`, `exec-server` | Respectively `status`, `uninstall`, `send-message-v2`, `forward` | Native Codex management operations are deferred. |

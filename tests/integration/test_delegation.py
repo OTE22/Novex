@@ -75,17 +75,79 @@ def test_one_failed_assistant_does_not_lose_the_others():
 def test_assistants_cannot_reach_write_tools_or_invalid_arguments():
     class Rogue:
         def __init__(self, name, arguments):
-            self.name, self.arguments = name, arguments
+            self.name, self.arguments, self.errors = name, arguments, []
 
         def respond(self, messages, tools, on_text=None):
+            self.errors += [json.loads(m["content"])["error"] for m in messages[-1:] if m["role"] == "tool"]
             return call(self.name, self.arguments) if tools else {"content": "done"}
 
     registry = Registry()
-    for model in (Rogue("write", {}), Rogue("delegate_research", {"objectives": ["x"]}), Rogue("read", {"extra": 1})):
+    for model, told in ((Rogue("write", {}), "Unknown tool write"),
+                        (Rogue("delegate_research", {"objectives": ["x"]}), "Unknown tool delegate_research"),
+                        (Rogue("read", {"extra": 1}), "Allowed arguments: q")):
         result, = DelegatingRegistry(registry, model).invoke(
             DelegatingRegistry(registry, model).discover()["delegate_research"], {"objectives": ["x"]})
-        assert "error" in result
+        # The helper is told what was wrong twice; then it is offered no tools and must answer.
+        assert result["answer"] == "done" and len(model.errors) == 2 and all(told in e for e in model.errors)
     assert registry.calls == []
+
+
+def test_a_helper_corrects_an_invalid_call_and_a_read_past_its_limit():
+    class Learner:
+        """Sends an extra argument, corrects it, then tries one read more than it is allowed."""
+
+        def __init__(self):
+            self.errors = []
+
+        def respond(self, messages, tools, on_text=None):
+            if messages[-1]["role"] == "tool" and "error" in messages[-1]["content"]:
+                self.errors.append(json.loads(messages[-1]["content"])["error"])
+            reads = sum(m["role"] == "tool" and '"found"' in m["content"] for m in messages)
+            if not self.errors:
+                return call("read", {"q": "a", "recursive": True})
+            if reads < 2:
+                return call("read", {"q": f"r{reads}"})
+            if len(self.errors) == 1:
+                return call("read", {"q": "more"})
+            return {"content": f"answered after {reads} reads"}
+
+    registry, model = Registry(), Learner()
+    delegate = DelegatingRegistry(registry, model, reads=2)
+    result, = delegate.invoke(delegate.discover()["delegate_research"], {"objectives": ["survey"]})
+    assert result["answer"] == "answered after 2 reads" and registry.calls == ["r0", "r1"]
+    assert "additionalProperties" in model.errors[0] and "Allowed arguments: q" in model.errors[0]
+    assert model.errors[1] == "Read limit reached. Answer now from what you found."
+
+
+def test_a_team_helper_that_keeps_reading_past_its_limit_answers_instead_of_failing():
+    class Stubborn:
+        """Asks to read whenever any tool is offered, like a model that ignores the read-limit message."""
+
+        def respond(self, messages, tools, on_text=None):
+            if tools:
+                return call("read", {"q": messages[1]["content"]})
+            reads = sum(m["role"] == "tool" and '"found"' in m["content"] for m in messages)
+            return {"content": f"{messages[1]['content']}: answered from {reads} reads"}
+
+    registry = Registry()
+    delegate = DelegatingRegistry(registry, Stubborn(), reads=2)
+    results = delegate.invoke(delegate.discover()["delegate_research"], {"objectives": ["a", "b"]})
+    # share_finding stays offered after the reads, so the helper is told once, then offered nothing.
+    assert [r["answer"] for r in results] == ["a: answered from 2 reads", "b: answered from 2 reads"]
+    assert sorted(registry.calls) == ["a", "a", "b", "b"]
+
+
+def test_each_helper_reports_what_it_is_doing_but_the_model_never_sees_it():
+    seen = []
+    registry = Registry()
+    delegate = DelegatingRegistry(registry, Reader(), reads=2)
+    results = delegate.invoke_with_progress(delegate.discover()["delegate_research"], {"objectives": ["a"]},
+                                            lambda index, phase, detail: seen.append(dict(detail or {})))
+    doing = [item["doing"] for item in seen if "doing" in item]
+    assert doing == ["thinking", {"tool": "read", "target": "a-0"}, "thinking", {"tool": "read", "target": "a-1"},
+                     "thinking"]
+    assert all(item.get("limit") == 2 for item in seen if "doing" in item)
+    assert "doing" not in results[0] and "limit" not in results[0]
 
 
 def test_superseded_progress_stops_delegation():

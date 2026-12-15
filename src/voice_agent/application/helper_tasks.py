@@ -8,7 +8,8 @@ KEEP_FINDINGS = 40
 
 def track_helper(state, key, call_id, index, phase, detail):
     """Update the row for helper ``index`` of tool call ``call_id``. Rows are pure session data: the objective,
-    role, skills, status, reads and tokens used, changes proposed, seconds, why it stopped early and its error.
+    role, skills, status, reads used and allowed, tokens, changes proposed, seconds, why it stopped early, its error,
+    and while it works what it is doing now ("thinking" or the tool and its target).
     Only the newest ``KEEP`` rows are kept."""
     helpers = state.setdefault("helpers", {})
     row = helpers.get(key)
@@ -26,7 +27,14 @@ def track_helper(state, key, call_id, index, phase, detail):
             row[field] = detail[field][:limit]
     if isinstance(detail.get("skills"), list):
         row["skills"] = [str(name)[:80] for name in detail["skills"][:4]]
-    for field in ("reads", "tokens", "proposed"):
+    activity = detail.get("doing")
+    if activity == "thinking":
+        row["doing"] = "thinking"
+    elif isinstance(activity, dict) and isinstance(activity.get("tool"), str):
+        row["doing"] = {"tool": activity["tool"][:64], "target": " ".join(str(activity.get("target") or "").split())[:160]}
+    if row["status"] != "working":
+        row.pop("doing", None)
+    for field in ("reads", "tokens", "proposed", "limit"):
         if isinstance(detail.get(field), int) and not isinstance(detail.get(field), bool):
             row[field] = detail[field]
     if isinstance(detail.get("seconds"), (int, float)) and not isinstance(detail.get("seconds"), bool):

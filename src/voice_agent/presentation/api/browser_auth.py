@@ -10,7 +10,8 @@ from time import time
 
 COOKIE = "novex_session"
 SESSION_SECONDS = 30 * 24 * 3600
-LINK_SECONDS = 120
+# Long enough to carry a link from the computer to a phone; opening it only shows a confirmation.
+LINK_SECONDS = 300
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -27,8 +28,9 @@ class BrowserSessions:
 
     A signed value names its actor, whether it is read-only, its purpose and its expiry.
     Each signing key is derived from the actor's own token, so rotating VOICE_AGENT_TOKEN
-    signs every browser out without a session table. Sign-in links expire after two
-    minutes and are accepted once per process. The token itself never reaches the page.
+    signs every browser out without a session table. Sign-in links expire after five
+    minutes and are accepted once per process. Opening a link only checks it; the browser's confirmation
+    redeems it, so a link preview or prefetch cannot use it up. The token itself never reaches the page.
     """
 
     def __init__(self, credentials, viewer=None):
@@ -75,6 +77,14 @@ class BrowserSessions:
             return (actor, readonly, claims) if hmac.compare_digest(signature, expected) else None
         except (ValueError, KeyError, TypeError):
             return None
+
+    def usable(self, code):
+        """Whether a sign-in link is valid, unexpired and not yet used, without using it up."""
+        checked = self.verify(code, "link")
+        if not checked:
+            return False
+        with self.lock:
+            return checked[2]["n"] not in self.used
 
     def redeem(self, code):
         """Accept a sign-in link once; return (actor, readonly) or None."""

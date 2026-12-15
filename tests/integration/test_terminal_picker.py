@@ -38,7 +38,7 @@ def test_slash_opens_live_help_and_selects_with_arrows(tmp_path, monkeypatch):
             return await asyncio.wait_for(editor.prompt_async(
                 pre_run=lambda: editor.app.create_background_task(type_command())), timeout=8)
         result = asyncio.run(exercise())
-        assert seen["/models"] and seen["/help"] and seen["/stats"] and "/logout" not in seen
+        assert seen["/models"] and seen["/help"] and seen["/cost"] and "/stats" not in seen and "/logout" not in seen
         assert result == "/models"
 
 
@@ -145,3 +145,49 @@ def test_key_setup_selection_and_restart(tmp_path, monkeypatch):
             assert not next(p["ready"] for p in changed.model.catalog.describe() if p["id"] == "fixture")
         finally:
             changed.store.close()
+
+
+def test_enter_on_a_command_that_needs_an_argument_inserts_it_for_typing(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICE_AGENT_CLIENT_DATA", str(tmp_path))
+    monkeypatch.setenv("TERM", "xterm-256color")
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        editor = make_editor({}, COMMANDS)
+        async def type_command():
+            pipe.send_text("/resum")
+            for _ in range(150):
+                await asyncio.sleep(0.01)
+                if editor.default_buffer.complete_state:
+                    break
+            pipe.send_text("\x1b[B\r")
+            await asyncio.sleep(0.1)
+            assert editor.default_buffer.text == "/resume "
+            pipe.send_text("abc123\r")
+        async def exercise():
+            return await asyncio.wait_for(editor.prompt_async(
+                pre_run=lambda: editor.app.create_background_task(type_command())), timeout=8)
+        assert asyncio.run(exercise()) == "/resume abc123"
+
+
+def test_the_picker_keeps_each_explanation_visible_beside_long_argument_lists(tmp_path, monkeypatch):
+    import io
+    import re
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    monkeypatch.setenv("VOICE_AGENT_CLIENT_DATA", str(tmp_path))
+    screen = io.StringIO()
+    output = Vt100_Output(screen, lambda: Size(rows=30, columns=110), term="xterm")
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        editor = make_editor({"theme": "plain"}, COMMANDS)
+        async def type_command():
+            pipe.send_text("/k")
+            await asyncio.sleep(0.5)
+            pipe.send_text("\x03")
+        async def exercise():
+            try:
+                await editor.prompt_async(pre_run=lambda: editor.app.create_background_task(type_command()))
+            except KeyboardInterrupt:
+                pass
+        asyncio.run(exercise())
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", screen.getvalue())
+    # /knowledge has a 200-character argument list; its explanation and its neighbour's must still show.
+    assert "Inspect the local index" in text and "Show or change keyboard" in text

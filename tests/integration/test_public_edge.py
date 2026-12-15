@@ -9,7 +9,7 @@ from voice_agent.application.harness.permission_modes import standing_approval, 
 from voice_agent.application.harness.remote import RemoteHarness
 from voice_agent.config import public_origin
 from voice_agent.presentation.api import create_app
-from voice_agent.presentation.api.edge import REMOTE_BODY_BYTES, FailureLimiter, host_name
+from voice_agent.presentation.api.edge import REMOTE_BODY_BYTES, TURN_BODY_BYTES, FailureLimiter, host_name
 from voice_agent.presentation.cli import local_launch, public_checks
 from tests.integration.test_permission_modes import Scripted, editing_harness, set_mode
 
@@ -193,10 +193,41 @@ def test_remote_request_bodies_are_limited(tmp_path):
         assert local.post("/sessions", content=big, headers={**auth, "Content-Type": "application/json"}).status_code == 422
 
 
+def test_a_signed_in_message_with_images_may_exceed_the_remote_limit(tmp_path):
+    auth = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+    over = "x" * (REMOTE_BODY_BYTES + 1)
+    with edge_client(tmp_path, PUBLIC) as public:
+        # The API answers (unknown session or invalid JSON), so the edge let the body through.
+        assert public.post("/sessions/missing/turns", content=over, headers=auth).status_code in (404, 422)
+        assert public.post("/sessions/missing/turns", content=over,
+                           headers={"Content-Type": "application/json"}).status_code == 413
+        assert public.post("/sessions/missing/events", content=over, headers=auth).status_code == 413
+        assert public.post("/sessions/missing/turns", content=b"{}",
+                           headers={**auth, "Content-Length": str(TURN_BODY_BYTES + 1)}).status_code == 413
+
+
+def test_a_phone_link_survives_a_preview_and_signs_in_through_the_public_address(tmp_path):
+    with edge_client(tmp_path, PUBLIC) as public:
+        path = public.post("/auth/link", json={}, headers={"Authorization": "Bearer " + TOKEN}).json()["path"]
+        preview = public.get(path, follow_redirects=False)
+        assert preview.status_code == 200 and "set-cookie" not in preview.headers
+        # The confirmation page cannot be framed and may only post to its own origin.
+        assert preview.headers["x-frame-options"] == "DENY" and "form-action 'self'" in preview.headers["content-security-policy"]
+        page = public.get(path, follow_redirects=False)
+        code = path.split("code=")[1]
+        signed = public.post("/auth/open", content="code=" + code, follow_redirects=False,
+                             headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": PUBLIC})
+        assert page.status_code == 200 and signed.status_code == 303 and signed.headers["location"] == "/"
+        cookie = signed.headers["set-cookie"].lower()
+        assert "secure" in cookie and "httponly" in cookie and "samesite=strict" in cookie
+        assert public.get("/sessions").status_code == 200
+
+
 def test_sign_in_links_can_be_shown_as_a_qr_code():
     url = PUBLIC + "/auth/open?code=abc"
     text = local_launch.show_link(url, False, PUBLIC, qr=True)
-    assert text.rstrip().endswith(url) and "127.0.0.1" not in text and len(text.splitlines()) > 15
+    assert text.splitlines()[-2] == url and "127.0.0.1" not in text and len(text.splitlines()) > 15
+    assert text.rstrip().endswith("'Notify me on this device'.")
     loopback = local_launch.show_link("http://127.0.0.1:8765/auth/open?code=abc", False, None, qr=True)
     assert "VOICE_AGENT_PUBLIC_URL" in loopback
     assert local_launch.show_link(url, True, PUBLIC).startswith("Opened " + PUBLIC)

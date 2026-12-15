@@ -11,8 +11,11 @@ flowchart LR
       UI["Browser dashboard + microphone"]
       Chat["Telegram / WhatsApp"]
       Phone["Linked Twilio call"]
+      Editor["Editors · Zed, JetBrains, Neovim"]
     end
     CLI --> API["Authenticated session API"]
+    Editor -->|"ACP over stdio"| Bridge["novex acp bridge"]
+    Bridge --> API
     UI --> API
     Chat --> Hook["Verified webhook adapters"]
     Phone --> Hook
@@ -50,7 +53,7 @@ flowchart LR
 
 ## Session boundary
 
-CLI and TUI clients, the web control center, signed webhooks, and linked WhatsApp and Telegram accounts reach the same authenticated session service. New chats start independent conversations. An explicit, authorized resume links a channel to an existing session. Derive tenant and actor from verified identity. Enforce session membership on every command, subscription, replay and artifact fetch. Channel replies honor the destination's visibility, especially for shared chats. Voice notes use transcription and ordinary turns. Browser PCM can use WebSocket or the opt-in WebRTC data channel.
+CLI and TUI clients, the web control center, editors connected through `novex acp`, signed webhooks, and linked WhatsApp and Telegram accounts reach the same authenticated session service. New chats start independent conversations. An explicit, authorized resume links a channel to an existing session. Derive tenant and actor from verified identity. Enforce session membership on every command, subscription, replay and artifact fetch. Channel replies honor the destination's visibility, especially for shared chats. An editor bridge is a client like the terminal: it calls the same HTTP API with the user's token, so approvals, revisions and ownership checks are unchanged. Typed messages may be up to 32,000 characters and may carry up to four images (PNG, JPEG or WebP, 2 MiB each). Voice notes use transcription and ordinary turns. Browser PCM can use WebSocket or the opt-in WebRTC data channel.
 
 ## Scheduling walkthrough
 
