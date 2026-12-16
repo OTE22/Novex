@@ -83,7 +83,8 @@ def drive(harness, folder, editor, script, capabilities=None):
             session = await asyncio.wait_for(conn.new_session(cwd=str(folder), mcp_servers=[]), 30)
             return await asyncio.wait_for(script(conn, session), 60)
 
-    with serve(create_app(harness, {"local": TOKEN})) as base:
+    # The same WebSocket message limit as `novex serve`, so a turn too large for one message is noticed.
+    with serve(create_app(harness, {"local": TOKEN}), ws_max_size=65536) as base:
         return asyncio.run(main(base))
 
 
@@ -197,7 +198,8 @@ def test_an_image_and_a_selected_file_from_the_editor_reach_the_model(tmp_path):
     model = Looking()
     harness, folder = project(tmp_path, model)
     editor = Editor()
-    picture = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 32).decode()
+    # Larger than one WebSocket message may be, so this turn goes through the HTTP turns endpoint.
+    picture = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 200_000).decode()
 
     async def script(conn, session):
         return await conn.prompt(session_id=session.session_id, prompt=[

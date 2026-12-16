@@ -6,10 +6,11 @@ client renders each item once and updates it in place. Item ids: a tool call kee
 messages use their position in the history (``u12``, ``a13``), and a context summary is ``summary-N``."""
 import json
 
-from voice_agent.presentation.protocol.models import (AgentMessage, ApprovalRequested, ContextSummary, ItemEvent,
-                                                      Thread, ThreadStatus, ToolCall, TurnCompleted, UserMessage)
+from voice_agent.presentation.protocol.models import (AgentMessage, ApprovalRequested, CommandResult, ContextSummary,
+                                                      Folder, Helper, ItemEvent, Thread, ThreadStatus, ToolCall,
+                                                      TurnCompleted, Usage, UserMessage)
 
-RESULT_CHARACTERS = 4000
+RESULT_CHARACTERS = 12000  # tool results are stored at most this long
 WAITING = {"awaiting_approval": "awaitingApproval", "approved": "approved", "executing": "running"}
 TURN_ENDS = {"done", "failed", "uncertain", "cancelled", "ended"}
 
@@ -27,8 +28,12 @@ def result_status(content):
         value = json.loads(content)
     except (TypeError, ValueError):
         return "completed", None
+    if isinstance(value, dict) and value.get("declined"):
+        return "skipped", None
     if isinstance(value, dict) and value.get("error"):
         return ("denied" if value.get("blocked_by") else "failed"), str(value["error"])[:500]
+    if isinstance(value, dict) and value.get("passed") is False:
+        return "failed", None
     return "completed", None
 
 
@@ -71,18 +76,73 @@ def items(state):
         if status:
             out.append(ToolCall(id=pending["id"], tool=pending["tool"], arguments=pending.get("arguments") or {},
                                 status=status, approval=pending.get("approval"),
-                                reason=pending.get("review_reason")))
+                                reason=pending.get("review_reason"), upgrade=pending.get("upgrade"),
+                                boundary=pending.get("boundary"), proposedBy=pending.get("proposed_by")))
+    return out
+
+
+def usage(state):
+    """Cost and context use, when known."""
+    context = state.get("context") or {}
+    window = context.get("window_tokens") if isinstance(context.get("window_tokens"), int) else None
+    used = context.get("prompt_tokens") if context.get("source") == "tokens" else None
+    if not isinstance(used, int) and window:
+        used = round(float(context.get("used") or 0) * window)
+    cost = (state.get("usage") or {}).get("cost")
+    if window is None and not isinstance(cost, (int, float)):
+        return None
+    return Usage(costUsd=round(cost, 6) if isinstance(cost, (int, float)) else None,
+                 contextTokens=max(min(used, window), 0) if isinstance(used, int) and window else None,
+                 contextWindowTokens=window)
+
+
+def helpers(state):
+    """The latest delegation's helpers."""
+    rows = list((state.get("helpers") or {}).values())
+    if not rows:
+        return []
+    latest = [row for row in rows if row.get("call") == rows[-1].get("call")]
+    out = []
+    for row in latest:
+        doing = row.get("doing") if isinstance(row.get("doing"), dict) else {}
+        out.append(Helper(index=row.get("index") or 0, role=row.get("role"),
+                          objective=" ".join(str(row.get("objective") or "").split())[:300],
+                          status=str(row.get("status") or "working"),
+                          doingTool=doing.get("tool") or ("thinking" if row.get("doing") == "thinking" else None),
+                          doingTarget=doing.get("target"),
+                          error=str(row["error"])[:300] if row.get("error") else None))
     return out
 
 
 def thread(state):
+    shared = state.get("shared_path") or {}
+    learned = state.get("learning_result") or {}
     return Thread(id=state["id"], title=state.get("name"), status=state["status"], revision=state["revision"],
                   sequence=state["sequence"],
                   mode="plan" if state.get("plan_mode") else state.get("approval_mode", "manual"),
-                  message=state.get("message"), items=items(state))
+                  message=state.get("message"), items=items(state),
+                  folder=Folder(kind=shared["kind"], path=shared["path"]) if shared.get("path") else None,
+                  usage=usage(state), helpers=helpers(state),
+                  result=CommandResult(command=learned.get("command"), summary=str(learned.get("summary") or ""),
+                                       lines=[str(line) for line in learned.get("lines") or []])
+                  if learned else None,
+                  budgetPaused=bool(state.get("budget_paused")))
 
 
-FINAL = {"completed", "failed", "denied", "uncertain"}
+FINAL = {"completed", "failed", "denied", "uncertain", "skipped"}
+
+
+def status(state):
+    """The thread/status notification for a snapshot (everything about the thread except its items)."""
+    view = thread(state)
+    return ThreadStatus(threadId=view.id, status=view.status, revision=view.revision, sequence=view.sequence,
+                        message=view.message, mode=view.mode, title=view.title, folder=view.folder,
+                        usage=view.usage, helpers=view.helpers, result=view.result, budgetPaused=view.budgetPaused)
+
+
+def same(a, b):
+    """Two status notifications that differ only in their journal sequence are the same."""
+    return a.model_dump(exclude={"sequence"}) == b.model_dump(exclude={"sequence"})
 
 
 def changes(previous, state):
@@ -90,9 +150,8 @@ def changes(previous, state):
     sid = state["id"]
     before = {item.id: item for item in (items(previous) if previous else [])}
     out = []
-    if (previous is None or previous["status"] != state["status"] or previous["revision"] != state["revision"]):
-        out.append(("thread/status", ThreadStatus(threadId=sid, status=state["status"], revision=state["revision"],
-                                                  sequence=state["sequence"], message=state.get("message"))))
+    if previous is None or not same(status(previous), status(state)):
+        out.append(("thread/status", status(state)))
     for item in items(state):
         old = before.get(item.id)
         if old == item:

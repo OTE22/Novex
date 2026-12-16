@@ -1,5 +1,8 @@
-"""Translate Novex session state into Agent Client Protocol messages. Pure functions, no I/O except reading a
-local file's current text for a diff."""
+"""Translate Novex protocol threads and items into Agent Client Protocol messages. Pure functions, no I/O
+except reading a local file's current text for a diff.
+
+A *thread* here is the Novex protocol's Thread (or the fields of a thread/status notification) and an *item*
+is one of its items (userMessage, agentMessage, toolCall, contextSummary), as plain dicts."""
 import json
 from pathlib import Path
 
@@ -37,12 +40,12 @@ BUSY = {"queued", "approved", "executing"}
 OUTPUT_LIMIT = 4000
 
 
-def mode_of(state):
-    return "plan" if state.get("plan_mode") else state.get("approval_mode") or "manual"
+def mode_of(thread):
+    return thread.get("mode") or "manual"
 
 
-def modes(state):
-    return SessionModeState(current_mode_id=mode_of(state), available_modes=[
+def modes(thread):
+    return SessionModeState(current_mode_id=mode_of(thread), available_modes=[
         SessionMode(id=mode, name=name, description=text) for mode, name, text in MODES])
 
 
@@ -135,9 +138,13 @@ def finish(call_id, content):
                             content=[text_content(text)])
 
 
-def results(history):
-    """Tool call IDs with their recorded result text."""
-    return {m["tool_call_id"]: m["content"] for m in history if m.get("role") == "tool" and m.get("tool_call_id")}
+FINAL_ITEMS = {"completed", "failed", "denied", "uncertain", "skipped"}
+
+
+def waiting(thread):
+    """The toolCall item awaiting approval, or None."""
+    return next((item for item in reversed(thread.get("items") or []) if item.get("type") == "toolCall"
+                 and item.get("status") == "awaitingApproval"), None)
 
 
 def permission_options(pending):
@@ -159,56 +166,52 @@ def decision(response, options):
     return chosen if chosen in known else "skip"
 
 
-def stop_reason(state):
-    if state.get("status") == "cancelled":
+def stop_reason(thread):
+    if thread.get("status") == "cancelled":
         return "cancelled"
-    if state.get("budget_paused"):
+    if thread.get("budgetPaused"):
         return "max_turn_requests"
     return "end_turn"
 
 
-def closing_note(state):
+def closing_note(thread):
     """Text the editor would otherwise miss when a turn ends without an answer."""
-    status = state.get("status")
+    status = thread.get("status")
     if status == "failed":
-        return f"The task failed: {state.get('message') or 'see the Novex log for details'}."
+        return f"The task failed: {thread.get('message') or 'see the Novex log for details'}."
     if status == "uncertain":
         return ("An interrupted action may or may not have run. Check its result, then type /reconcile in the "
                 "Novex terminal or use the review button in the web workspace.")
     return ""
 
 
-def message_text(message):
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    return ""
+def final_answer(thread):
+    """The answer to the latest request: its last agent message, else what a typed command reported."""
+    items = thread.get("items") or []
+    last_user = max((n for n, item in enumerate(items) if item.get("type") == "userMessage"), default=-1)
+    text = next((item["text"] for item in reversed(items[last_user + 1:])
+                 if item.get("type") == "agentMessage" and item.get("text")), "")
+    if text:
+        return text
+    result = thread.get("result") or {}
+    return result.get("summary") or (thread.get("message") if thread.get("status") == "done" else "") or ""
 
 
-def replay(history, root=None):
+def replay(items, root=None):
     """The conversation as session/update messages, for session/load."""
-    updates, done = [], results(history)
-    for number, message in enumerate(history):
-        role, text = message.get("role"), message_text(message)
-        if role == "user" and text:
-            updates.append(UserMessageChunk(session_update="user_message_chunk", message_id=f"m{number}",
-                                            content=TextContentBlock(type="text", text=text)))
-        elif role == "assistant":
-            if text:
-                updates.append(AgentMessageChunk(session_update="agent_message_chunk", message_id=f"m{number}",
-                                                 content=TextContentBlock(type="text", text=text)))
-            for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
-                try:
-                    arguments = json.loads(function.get("arguments") or "{}")
-                except ValueError:
-                    arguments = {}
-                proposal = {"id": call["id"], "tool": function.get("name", "tool"), "arguments": arguments}
-                updates.append(start(root, proposal, "in_progress"))
-                if call["id"] in done:
-                    updates.append(finish(call["id"], done[call["id"]]))
+    updates = []
+    for item in items:
+        kind = item.get("type")
+        if kind == "userMessage" and item.get("text"):
+            updates.append(UserMessageChunk(session_update="user_message_chunk", message_id=item["id"],
+                                            content=TextContentBlock(type="text", text=item["text"])))
+        elif kind == "agentMessage" and item.get("text"):
+            updates.append(AgentMessageChunk(session_update="agent_message_chunk", message_id=item["id"],
+                                             content=TextContentBlock(type="text", text=item["text"])))
+        elif kind == "toolCall":
+            updates.append(start(root, item, "in_progress"))
+            if item.get("status") in FINAL_ITEMS and item.get("result") is not None:
+                updates.append(finish(item["id"], item["result"]))
     return updates
 
 
@@ -252,53 +255,51 @@ def uri_path(uri):
     return uri
 
 
-def helper_activity(row):
+def helper_activity(helper):
     """What a helper is doing now, or how it ended, in a few words."""
-    status = row.get("status")
+    status = helper.get("status")
     if status == "done":
         return "done"
     if status == "failed":
-        return "failed: " + " ".join(str(row.get("error") or "see /subagents").split())[:80]
+        return "failed: " + " ".join(str(helper.get("error") or "see /subagents").split())[:80]
     if status == "cancelled":
         return "cancelled"
-    doing = row.get("doing")
-    if isinstance(doing, dict):
-        label = VERBS.get(doing.get("tool")) or str(doing.get("tool") or "tool").replace("__", " · ")
-        return f"{label} {doing.get('target') or ''}".strip()[:100]
-    return "thinking…" if doing == "thinking" else "working"
+    tool = helper.get("doingTool")
+    if tool == "thinking":
+        return "thinking…"
+    if tool:
+        label = VERBS.get(tool) or str(tool).replace("__", " · ")
+        return f"{label} {helper.get('doingTarget') or ''}".strip()[:100]
+    return "working"
 
 
-def plan(state):
+def plan(thread):
     """The latest delegation's helpers as the editor's plan: one entry per helper, or None without helpers."""
-    rows = list((state.get("helpers") or {}).values())
-    if not rows:
+    helpers = thread.get("helpers") or []
+    if not helpers:
         return None
-    latest = [row for row in rows if row.get("call") == rows[-1].get("call")]
     entries = []
-    for row in latest:
-        status = {"working": "in_progress", "queued": "pending"}.get(row.get("status"), "completed")
-        role = row.get("role") or "helper"
-        objective = " ".join(str(row.get("objective") or "").split())[:100]
-        entries.append(PlanEntry(content=f"Helper {row.get('index', '?')} · {role}: {objective} — {helper_activity(row)}",
-                                 priority="medium", status=status))
+    for helper in helpers:
+        status = {"working": "in_progress", "queued": "pending"}.get(helper.get("status"), "completed")
+        objective = " ".join(str(helper.get("objective") or "").split())[:100]
+        entries.append(PlanEntry(content=f"Helper {helper.get('index', '?')} · {helper.get('role') or 'helper'}: "
+                                         f"{objective} — {helper_activity(helper)}", priority="medium", status=status))
     return AgentPlanUpdate(session_update="plan", entries=entries)
 
 
-def usage(state):
+def usage(thread):
     """Context use for the editor's meter, when the model's window is known; with the session cost if priced."""
-    context = state.get("context") or {}
-    window = context.get("window_tokens")
+    numbers = thread.get("usage") or {}
+    window = numbers.get("contextWindowTokens")
     if not isinstance(window, int) or window <= 0:
         return None
-    used = context.get("prompt_tokens") if context.get("source") == "tokens" else None
-    used = used if isinstance(used, int) else round(float(context.get("used") or 0) * window)
-    total = (state.get("usage") or {}).get("cost")
+    total = numbers.get("costUsd")
     cost = Cost(amount=round(total, 6), currency="USD") if isinstance(total, (int, float)) else None
-    return UsageUpdate(session_update="usage_update", used=max(min(used, window), 0), size=window, cost=cost)
+    return UsageUpdate(session_update="usage_update", used=numbers.get("contextTokens") or 0, size=window, cost=cost)
 
 
-def session_title(state):
-    name = state.get("name")
+def session_title(thread):
+    name = thread.get("title")
     return SessionInfoUpdate(session_update="session_info_update", title=name[:120]) if isinstance(name, str) and name else None
 
 

@@ -59,6 +59,25 @@ def test_a_deny_rule_refuses_the_call_even_in_accept_edits_and_tells_the_model(t
     assert [e["kind"] for e in h.events("local", sid, 0)].count("tool_denied") == 1
 
 
+def test_a_denied_call_from_a_reasoning_model_keeps_its_continuation_and_the_turn_goes_on(tmp_path):
+    """A reasoning model returns a continuation with its tool call. Refusing the call leaves nothing pending;
+    the step must still commit, with the continuation kept under the refused call's id."""
+    class Reasoning(Scripted):
+        def respond(self, messages, tools, on_text=None):
+            reply = super().respond(messages, tools, on_text)
+            if reply.get("tool_calls"):
+                reply["_novex_continuation"] = {"reasoning": "read it to answer"}
+            return reply
+
+    h, sid, _project = harness(tmp_path, Reasoning(("repo__read", {"path": ".env"})),
+                               permissions={"deny": ["repo__read(*.env)"]})
+    state = ask(h, sid)
+    assert state["status"] == "queued" and state["pending"] is None, "the refusal committed"
+    call = state["history"][-2]["tool_calls"][0]["id"]
+    assert h.store.model_continuations("local", sid, [call]) == {call: {"reasoning": "read it to answer"}}
+    assert h.dispatch_one() and h.get("local", sid)["status"] == "done"
+
+
 def test_an_ask_rule_asks_even_in_accept_edits_and_offers_no_mode_upgrade(tmp_path):
     h, sid, _ = harness(tmp_path, Scripted(EDIT), permissions={"ask": ["repo__edit"]})
     set_mode(h, sid, "accept-edits")

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>One approved edit, from request to result</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#334155"/>
+    </marker>
+    <style>
+      .h{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#334155}
+      .n{font-size:11px;fill:#64748b}
+      .life{stroke:#cbd5e1;stroke-width:1.5;stroke-dasharray:4 4}
+      .l{stroke:#334155;stroke-width:1.5;fill:none;marker-end:url(#a)}
+      .r{stroke:#64748b;stroke-width:1.3;fill:none;stroke-dasharray:5 3;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="580" rx="16" fill="#fff"/>
+
+  <g>
+    <rect x="40" y="24" width="130" height="36" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="105" y="47" class="h" text-anchor="middle">You (client)</text>
+    <rect x="230" y="24" width="130" height="36" rx="8" fill="#eff6ff" stroke="#60a5fa"/><text x="295" y="47" class="h" text-anchor="middle">Harness</text>
+    <rect x="420" y="24" width="130" height="36" rx="8" fill="#fffbeb" stroke="#fbbf24"/><text x="485" y="47" class="h" text-anchor="middle">Journal</text>
+    <rect x="610" y="24" width="130" height="36" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="675" y="47" class="h" text-anchor="middle">Worker</text>
+    <rect x="800" y="24" width="130" height="36" rx="8" fill="#faf5ff" stroke="#c4b5fd"/><text x="865" y="47" class="h" text-anchor="middle">Model · Tool</text>
+  </g>
+  <path d="M105 60V560M295 60V560M485 60V560M675 60V560M865 60V560" class="life"/>
+
+  <path d="M105 90H291" class="l"/><text x="112" y="84" class="s">turn "change the value" · rev 3 · id c1</text>
+  <path d="M295 110H481" class="l"/><text x="302" y="104" class="s">queued  (seq 8, rev 4)</text>
+  <path d="M485 140H671" class="r"/><text x="492" y="134" class="s">next queued step</text>
+  <path d="M675 165H861" class="l"/><text x="682" y="159" class="s">messages + tool schemas</text>
+  <path d="M865 190H679" class="r"/><text x="700" y="184" class="s">call repo__edit {path, old, new}</text>
+  <rect x="560" y="200" width="230" height="36" rx="6" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="570" y="216" class="n">rules → mode → person: needs approval</text>
+  <text x="570" y="230" class="n">the proposal is frozen with the file version</text>
+  <path d="M675 250H489" class="l"/><text x="500" y="244" class="s">awaiting_approval (seq 9, rev 5)</text>
+  <path d="M485 275H109" class="r"/><text x="140" y="269" class="s">event: card with the exact diff, revision 5</text>
+
+  <path d="M105 310H291" class="l"/><text x="112" y="304" class="s">approve · rev 5 · id c2</text>
+  <rect x="300" y="318" width="170" height="40" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="310" y="334" class="n">rev still 5? yes → approved</text>
+  <text x="310" y="350" class="n">rev moved? → 409, review again</text>
+  <path d="M295 390H481" class="l"/><text x="302" y="384" class="s">approved (seq 10)</text>
+  <path d="M485 418H671" class="r"/><text x="492" y="412" class="s">claim with a lease</text>
+  <path d="M675 438H481" class="l"/><text x="500" y="432" class="s">executing (seq 11)</text>
+  <path d="M675 473H861" class="l"/><text x="690" y="467" class="s">file unchanged? run the edit</text>
+  <path d="M865 496H679" class="r"/><text x="700" y="490" class="s">{edited: true}</text>
+  <path d="M675 518H489" class="l"/><text x="500" y="512" class="s">result → queued (seq 12)</text>
+  <path d="M485 543H109" class="r"/><text x="140" y="537" class="s">event: tool card ✓ · model is called again</text>
+</svg>

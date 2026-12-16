@@ -68,3 +68,40 @@ def test_an_unreadable_review_keeps_the_answer():
     assert answer_review.verdict({"content": "looks fine"}) == ("pass", "")
     assert answer_review.verdict({"content": '{"verdict":"revise"}'}) == ("pass", "")
     assert answer_review.verdict({"content": 'x {"verdict":"revise","feedback":"run it"} y'}) == ("revise", "run it")
+
+
+def test_a_step_that_keeps_crashing_is_stopped_after_three_attempts_not_retried_forever(tmp_path, monkeypatch, caplog):
+    """A bug that makes a step raise before its outcome is recorded must not loop (repeating the model call):
+    after three crashes at the same journal position the session is failed with a message saying so."""
+    import asyncio
+    from unittest.mock import Mock
+    from voice_agent.application.harness.agent_loop import AgentHarness
+    from voice_agent.bootstrap import build_harness
+    from voice_agent.infrastructure.workers.dispatch import MAX_STEP_FAILURES, dispatch_jobs
+    h = build_harness(tmp_path / "data")
+    h.model = Mock()
+    h.retention_days = None
+    sid = h.start("local", "UTC", "crash-start")["id"]
+    h.turn("local", sid, "hello", 0, "crash-turn")
+    attempts = []
+
+    def crash(self, job=None, *, lease=None, span_out=None):
+        attempts.append(job[1]["sequence"] if job else None)
+        raise TypeError("a bug")
+    monkeypatch.setattr(AgentHarness, "_dispatch_one", crash)
+
+    async def work():
+        stop = asyncio.Event()
+        task = asyncio.create_task(dispatch_jobs(h, stop, lambda: None))
+        await asyncio.sleep(2.5)
+        stop.set()
+        await task
+    asyncio.run(work())
+    state = h.get("local", sid)
+    assert len(attempts) == MAX_STEP_FAILURES, attempts
+    assert state["status"] == "failed" and "failed 3 times in a row (TypeError)" in state["message"]
+    assert [e["kind"] for e in h.events("local", sid, 0)][-1] == "failed"
+    logged = [r.getMessage() for r in caplog.records if "Worker step failed" in r.getMessage()]
+    assert logged and all("TypeError at test_long_tasks.py:" in line and "in crash" in line and "a bug" not in line
+                          for line in logged), "where it failed, never the message"
+    h.store.close()

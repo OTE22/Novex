@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The editor bridge: ACP on stdio, the Novex protocol to the service</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#475569}
+      .m{font-size:11.5px;fill:#0f172a;font-family:Consolas, Menlo, monospace}
+      .l{stroke:#475569;stroke-width:1.6;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="430" rx="16" fill="#fff"/>
+  <rect x="30" y="40" width="230" height="300" rx="12" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="46" y="66" class="t">Editor</text>
+  <text x="46" y="86" class="s">Zed · JetBrains · Neovim</text>
+  <text x="46" y="118" class="m">session/new {cwd}</text>
+  <text x="46" y="140" class="m">session/prompt</text>
+  <text x="46" y="162" class="m">request_permission</text>
+  <text x="46" y="184" class="m">session/set_mode</text>
+  <text x="46" y="206" class="m">session/cancel</text>
+  <text x="46" y="228" class="m">fs/read_text_file</text>
+  <text x="46" y="262" class="s">shows: thinking chunks, answer</text>
+  <text x="46" y="280" class="s">chunks, tool calls with diffs and</text>
+  <text x="46" y="298" class="s">locations, plan = helpers,</text>
+  <text x="46" y="316" class="s">context use, title</text>
+
+  <path d="M260 160H330" class="l"/><path d="M330 200H260" class="l"/>
+  <text x="270" y="150" class="s">stdio</text><text x="268" y="220" class="s">JSON-RPC</text>
+
+  <rect x="330" y="40" width="300" height="300" rx="12" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="346" y="66" class="t">novex acp  (NovexAgent)</text>
+  <text x="346" y="90" class="s">· one WebSocket, opened at the first session</text>
+  <text x="346" y="110" class="s">· new session: shares cwd with /repo</text>
+  <text x="346" y="130" class="s">· subscribe before turn/start, so nothing is missed</text>
+  <text x="346" y="150" class="s">· revision moved? bind the text again, once</text>
+  <text x="346" y="170" class="s">· message over 48 KiB → same turn over HTTP</text>
+  <text x="346" y="190" class="s">· ask the editor once per (call, revision)</text>
+  <text x="346" y="210" class="s">· "always" = an existing mode upgrade, then</text>
+  <text x="358" y="226" class="s">approve at the new revision</text>
+  <text x="346" y="246" class="s">· conflict → re-read and show the current one</text>
+  <text x="346" y="266" class="s">· no notice for 5 s → thread/read (resync)</text>
+  <text x="346" y="286" class="s">· cancel → turn/interrupt at the current revision</text>
+  <text x="346" y="306" class="s">· stdout carries only protocol messages</text>
+
+  <path d="M630 160H700" class="l"/><path d="M700 200H630" class="l"/>
+  <text x="636" y="150" class="s">/protocol</text><text x="636" y="220" class="s">notifications</text>
+
+  <rect x="700" y="40" width="230" height="300" rx="12" fill="#ecfdf5" stroke="#34d399"/>
+  <text x="716" y="66" class="t">Novex service</text>
+  <text x="716" y="90" class="s">the same harness and journal</text>
+  <text x="716" y="110" class="s">as the terminal and the web</text>
+  <text x="716" y="146" class="m">thread/start · thread/read</text>
+  <text x="716" y="168" class="m">thread/subscribe</text>
+  <text x="716" y="190" class="m">turn/start · turn/interrupt</text>
+  <text x="716" y="212" class="m">approval/respond · mode/set</text>
+  <text x="716" y="246" class="s">every write: requestKey +</text>
+  <text x="716" y="264" class="s">revision, like HTTP</text>
+
+  <text x="30" y="380" class="s" style="font-size:13px">The editor is one more client: the session it starts appears in the terminal and the web workspace, and an approval</text>
+  <text x="30" y="400" class="s" style="font-size:13px">answered in any of them is the same revision-bound command.</text>
+</svg>

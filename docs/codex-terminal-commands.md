@@ -30,7 +30,7 @@ The comparison below records how Novex first matched Codex, including its aliase
 |---|---|
 | `novex help`, `novex help COMMAND` | `novex --help` groups every shell command by task. `novex help COMMAND` explains one command, each argument and flag, and gives examples to copy. |
 | `novex mcp add NAME URL`, `tools`, `allow`, `test`, `remove` | Connect a remote MCP server from the shell: Novex asks for the token, lists the tools and asks which to allow. No restart is needed. This replaces editing the service JSON for remote servers. |
-| `novex acp` | Run Novex as an agent inside an editor that speaks the Agent Client Protocol (Zed, JetBrains, Neovim plugins). See the [README](../README.md#use-novex-in-your-editor-zed-jetbrains-neovim). |
+| `novex acp` | Run Novex as an agent inside an editor that speaks the Agent Client Protocol (Zed, JetBrains, Neovim plugins). See the [reference](reference.md#use-novex-in-your-editor-zed-jetbrains-neovim). |
 | `/case save`, `/case`, `/case remove ID` | Save the latest request as a test case (`/case save --uses TOOL --contains TEXT`), list cases or remove one; `novex cases run` replays them against the current model. |
 | `/attach FILE`, `/attach clear` | Attach up to four images (PNG, JPEG or WebP, 2 MiB each) to the next message. In the web chat, paste, drop or use the image button. |
 | `/edits`, `/theme`, `novex tui --demo` | Show this session's edits as diffs, switch the dark or light palette, or preview the terminal without a service. |

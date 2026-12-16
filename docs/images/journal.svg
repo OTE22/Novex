@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Commands, receipts and the journal of snapshots</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#475569}
+      .m{font-size:12px;fill:#0f172a;font-family:Consolas, Menlo, monospace}
+      .l{stroke:#475569;stroke-width:1.6;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="420" rx="16" fill="#fff"/>
+
+  <!-- command -->
+  <rect x="30" y="40" width="250" height="150" rx="12" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="46" y="66" class="t">A command</text>
+  <text x="46" y="92" class="m">POST /sessions/s1/turns</text>
+  <text x="46" y="114" class="m">{"text": "change the value",</text>
+  <text x="46" y="132" class="m"> "revision": 3,</text>
+  <text x="46" y="150" class="m"> "command_id": "c-81f2"}</text>
+  <text x="46" y="176" class="s">a retry sends the same command_id</text>
+
+  <!-- transaction -->
+  <rect x="330" y="40" width="300" height="340" rx="12" fill="#fffbeb" stroke="#fbbf24"/>
+  <text x="346" y="66" class="t">One database transaction</text>
+  <text x="346" y="96" class="s">1. receipt for c-81f2 exists?</text>
+  <text x="362" y="114" class="s">same request → return the saved answer</text>
+  <text x="362" y="132" class="s">different request → 409 Conflict</text>
+  <text x="346" y="160" class="s">2. load the session, check revision = 3</text>
+  <text x="362" y="178" class="s">otherwise 409 "Session changed"</text>
+  <text x="346" y="206" class="s">3. apply the change → new snapshot</text>
+  <text x="346" y="234" class="s">4. write it twice:</text>
+  <text x="362" y="252" class="s">sessions row (latest), events row (history)</text>
+  <text x="346" y="280" class="s">5. save the receipt with the answer</text>
+  <text x="346" y="316" class="s">All or nothing. A crash leaves either</text>
+  <text x="346" y="334" class="s">the old state or the new one, never half.</text>
+  <text x="346" y="362" class="m" style="fill:#92400e">SessionStore.command()</text>
+
+  <path d="M280 115H330" class="l"/>
+
+  <!-- events table -->
+  <text x="680" y="66" class="t">events  (a real run, rows 8–13)</text>
+  <g class="m">
+    <rect x="680" y="80" width="250" height="26" fill="#f1f5f9"/>
+    <text x="690" y="98">seq</text><text x="730" y="98">kind</text><text x="860" y="98">rev</text>
+    <text x="690" y="126">8</text><text x="730" y="126">turn_submitted</text><text x="860" y="126">4</text>
+    <text x="690" y="150">9</text><text x="730" y="150">tool_requested</text><text x="860" y="150">5</text>
+    <text x="690" y="174">10</text><text x="730" y="174">approved</text><text x="860" y="174">5</text>
+    <text x="690" y="198">11</text><text x="730" y="198">tool_started</text><text x="860" y="198">5</text>
+    <text x="690" y="222">12</text><text x="730" y="222">tool_completed</text><text x="860" y="222">5</text>
+    <text x="690" y="246">13</text><text x="730" y="246">answered</text><text x="860" y="246">5</text>
+    <rect x="680" y="232" width="250" height="22" fill="none" stroke="#10b981" stroke-width="1.5" rx="4"/>
+  </g>
+  <path d="M630 210H680" class="l"/>
+  <text x="680" y="306" class="s"><tspan font-weight="700">sequence</tspan>: +1 on every step. Workers use it</text>
+  <text x="680" y="322" class="s">to know nobody else moved the session.</text>
+  <text x="680" y="346" class="s"><tspan font-weight="700">revision</tspan>: +1 when what a person sees</text>
+  <text x="680" y="362" class="s">changes. Commands must name it.</text>
+
+  <text x="30" y="236" class="t">Why snapshots?</text>
+  <text x="30" y="260" class="s">Every row is the whole session state, so</text>
+  <text x="30" y="278" class="s">a client that reconnects asks for "events</text>
+  <text x="30" y="296" class="s">after seq N" and is up to date, and a</text>
+  <text x="30" y="314" class="s">replay reads history without running a</text>
+  <text x="30" y="332" class="s">single tool again.</text>
+</svg>

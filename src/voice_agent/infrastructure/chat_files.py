@@ -292,12 +292,13 @@ class ChatFileRegistry:
             elif entry.is_file(follow_symlinks=False):
                 yield entry.name, "file"
 
-    def invoke_with_progress(self, tool, arguments, progress):
+    def invoke_with_progress(self, tool, arguments, progress, **options):
         if not self._own(tool.name) and hasattr(self.base, "invoke_with_progress"):
-            return self.base.invoke_with_progress(tool, arguments, progress)
+            return self.base.invoke_with_progress(tool, arguments, progress, **options)
         return self.invoke(tool, arguments)
 
-    def invoke_observed(self, tool, arguments, progress, observe_child, observe_model=None):
+    def invoke_observed(self, tool, arguments, progress, observe_child, observe_model=None, **options):
         if not self._own(tool.name) and hasattr(self.base, "invoke_observed"):
-            return self.base.invoke_observed(tool, arguments, progress, observe_child, observe_model=observe_model)
+            return self.base.invoke_observed(tool, arguments, progress, observe_child, observe_model=observe_model,
+                                             **options)
         return self.invoke_with_progress(tool, arguments, progress)

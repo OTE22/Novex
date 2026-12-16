@@ -10,8 +10,8 @@ from mcp.server.fastmcp import FastMCP
 
 
 @contextmanager
-def serve(app):
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+def serve(app, **config):
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", **config))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()

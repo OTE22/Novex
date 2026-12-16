@@ -244,6 +244,9 @@ def share_launch_folder(request, state, folder):
         return state
 
 
+# With a protocol feed, an idle session is read again at least this often (seconds).
+IDLE_WAIT = 2.0
+
 MODE_NOTES = {
     "manual": "Manual: every change and command waits for your approval.",
     "accept-edits": "Accept edits mode allows file edits and named offline checks without setup. Other commands still ask.",
@@ -262,7 +265,9 @@ def upgrade_for(state, pending):
     return upgrade_mode(state, pending) if pending else None
 
 
-def run_terminal(request, session_id, timezone, share_folder=None):
+def run_terminal(request, session_id, timezone, share_folder=None, feed=None):
+    """The interactive terminal. ``feed`` (a protocol ThreadFeed) tells it when the session changed; without
+    one, or while it is unavailable, the terminal polls the session journal instead."""
     def new_session(zone):
         return request("/sessions", {"timezone": zone, "command_id": uuid4().hex})
 
@@ -514,10 +519,23 @@ def run_terminal(request, session_id, timezone, share_folder=None):
             thought["closed"] = call
             print(renderer.thought(current), flush=True)
 
+    def wake():
+        """Wait until the session should be read again: at once when a protocol notification arrives, else
+        after the interval (short while the session works, IDLE_WAIT while it is idle, so a removed session
+        or a missed notification is still noticed). Without a working feed, poll as before."""
+        with lock:
+            sid, busy = state["id"], state["status"] in {"queued", "approved", "executing"} or live.get("active")
+            busy = busy or bool(deferred.get("mode"))
+        if feed is None or feed.wait(sid, 0.4 if busy else IDLE_WAIT) is None:
+            stopped.wait(0.4)
+
     def follow():
         nonlocal state
         offline = False
-        while not stopped.wait(0.4):
+        while not stopped.is_set():
+            wake()
+            if stopped.is_set():
+                return
             with lock:
                 if state["status"] == "deleted":
                     continue
@@ -1061,6 +1079,8 @@ def run_terminal(request, session_id, timezone, share_folder=None):
         pass
     finally:
         stopped.set()
+        if feed is not None:
+            feed.close()
         reader.join(timeout=2)
         if fullscreen:
             print("\033[?1049l", end="", flush=True)

@@ -43,7 +43,7 @@
 
 ## Verification
 
-For the terminal changes, session discovery and resume follow conventions documented by Gemini CLI and Claude Code. The harness checks the existing session credential and revision when a resumed conversation receives a command. [Gemini CLI command reference](https://geminicli.com/docs/reference/commands/) · [Claude Code command reference](https://code.claude.com/docs/en/commands) · [Harness terminal guide](../README.md#interactive-terminal-commands)
+For the terminal changes, session discovery and resume follow conventions documented by Gemini CLI and Claude Code. The harness checks the existing session credential and revision when a resumed conversation receives a command. [Gemini CLI command reference](https://geminicli.com/docs/reference/commands/) · [Claude Code command reference](https://code.claude.com/docs/en/commands) · [Harness terminal guide](reference.md#interactive-terminal-commands)
 
 The December 8 terminal verification passed **41 tests with zero skips** using Chrome, PostgreSQL, Redis and Docker. The default test command passed 35 tests with six opt-in tests skipped. Both runs emitted one Starlette test-client deprecation warning. Hosted accounts were outside these tests. [Verification script](../scripts/verify-local.ps1) · [Terminal command inventory](codex-terminal-commands.md)
 

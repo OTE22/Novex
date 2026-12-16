@@ -55,12 +55,23 @@ def matches(rule, proposal):
     return pattern is None or fnmatchcase(subject(proposal.get("arguments") or {}), pattern)
 
 
-def widening_allowed(state, proposal):
-    """Where an allow rule or an allowing hook may approve a call: the places a standing mode could."""
-    if state.get("remote_turn") or state.get("plan_mode") or state.get("read_only"):
-        return False
+def widening_refused(state, proposal):
+    """Why an allow rule or an allowing hook may not approve this call, or "" where it may: the places a
+    standing mode could approve."""
+    if state.get("remote_turn"):
+        return "Allow rules do not apply to remote turns."
+    if state.get("plan_mode"):
+        return "Allow rules do not apply in plan mode."
+    if state.get("read_only"):
+        return "Allow rules do not apply to a read-only session."
     path = str((proposal.get("arguments") or {}).get("path", "")).replace("\\", "/").casefold()
-    return not any(part.rstrip(" .") == ".novex" for part in path.split("/"))
+    if any(part.rstrip(" .") == ".novex" for part in path.split("/")):
+        return "Allow rules do not apply to files under .novex."
+    return ""
+
+
+def widening_allowed(state, proposal):
+    return not widening_refused(state, proposal)
 
 
 @dataclass

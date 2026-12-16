@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 700" width="960" height="700" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>One worker step: AgentHarness.dispatch_one</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:13px;font-weight:700;fill:#0f172a}
+      .s{font-size:11.5px;fill:#475569}
+      .e{font-size:11.5px;fill:#1e3a8a;font-weight:600}
+      .l{stroke:#475569;stroke-width:1.5;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="700" rx="16" fill="#fff"/>
+
+  <rect x="330" y="20" width="300" height="58" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="346" y="42" class="t">Claim a job  (owner, snapshot)</text>
+  <text x="346" y="62" class="s">reload; sequence still the same? status queued or approved?</text>
+  <path d="M480 78V100" class="l"/>
+
+  <rect x="330" y="100" width="300" height="58" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="346" y="122" class="t">Discover tools for this session</text>
+  <text x="346" y="142" class="s">per-session registry · plan mode keeps read tools only</text>
+  <path d="M480 158V180" class="l"/>
+
+  <path d="M480 180L560 214L480 248L400 214Z" fill="#fffbeb" stroke="#f59e0b"/>
+  <text x="480" y="219" class="t" text-anchor="middle">status?</text>
+  <path d="M400 214H250V262" class="l"/><text x="300" y="206" class="e">queued</text>
+  <path d="M560 214H710V262" class="l"/><text x="600" y="206" class="e">approved</text>
+
+  <!-- planning column -->
+  <rect x="40" y="262" width="420" height="240" rx="12" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="56" y="286" class="t">Plan: _plan()</text>
+  <text x="56" y="308" class="s">1  next call of a batch, or a direct /tool command, or:</text>
+  <text x="56" y="328" class="s">2  context ≥ 85% → summarize earlier exchanges first</text>
+  <text x="56" y="348" class="s">3  budget reached → pause, call nothing</text>
+  <text x="56" y="368" class="s">4  shortlist ≤ 24 tools · assemble prompt · call the model</text>
+  <text x="72" y="386" class="s">streamed text is committed as speech_segment frames;</text>
+  <text x="72" y="402" class="s">a newer turn makes the save fail → "superseded"</text>
+  <text x="56" y="424" class="s">5  text → untested edits? queue repo__verify · review answer</text>
+  <text x="56" y="444" class="s">6  invalid call → correction sent back to the model</text>
+  <text x="56" y="464" class="s">7  valid calls → first one to _request(), rest as a batch</text>
+  <text x="56" y="488" class="e">_request: file version · review order · grant or wait</text>
+
+  <!-- execution column -->
+  <rect x="500" y="262" width="420" height="240" rx="12" fill="#ecfeff" stroke="#06b6d4"/>
+  <text x="516" y="286" class="t">Execute the approved call</text>
+  <text x="516" y="308" class="s">1  standing grant still valid? else back to awaiting_approval</text>
+  <text x="516" y="328" class="s">2  file still at the reviewed version? else refuse</text>
+  <text x="516" y="348" class="s">3  commit status executing BEFORE invoking</text>
+  <text x="516" y="368" class="s">4  checkpoint the file (for /rewind)</text>
+  <text x="516" y="388" class="s">5  invoke: registry, helpers with progress, knowledge…</text>
+  <text x="516" y="408" class="s">6  keep evidence: last_verification, artifacts, reads</text>
+  <text x="516" y="428" class="s">7  helpers' proposals become a batch · fit_results</text>
+  <text x="516" y="448" class="s">8  record the result for the model → queued</text>
+  <text x="516" y="476" class="e">error after invoking a confirm tool → uncertain</text>
+  <text x="516" y="494" class="e">any other error → failed, with a safe message</text>
+
+  <path d="M250 502V560H470" class="l"/>
+  <path d="M710 502V560H490" class="l"/>
+  <rect x="290" y="560" width="380" height="78" rx="12" fill="#fffbeb" stroke="#fbbf24"/>
+  <text x="306" y="584" class="t">store.advance(state, expected_sequence, kind)</text>
+  <text x="306" y="604" class="s">writes only if nobody moved the session · keeps the model's</text>
+  <text x="306" y="620" class="s">continuation under the call id · then hooks, traces, Opik</text>
+  <text x="40" y="676" class="s" style="font-size:12.5px">One step is one model call or one tool call, never both. Everything a person or another client can do happens between steps.</text>
+</svg>

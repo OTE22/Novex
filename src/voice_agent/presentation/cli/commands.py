@@ -462,7 +462,11 @@ def main(argv=None):
             # The service resolves the path on its own computer, so only a loopback service receives it.
             share = (Path.cwd() if args.command == "tui" and base == LOCAL_URL
                      and not getattr(args, "no_share", False) else None)
-            run_terminal(request_json, getattr(args, "session", None), getattr(args, "timezone", "UTC"), share)
+            from voice_agent.presentation.protocol.client import ThreadFeed, connect as open_protocol, release
+            # Session changes arrive over the protocol WebSocket; the terminal polls if it cannot connect.
+            feed = ThreadFeed(lambda: open_protocol(base, token, "novex-tui", release()))
+            run_terminal(request_json, getattr(args, "session", None), getattr(args, "timezone", "UTC"), share,
+                         feed=feed)
         elif args.command == "app-server":
             from voice_agent.presentation.cli.policy import app_server
             if base == LOCAL_URL and checkout:
@@ -473,8 +477,13 @@ def main(argv=None):
             if base == LOCAL_URL and checkout:
                 ensure_local_service(checkout)
             # Only a service on this computer can be given the editor's folder or read files for diffs.
-            run_acp(request_json, local=urlsplit(base).hostname in {"localhost", "127.0.0.1", "::1"},
-                    timezone=args.timezone)
+            from voice_agent.presentation.acp.agent import release
+            from voice_agent.presentation.protocol.client import connect as open_protocol
+
+            def connect():
+                return open_protocol(base, token, "novex-acp", release())
+            run_acp(connect, local=urlsplit(base).hostname in {"localhost", "127.0.0.1", "::1"},
+                    timezone=args.timezone, upload=request_json)
         elif args.command == "knowledge":
             if base != LOCAL_URL:
                 raise RuntimeError("Use a local service for project knowledge.")

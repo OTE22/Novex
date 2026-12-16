@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Novex architecture: every client reaches one harness through one service</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:14px;fill:#0f172a;font-weight:600}
+      .s{font-size:12px;fill:#475569}
+      .h{font-size:12px;fill:#64748b;font-weight:700;letter-spacing:.08em}
+      .l{stroke:#475569;stroke-width:1.6;fill:none;marker-end:url(#a)}
+      .d{stroke:#94a3b8;stroke-width:1.4;fill:none;stroke-dasharray:5 4;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="600" rx="16" fill="#ffffff"/>
+
+  <!-- column labels -->
+  <text x="40" y="38" class="h">PRESENTATION</text>
+  <text x="300" y="38" class="h">SERVICE</text>
+  <text x="520" y="38" class="h">APPLICATION · THE HARNESS</text>
+  <text x="790" y="38" class="h">OUTSIDE WORLD</text>
+
+  <!-- clients -->
+  <g>
+    <rect x="30" y="56" width="200" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="46" y="78" class="t">Terminal  novex</text><text x="46" y="96" class="s">HTTP + protocol feed</text>
+    <rect x="30" y="116" width="200" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="46" y="138" class="t">Web workspace</text><text x="46" y="156" class="s">HTTP + server-sent /live</text>
+    <rect x="30" y="176" width="200" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="46" y="198" class="t">Editor  novex acp</text><text x="46" y="216" class="s">ACP stdio → /protocol</text>
+    <rect x="30" y="236" width="200" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="46" y="258" class="t">Phone · WhatsApp · Telegram</text><text x="46" y="276" class="s">signed webhooks</text>
+    <rect x="30" y="296" width="200" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="46" y="318" class="t">Voice</text><text x="46" y="336" class="s">STT → typed turn → TTS</text>
+  </g>
+
+  <!-- service -->
+  <rect x="280" y="56" width="190" height="290" rx="12" fill="#ecfdf5" stroke="#34d399"/>
+  <text x="296" y="82" class="t">FastAPI service</text>
+  <text x="296" y="104" class="s">novex serve · 127.0.0.1:8765</text>
+  <rect x="296" y="120" width="158" height="44" rx="8" fill="#fff" stroke="#a7f3d0"/>
+  <text x="308" y="140" class="t" style="font-size:13px">Authenticate</text><text x="308" y="156" class="s">token · cookie · viewer</text>
+  <rect x="296" y="174" width="158" height="44" rx="8" fill="#fff" stroke="#a7f3d0"/>
+  <text x="308" y="194" class="t" style="font-size:13px">REST  /sessions</text><text x="308" y="210" class="s">turns · decisions · manage</text>
+  <rect x="296" y="228" width="158" height="44" rx="8" fill="#fff" stroke="#a7f3d0"/>
+  <text x="308" y="248" class="t" style="font-size:13px">JSON-RPC /protocol</text><text x="308" y="264" class="s">threads · turns · items</text>
+  <rect x="296" y="282" width="158" height="44" rx="8" fill="#fff" stroke="#a7f3d0"/>
+  <text x="308" y="302" class="t" style="font-size:13px">Events</text><text x="308" y="318" class="s">replay pages · SSE</text>
+
+  <path d="M230 81H280" class="l"/><path d="M230 141H280" class="l"/><path d="M230 201H280" class="l"/><path d="M230 261H280" class="l"/><path d="M230 321H280" class="l"/>
+
+  <!-- harness -->
+  <rect x="510" y="56" width="240" height="290" rx="12" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="526" y="82" class="t">AgentHarness</text>
+  <text x="526" y="102" class="s">one entry point for every client</text>
+  <rect x="526" y="116" width="208" height="40" rx="8" fill="#fff" stroke="#bfdbfe"/>
+  <text x="538" y="141" class="t" style="font-size:13px">Commands  (command_id, revision)</text>
+  <rect x="526" y="164" width="208" height="40" rx="8" fill="#fff" stroke="#bfdbfe"/>
+  <text x="538" y="189" class="t" style="font-size:13px">Agent loop  · one step at a time</text>
+  <rect x="526" y="212" width="208" height="40" rx="8" fill="#fff" stroke="#bfdbfe"/>
+  <text x="538" y="237" class="t" style="font-size:13px">Permission review  · rules · hooks</text>
+  <rect x="526" y="260" width="208" height="40" rx="8" fill="#fff" stroke="#bfdbfe"/>
+  <text x="538" y="285" class="t" style="font-size:13px">Context  · compaction · memory</text>
+  <text x="526" y="326" class="s">skills · helpers · answer review</text>
+
+  <path d="M470 196H510" class="l"/>
+
+  <!-- outside -->
+  <rect x="790" y="56" width="140" height="56" rx="10" fill="#faf5ff" stroke="#c4b5fd"/>
+  <text x="804" y="80" class="t">Language model</text><text x="804" y="98" class="s">any provider</text>
+  <rect x="790" y="124" width="140" height="56" rx="10" fill="#faf5ff" stroke="#c4b5fd"/>
+  <text x="804" y="148" class="t">Shared folder</text><text x="804" y="166" class="s">read · edit · shell</text>
+  <rect x="790" y="192" width="140" height="56" rx="10" fill="#faf5ff" stroke="#c4b5fd"/>
+  <text x="804" y="216" class="t">MCP servers</text><text x="804" y="234" class="s">calendar, search, …</text>
+  <rect x="790" y="260" width="140" height="56" rx="10" fill="#faf5ff" stroke="#c4b5fd"/>
+  <text x="804" y="284" class="t">Sandbox worker</text><text x="804" y="302" class="s">Docker · Modal</text>
+  <path d="M750 184H770V84H790" class="l"/><path d="M770 152H790" class="l"/><path d="M770 220H790" class="l"/><path d="M770 288H790" class="l"/>
+
+  <!-- storage -->
+  <rect x="280" y="400" width="470" height="92" rx="12" fill="#fffbeb" stroke="#fbbf24"/>
+  <text x="296" y="426" class="t">Session store  · SQLite or PostgreSQL</text>
+  <text x="296" y="446" class="s">sessions (latest snapshot) · events (every snapshot, by sequence)</text>
+  <text x="296" y="464" class="s">receipts (command_id → answer) · memory · artifacts</text>
+  <text x="296" y="482" class="s">model continuations · learning items · eval cases</text>
+  <path d="M630 346V400" class="l"/>
+  <path d="M640 400V346" class="l"/>
+
+  <rect x="790" y="400" width="140" height="92" rx="12" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="804" y="426" class="t">Worker</text>
+  <text x="804" y="446" class="s">claims queued and</text>
+  <text x="804" y="462" class="s">approved steps,</text>
+  <text x="804" y="478" class="s">runs dispatch_one()</text>
+  <path d="M790 446H750" class="l"/>
+
+  <rect x="30" y="400" width="200" height="92" rx="12" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="46" y="426" class="t">Redis (optional)</text>
+  <text x="46" y="446" class="s">wakes live streams and</text>
+  <text x="46" y="462" class="s">protocol subscribers when</text>
+  <text x="46" y="478" class="s">a step commits</text>
+  <path d="M280 446H230" class="d"/>
+  <path d="M130 400V346" class="d"/>
+
+  <text x="30" y="540" class="s" style="font-size:13px">Rule of the house: clients never call the model or tools. They send commands; the harness writes a new</text>
+  <text x="30" y="560" class="s" style="font-size:13px">snapshot to the journal; the worker advances one step; every client reads the same journal.</text>
+</svg>

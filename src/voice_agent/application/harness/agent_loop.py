@@ -20,7 +20,7 @@ from voice_agent.application.harness.compaction import (AUTO_COMPACT_AT, DEFAULT
 from voice_agent.application.harness.live_progress import LiveProgress
 from voice_agent.application.harness import answer_review, cases, handoff, learning, prompt_assembly
 from voice_agent.application.helper_tasks import record_finding, track_helper
-from voice_agent.application.harness.subagent_manager import default_check, verify_checks
+from voice_agent.application.harness.subagent_manager import briefing, default_check, fit_results, verify_checks
 from voice_agent.application.usage import budget_stop, record_call
 from voice_agent.application.harness.knowledge import INSPECT, bounded_result, inspect_knowledge, knowledge_request
 from voice_agent.application.harness.retrieval import (SEARCH, matching_tools, objective,
@@ -40,7 +40,7 @@ from voice_agent.domain.entities.agent_task import DEFAULT_TOOL_STEPS, consume_s
 from voice_agent.application.tool_activity import (incomplete_answer, repeated_repository_reads, turn_tool_results,
                                                    untested_changes)
 from voice_agent.domain.value_objects.tool_call import ToolCall
-from voice_agent.domain.value_objects.tool_result import record_result
+from voice_agent.domain.value_objects.tool_result import RESULT_LIMIT, record_result
 from voice_agent.application.ports import LanguageModel, ToolRegistry
 from voice_agent.application.vision import attached_message, screenshot_message
 from voice_agent.domain import Conflict
@@ -705,6 +705,9 @@ class AgentHarness:
             files = self.chat_files(None, state["shared_path"])
             proposal["file_version"] = files.edit_version(proposal["arguments"]["path"])
         consume_step(state, self.max_tool_steps)
+        # The provider's continuation (its reasoning for this call) is kept under the call's id, even when the
+        # call is refused below: the next model request sends it back with the call and its refusal.
+        continuation = (proposal["id"], continuation) if continuation is not None else None
         # One fixed order for every call: hooks, deny rules, ask rules, the mode, allow rules, then a person.
         verdict = self.hooks.decide(self.hook_payload(state, proposal)) if self.hooks else Verdict()
         outcome = review(self.effective_mode(state), proposal, self.rules_for(state), verdict, self.auto_tools)
@@ -737,6 +740,17 @@ class AgentHarness:
         if not granted and self.hooks:
             self.hooks.emit("approval.requested", self.hook_payload(state, proposal))
         return "tool_requested", continuation
+
+    def helper_briefing(self, state):
+        """The shared folder's project instructions for delegated helpers (see subagent_manager.briefing)."""
+        read = getattr(self.chat_files, "instructions", None)
+        selection = state.get("shared_path")
+        if not read or not selection:
+            return ""
+        try:
+            return briefing(read(selection))
+        except OSError:
+            return ""
 
     def rules_for(self, state):
         """The permission rules for this session: the service's, plus a trusted shared project's own."""
@@ -864,6 +878,19 @@ class AgentHarness:
         if name == "repo__verify" and getattr(self.chat_files, "verifier", None):
             proposal["verification"] = self.chat_files.verification_details(arguments)
         return proposal
+
+    def abandon_step(self, owner, snapshot, failure, attempts, *, lease=None):
+        """End a step that keeps failing before its outcome can be recorded, so the worker stops retrying it
+        (and repeating its model call). Only a step still queued or approved at the same journal position is
+        ended: an action that may have run is already "executing", and recovery marks that one uncertain."""
+        state = self.get(owner, snapshot["id"])
+        if state["sequence"] != snapshot["sequence"] or state["status"] not in {"queued", "approved"}:
+            return False
+        state.pop("tool_batch", None)
+        state.update(status="failed", message=f"This step failed {attempts} times in a row ({failure}), so Novex "
+                                              "stopped retrying it. Nothing further ran. Check the service log, "
+                                              "then send your message again.")
+        return self.store.advance(owner, state, snapshot["sequence"], "failed", lease=lease)
 
     def dispatch_one(self, job=None, *, lease=None):
         """Run one step of one session: a model call or an approved tool call (see _dispatch_one)."""
@@ -1015,13 +1042,16 @@ class AgentHarness:
                             elif self.get(owner, state["id"])["sequence"] != expected:
                                 raise Conflict("Delegation superseded.")
                             return budget_stop(state, self.budget)
+                    # Helpers follow the shared project's instructions, as the main agent does.
+                    options = ({"briefing": self.helper_briefing(state)} if call["tool"] == "delegate_research"
+                               else {})
                     if span and hasattr(registry, "invoke_observed"):
                         observe_child = partial(self.exporter.observe_child, span)
                         observe_model = partial(self.exporter.observe_child_model, span)
                         result = registry.invoke_observed(tool, call["arguments"], progress, observe_child,
-                                                          observe_model=observe_model)
+                                                          observe_model=observe_model, **options)
                     else:
-                        result = registry.invoke_with_progress(tool, call["arguments"], progress)
+                        result = registry.invoke_with_progress(tool, call["arguments"], progress, **options)
                 else:
                     result = registry.invoke(tool, call["arguments"])
                 self._after_edit(state, call, checkpoint, result)
@@ -1045,6 +1075,9 @@ class AgentHarness:
                     state.setdefault("artifacts", []).extend(result["artifacts"])
                 changes = (self._helper_changes(state, result, tools, call)
                            if call["tool"] == "delegate_research" else [])
+                if call["tool"] == "delegate_research":
+                    # Every helper's answer must reach the model, so long answers share the result limit.
+                    result = fit_results(result, RESULT_LIMIT)
                 content = record_result(state, call, result)
                 if not state.get("tool_batch", {}).get("remaining"):
                     state.pop("tool_batch", None)

@@ -30,6 +30,8 @@ MAX_IN_FLIGHT = 16
 MAX_SUBSCRIPTIONS = 32
 MAX_MESSAGE = 1024 * 1024
 POLL = 0.3
+# With Redis, an idle subscription also reads the journal this often, in case a change notice was lost.
+WAKE_TIMEOUT = 1.0
 log = logging.getLogger(__name__)
 
 
@@ -180,16 +182,15 @@ class ProtocolConnection:
             share = getattr(self.backend, "share_request", None)
             if owner != "local" and share and share(params.text) is not None:
                 raise ProtocolError(FORBIDDEN, "Only the local operator may share service files.")
-            state = await self.call("submit", owner, params.threadId, params.text, revision, key, remote=self.remote)
+            images = [{"media_type": i.mediaType, "data": i.data} for i in params.images] if params.images else None
+            state = await self.call("submit", owner, params.threadId, params.text, revision, key, remote=self.remote,
+                                    images=images)
         elif method == "turn/interrupt":
             state = await self.call("decide", owner, params.threadId, "cancel", revision, key)
         elif method == "approval/respond":
             state = await self.call("decide", owner, params.threadId, params.decision, revision, key)
         elif method == "mode/set":
-            if params.mode == "plan":
-                state = await self.call("manage", owner, params.threadId, "plan", "on", revision, key)
-            else:
-                state = await self.call("manage", owner, params.threadId, "mode", params.mode, revision, key)
+            state = await self.call("manage", owner, params.threadId, "mode", params.mode, revision, key)
         return self.thread(state if isinstance(state, dict) and "history" in state
                            else await self.call("get", owner, params.threadId))
 
@@ -222,7 +223,11 @@ class ProtocolConnection:
         return self.thread(state)
 
     async def follow(self, sid, cursor, previous):
-        """Turn the thread's journal into notifications until cancelled or the thread disappears."""
+        """Turn the thread's journal into notifications until cancelled or the thread disappears. While a model
+        call streams, its new answer and thinking text go out as item/delta notifications."""
+        sent, shown = {}, None
+        opener = getattr(self.backend, "changes", None)
+        wakeups = await opener(sid) if opener else None
         try:
             while not self.closed:
                 try:
@@ -239,9 +244,92 @@ class ProtocolConnection:
                         await self.notify(method, params)
                     previous = state
                 if not rows:
-                    await asyncio.sleep(POLL)
+                    shown = await self.deltas(sid, sent, shown)
+                    if shown is not None:
+                        await asyncio.sleep(POLL / 2)  # a model call is streaming
+                    elif wakeups is not None:
+                        wakeups = await wakeups.wait(WAKE_TIMEOUT)
+                    else:
+                        await asyncio.sleep(POLL)
         except asyncio.CancelledError:
             pass
+        finally:
+            if wakeups is not None:
+                await wakeups.close()
+
+
+    async def deltas(self, sid, sent, shown):
+        """Send the new text of the model call in flight; returns the progress version shown (None when idle)."""
+        if not hasattr(self.backend, "progress"):
+            return None
+        try:
+            live = await self.call("progress", self.actor, sid, not self.readonly)
+        except Exception:
+            return None
+        if not live.get("active") or live.get("version") == shown:
+            return live.get("version") if live.get("active") else None
+        item = f"live-{live.get('started_at')}-{live.get('step')}"
+        for key, kind in (("output", "text"), ("thinking", "reasoning")):
+            total, tail = live.get(key + "_chars", 0) or 0, live.get(key) or ""
+            new = total - sent.get((item, key), 0)
+            if new <= 0 or not tail:
+                continue
+            sent[(item, key)] = total
+            await self.notify("item/delta", models.ItemDelta(threadId=sid, itemId=item, kind=kind,
+                                                             delta=tail[-new:] if new <= len(tail) else tail))
+        return live.get("version")
+
+
+class Wakeups:
+    """A Redis subscription to one session's change channel: wakes a subscription as soon as a worker commits
+    a change, instead of after the polling interval. Any Redis failure falls back to polling."""
+
+    def __init__(self, subscription):
+        self.subscription = subscription
+
+    async def wait(self, timeout):
+        """Wait for a change notice or the timeout; returns self, or None once Redis failed (then poll)."""
+        try:
+            await self.subscription.get_message(ignore_subscribe_messages=True, timeout=timeout)
+            return self
+        except Exception:
+            await self.close()
+            return None
+
+    async def close(self):
+        try:
+            await self.subscription.aclose()
+        except Exception:
+            pass
+
+
+class LocalBackend:
+    """The harness entry points in this process, for the /protocol WebSocket of the service."""
+
+    def __init__(self, harness):
+        self.harness = harness
+        for name in ("start", "sessions", "get", "events", "submit", "decide", "manage", "share_request"):
+            setattr(self, name, getattr(harness, name))
+
+    def progress(self, owner, sid, include_thinking=True):
+        self.harness.get(owner, sid)  # ownership check
+        return self.harness.live.get(owner, sid, include_thinking=include_thinking)
+
+    async def changes(self, sid):
+        """Wakeups for sid when the service uses Redis, else None. Ownership was checked by thread/subscribe."""
+        broker = getattr(self.harness, "redis", None)
+        if not broker:
+            return None
+        from voice_agent.application.ports.event_bus import session_channel
+        subscription = None
+        try:
+            subscription = broker.pubsub()
+            await subscription.subscribe(session_channel(sid))
+            return Wakeups(subscription)
+        except Exception:
+            if subscription is not None:
+                await Wakeups(subscription).close()
+            return None
 
 
 class HttpBackend:
@@ -267,8 +355,14 @@ class HttpBackend:
     def events(self, owner, sid, after):
         return self.request(f"{self.path(sid)}/events?after={int(after)}")
 
-    def submit(self, owner, sid, text, revision, key, remote=False):
-        return self.request(self.path(sid) + "/turns", {"text": text, "revision": revision, "command_id": key})
+    def submit(self, owner, sid, text, revision, key, remote=False, images=None):
+        body = {"text": text, "revision": revision, "command_id": key}
+        if images:
+            body["images"] = images
+        return self.request(self.path(sid) + "/turns", body)
+
+    def progress(self, owner, sid, include_thinking=True):
+        return self.request(self.path(sid) + "/progress")
 
     def decide(self, owner, sid, action, revision, key):
         return self.request(self.path(sid) + "/decisions", {"action": action, "revision": revision, "command_id": key})

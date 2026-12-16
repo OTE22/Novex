@@ -4,6 +4,22 @@ import logging
 
 from voice_agent.application.ports.event_bus import notify
 
+# A step that raises this many times in a row at the same journal position is ended as failed instead of
+# being retried forever (each retry would repeat its model call).
+MAX_STEP_FAILURES = 3
+
+
+def where(exc):
+    """Where an exception was raised, as file:line in function: enough to find the bug, without the message,
+    which may hold user data or credentials."""
+    import os
+    import traceback
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown location"
+    last = frames[-1]
+    return f"{os.path.basename(last.filename)}:{last.lineno} in {last.name}"
+
 
 async def dispatch_jobs(harness, stop, check_lease, *, slots=4, distributed=False):
     active = {}
@@ -29,12 +45,26 @@ async def dispatch_jobs(harness, stop, check_lease, *, slots=4, distributed=Fals
         loop = asyncio.get_running_loop()
         knowledge.jobs.wake = lambda sid: asyncio.run_coroutine_threadsafe(wake(sid), loop)
 
+    failures = {}
+
     async def run(job, token):
+        step = (job[1]["id"], job[1]["sequence"])
         try:
             if token:
                 await asyncio.to_thread(harness.dispatch_one, job, lease=token)
             else:
                 await asyncio.to_thread(harness.dispatch_one, job)
+            failures.pop(step, None)
+        except Exception as exc:
+            failures[step] = failures.get(step, 0) + 1
+            if failures[step] >= MAX_STEP_FAILURES and hasattr(harness, "abandon_step"):
+                failures.pop(step, None)
+                try:
+                    await asyncio.to_thread(harness.abandon_step, job[0], job[1], type(exc).__name__,
+                                            MAX_STEP_FAILURES, lease=token)
+                except Exception as stop_exc:
+                    logging.getLogger(__name__).error("Could not stop a failing step (%s)", type(stop_exc).__name__)
+            raise
         finally:
             if token:
                 sid = job[1]["id"]
@@ -80,7 +110,8 @@ async def dispatch_jobs(harness, stop, check_lease, *, slots=4, distributed=Fals
                 if task.done():
                     del active[sid]
                     if task.exception():
-                        logging.getLogger(__name__).error("Worker step failed: %s", type(task.exception()).__name__)
+                        logging.getLogger(__name__).error("Worker step failed: %s at %s",
+                                                          type(task.exception()).__name__, where(task.exception()))
             try:
                 while len(active) < slots:
                     token = None

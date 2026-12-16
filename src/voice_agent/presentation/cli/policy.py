@@ -35,7 +35,7 @@ def trust(folder, remove=False):
 def rules_check(tool, arguments="{}", folder=None, mode="manual", profile=None, run_hooks=False):
     """Explain how a call would be decided, check by check, without running it."""
     from voice_agent.application.harness.hooks import CommandHook, HookBus, Verdict
-    from voice_agent.application.harness.permission_rules import KINDS, PermissionRules, review
+    from voice_agent.application.harness.permission_rules import KINDS, PermissionRules, review, widening_refused
     from voice_agent.config_layers import ProjectSettings, load, permission_layers
     config, origin, _ = load(profile_path(profile))
     try:
@@ -74,7 +74,10 @@ def rules_check(tool, arguments="{}", folder=None, mode="manual", profile=None, 
     outcome = review(state, proposal, rules, verdict, frozenset())
     decision = {"deny": "DENIED", "ask": "ASKS a person",
                 "grant": f"RUNS without asking (granted by {outcome.grant})"}[outcome.decision]
-    lines.append(f"Result: {decision}. {outcome.reason}".rstrip())
+    reason = outcome.reason
+    if outcome.decision == "ask" and not reason and (rules.first("allow", proposal) or verdict.decision == "allow"):
+        reason = widening_refused(state, proposal)
+    lines.append(f"Result: {decision}. {reason}".rstrip())
     lines.append("Note: the tool's own policy and boundary come from its server; this check assumes "
                  f"policy={policy}, boundary={boundary}.")
     return "\n".join(lines)

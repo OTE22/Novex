@@ -1,4 +1,4 @@
-"""How Novex state becomes Agent Client Protocol messages, and the safety rules of editor approvals."""
+"""How Novex protocol threads become Agent Client Protocol messages, and the safety rules of editor approvals."""
 import asyncio
 import json
 import subprocess
@@ -9,6 +9,32 @@ from acp.schema import (AllowedOutcome, DeniedOutcome, EmbeddedResourceContentBl
 
 from voice_agent.presentation.acp import mapping
 from voice_agent.presentation.acp.agent import NovexAgent, Turn
+from voice_agent.presentation.protocol import projection
+from voice_agent.presentation.protocol.client import CONFLICT, RemoteError
+
+
+def view(state):
+    """A session snapshot as the protocol shows it (a Thread)."""
+    return projection.thread({"id": "s", "status": "done", "revision": 1, "sequence": 1, **state}).model_dump(mode="json")
+
+
+class Client:
+    """A protocol client that answers from a function of (method, params)."""
+
+    def __init__(self, answer):
+        self.answer, self.closed, self.sent = answer, False, []
+
+    async def request(self, method, params=None, timeout=120):
+        self.sent.append((method, params))
+        return self.answer(method, params)
+
+
+def agent_with(answer):
+    client = Client(answer)
+
+    async def connect():
+        return client
+    return NovexAgent(connect), client
 
 
 def test_tool_kinds_titles_and_diffs(tmp_path):
@@ -50,7 +76,7 @@ def test_prompts_stop_reasons_and_replay():
     picture = ImageContentBlock(type="image", data="aGk=", mime_type="image/png")
     assert mapping.prompt_images([picture, *blocks]) == [{"media_type": "image/png", "data": "aGk="}]
     assert mapping.stop_reason({"status": "cancelled"}) == "cancelled"
-    assert mapping.stop_reason({"status": "done", "budget_paused": True}) == "max_turn_requests"
+    assert mapping.stop_reason(view({"budget_paused": True})) == "max_turn_requests"
     assert mapping.stop_reason({"status": "failed"}) == "end_turn" and mapping.closing_note({"status": "failed",
                                                                                               "message": "boom"})
     history = [{"role": "user", "content": "hi"},
@@ -58,7 +84,7 @@ def test_prompts_stop_reasons_and_replay():
                    {"id": "c1", "function": {"name": "repo__read", "arguments": '{"path": "a"}'}}]},
                {"role": "tool", "tool_call_id": "c1", "content": '{"text": "x"}'},
                {"role": "assistant", "content": "done"}]
-    kinds = [u.session_update for u in mapping.replay(history)]
+    kinds = [u.session_update for u in mapping.replay(view({"history": history})["items"])]
     assert kinds == ["user_message_chunk", "tool_call", "tool_call_update", "agent_message_chunk"]
 
 
@@ -74,37 +100,50 @@ class Connection:
 
 
 def test_an_approval_for_a_changed_session_is_not_sent_again_but_shown_anew():
-    sent = []
-    current = {"id": "s", "revision": 8, "status": "awaiting_approval", "pending": {"id": "c2", "tool": "repo__read"}}
+    current = view({"revision": 8, "status": "awaiting_approval", "pending": {"id": "c2", "tool": "repo__read"}})
 
-    def request(path, body=None):
-        if path.endswith("/decisions"):
-            sent.append(body)
-            raise RuntimeError("HTTP 409: Session changed. Review the current revision.")
+    def answer(method, params):
+        if method == "approval/respond":
+            raise RemoteError(CONFLICT, "Session changed. Review the current revision.")
         return current
 
-    agent = NovexAgent(request)
+    agent, client = agent_with(answer)
     agent.conn = Connection("approve")
-    shown = {"id": "s", "revision": 7, "status": "awaiting_approval", "pending": {"id": "c1", "tool": "repo__read"}}
-    turn = Turn(0)
-    result = asyncio.run(agent.ask("s", turn, shown))
-    assert [b["revision"] for b in sent] == [7] and len(sent) == 1, "only the revision the editor saw"
-    assert result == current and turn.asked is None, "the newer proposal will be asked about separately"
+    turn = Turn(view({"revision": 7, "status": "awaiting_approval", "pending": {"id": "c1", "tool": "repo__read"}}))
+    assert asyncio.run(agent.ask("s", turn)) is True
+    sent = [params for method, params in client.sent if method == "approval/respond"]
+    assert [p["revision"] for p in sent] == [7], "only the revision the editor saw"
+    assert turn.asked is None and mapping.waiting(turn.thread())["id"] == "c2", \
+        "the newer proposal will be asked about separately"
 
 
 def test_streamed_answer_is_not_repeated_and_the_remainder_is_completed():
-    agent = NovexAgent(lambda path, body=None: {})
+    final = view({"history": [{"role": "user", "content": "go"}, {"role": "assistant", "content": "Renamed the title."}]})
+    agent, _ = agent_with(lambda method, params: final)
     agent.conn = Connection("approve")
-    turn = Turn(3)
+    turn = Turn(final)
     turn.messages = {"call": "Renamed the"}
-    final = {"status": "done", "history": [{"role": "user", "content": "go"},
-                                           {"role": "assistant", "content": "Renamed the title."}]}
-    asyncio.run(agent.answer("s", turn, final))
+    asyncio.run(agent.answer("s", turn))
     assert [u.content.text for u in agent.conn.updates] == [" title."]
     turn.messages = {"call": "Renamed the title."}
     agent.conn.updates.clear()
-    asyncio.run(agent.answer("s", turn, final))
+    asyncio.run(agent.answer("s", turn))
     assert agent.conn.updates == []
+
+
+def test_tool_calls_of_earlier_prompts_are_not_shown_again():
+    history = [{"role": "user", "content": "hi"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                   {"id": "old", "function": {"name": "repo__read", "arguments": '{"path": "a"}'}}]},
+               {"role": "tool", "tool_call_id": "old", "content": '{"text": "x"}'}]
+    agent, _ = agent_with(lambda method, params: None)
+    agent.conn = Connection("approve")
+    turn = Turn(view({"history": history}))
+    turn.items["new"] = {"type": "toolCall", "id": "new", "tool": "repo__read", "arguments": {"path": "b"},
+                         "status": "completed", "result": '{"text": "y"}'}
+    asyncio.run(agent.show_tools("s", turn))
+    assert [(u.session_update, u.tool_call_id) for u in agent.conn.updates] == [
+        ("tool_call", "new"), ("tool_call_update", "new")], "a fast call that arrives finished is still shown"
 
 
 def test_stdout_carries_only_protocol_messages(tmp_path):
@@ -133,14 +172,14 @@ def test_stdout_carries_only_protocol_messages(tmp_path):
 
 def test_helpers_become_the_editors_plan_with_what_each_is_doing():
     from voice_agent.presentation.acp import mapping
-    assert mapping.plan({}) is None
-    state = {"helpers": {
+    assert mapping.plan(view({})) is None
+    state = view({"helpers": {
         "old": {"call": "c0", "index": 1, "role": "old", "objective": "ignored", "status": "done"},
         "a": {"call": "c1", "index": 1, "role": "tests", "objective": "Run the  tests", "status": "working",
               "doing": {"tool": "repo__read", "target": "tests/test_app.py"}},
         "b": {"call": "c1", "index": 2, "role": "config", "objective": "Check config", "status": "working",
               "doing": "thinking"},
-        "c": {"call": "c1", "index": 3, "role": "docs", "objective": "Read docs", "status": "failed", "error": "timed out"}}}
+        "c": {"call": "c1", "index": 3, "role": "docs", "objective": "Read docs", "status": "failed", "error": "timed out"}}})
     update = mapping.plan(state)
     assert update.session_update == "plan"
     assert [(e.content, e.status) for e in update.entries] == [
@@ -151,33 +190,48 @@ def test_helpers_become_the_editors_plan_with_what_each_is_doing():
 
 def test_the_context_meter_and_title_follow_the_session():
     from voice_agent.presentation.acp import mapping
-    assert mapping.usage({"context": {"used": 0.5}}) is None
-    meter = mapping.usage({"context": {"used": 0.25, "window_tokens": 200000, "source": "characters"},
-                           "usage": {"cost": 0.0123456789}})
+    assert mapping.usage(view({"context": {"used": 0.5}})) is None
+    meter = mapping.usage(view({"context": {"used": 0.25, "window_tokens": 200000, "source": "characters"},
+                                "usage": {"cost": 0.0123456789}}))
     assert (meter.used, meter.size, meter.cost.amount, meter.cost.currency) == (50000, 200000, 0.012346, "USD")
-    measured = mapping.usage({"context": {"used": 0.9, "window_tokens": 1000, "source": "tokens", "prompt_tokens": 1200}})
+    measured = mapping.usage(view({"context": {"used": 0.9, "window_tokens": 1000, "source": "tokens",
+                                               "prompt_tokens": 1200}}))
     assert (measured.used, measured.size, measured.cost) == (1000, 1000, None)
-    assert mapping.session_title({}) is None
-    assert mapping.session_title({"name": "Login fix"}).title == "Login fix"
+    assert mapping.session_title(view({})) is None
+    assert mapping.session_title(view({"name": "Login fix"})).title == "Login fix"
 
 
 def test_plan_meter_and_title_are_sent_only_when_they_change():
-    import asyncio
-    from voice_agent.presentation.acp.agent import NovexAgent, Turn
     sent = []
-    agent = NovexAgent(lambda *a, **k: None)
+    agent, _ = agent_with(lambda method, params: None)
     agent.conn = type("Conn", (), {"session_update": lambda self, session_id, update: asyncio.sleep(0, sent.append(update))})()
     state = {"name": "Fix", "context": {"used": 0.1, "window_tokens": 1000},
              "helpers": {"a": {"call": "c", "index": 1, "role": "r", "objective": "o", "status": "working"}}}
-    turn = Turn(0)
+    turn = Turn(view(state))
 
     async def run():
-        await agent.extras("s", turn, state)
-        await agent.extras("s", turn, state)
+        await agent.extras("s", turn)
+        await agent.extras("s", turn)
         state["helpers"]["a"]["status"] = "done"
-        await agent.extras("s", turn, state)
+        turn.status({"threadId": "s", **{k: v for k, v in view(state).items() if k != "items"}})
+        await agent.extras("s", turn)
 
     asyncio.run(run())
     assert [u.session_update for u in sent] == ["plan", "usage_update", "session_info_update", "plan"]
     assert sent[-1].entries[0].status == "completed"
 
+
+def test_the_connection_opens_on_first_use_only():
+    opened = []
+
+    async def connect():
+        opened.append(1)
+        return Client(lambda method, params: {"id": "s"})
+    agent = NovexAgent(connect)
+
+    async def run():
+        await agent.initialize(1)
+        assert opened == [], "initialize answers the editor without the service"
+        await asyncio.gather(agent.rpc("thread/read", {}), agent.rpc("thread/read", {}))
+    asyncio.run(run())
+    assert opened == [1], "concurrent first requests share one connection"

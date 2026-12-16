@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" width="960" height="330" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Settings layers: later layers win, rules from every layer apply</title>
+  <defs>
+    <style>
+      .t{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#475569}
+      .m{font-size:12px;fill:#0f172a;font-family:Consolas, Menlo, monospace}
+    </style>
+  </defs>
+  <rect width="960" height="330" rx="16" fill="#fff"/>
+  <rect x="60" y="200" width="520" height="58" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="76" y="224" class="t">1  User settings</text><text x="76" y="244" class="m">~/.novex/settings.json</text>
+  <rect x="90" y="132" width="520" height="58" rx="10" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="106" y="156" class="t">2  Profile</text><text x="106" y="176" class="m">~/.novex/config.json  or  --config FILE</text>
+  <rect x="120" y="64" width="520" height="58" rx="10" fill="#fef2f2" stroke="#f87171"/>
+  <text x="136" y="88" class="t">3  Managed settings  (administrator)</text><text x="136" y="108" class="m">managed-settings.json · NOVEX_MANAGED_SETTINGS</text>
+  <text x="60" y="40" class="s">Values: the higher layer wins.   Rules and hooks: all layers add up, so nobody below can remove a managed deny.</text>
+
+  <rect x="680" y="64" width="250" height="194" rx="12" fill="#fffbeb" stroke="#fbbf24"/>
+  <text x="696" y="90" class="t">Project  .novex/settings.json</text>
+  <text x="696" y="114" class="s">deny and ask rules: always apply</text>
+  <text x="696" y="134" class="s">allow rules: only after</text>
+  <text x="696" y="152" class="m">novex trust FOLDER</text>
+  <text x="696" y="180" class="s">which shared skills it uses</text>
+  <text x="696" y="208" class="s">commit it with the code;</text>
+  <text x="696" y="226" class="s">keys never go there</text>
+  <text x="60" y="296" class="m">novex config</text><text x="160" y="296" class="s">shows every value and the file it came from</text>
+</svg>

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The improvement loop: from a bad answer to a regression test</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#475569}
+      .m{font-size:12px;fill:#0f172a;font-family:Consolas, Menlo, monospace}
+      .l{stroke:#475569;stroke-width:1.6;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="360" rx="16" fill="#fff"/>
+  <g>
+    <rect x="30" y="50" width="200" height="100" rx="12" fill="#fef2f2" stroke="#fca5a5"/>
+    <text x="46" y="76" class="t">1  A bad session</text><text x="46" y="98" class="m">/rate bad verify</text><text x="46" y="118" class="s">or the feedback card</text><text x="46" y="136" class="s">in the web workspace</text>
+    <rect x="270" y="50" width="200" height="100" rx="12" fill="#fff7ed" stroke="#fdba74"/>
+    <text x="286" y="76" class="t">2  Save it as a case</text><text x="286" y="98" class="m">/case save</text><text x="286" y="118" class="s">the prompt, tools and</text><text x="286" y="136" class="s">what a good answer has</text>
+    <rect x="510" y="50" width="200" height="100" rx="12" fill="#eff6ff" stroke="#60a5fa"/>
+    <text x="526" y="76" class="t">3  Rerun on change</text><text x="526" y="98" class="m">novex cases run</text><text x="526" y="116" class="s">each case in a throwaway</text><text x="526" y="134" class="s">copy of its files</text>
+    <rect x="750" y="50" width="180" height="100" rx="12" fill="#ecfdf5" stroke="#34d399"/>
+    <text x="766" y="76" class="t">4  Compare</text><text x="766" y="98" class="s">pass · broke · fixed</text><text x="766" y="116" class="s">offline suite scores</text><text x="766" y="134" class="s">vs. baseline.json</text>
+  </g>
+  <path d="M230 100H270" class="l"/><path d="M470 100H510" class="l"/><path d="M710 100H750" class="l"/>
+  <rect x="270" y="210" width="440" height="100" rx="12" fill="#f5f3ff" stroke="#a78bfa"/>
+  <text x="286" y="236" class="t">5  Reviewed lessons  /improvements</text>
+  <text x="286" y="258" class="s">Novex proposes a lesson; it is tested in isolation, then a</text>
+  <text x="286" y="276" class="s">person approves it at a revision. Each one can be rolled back.</text>
+  <text x="286" y="296" class="s">Nothing changes the agent's behaviour without review.</text>
+  <path d="M840 150V260H710" class="l"/>
+  <path d="M270 260H130V150" class="l"/>
+  <text x="30" y="340" class="m">uv run python -m voice_agent.evaluation evals/regression/offline.json --baseline evals/regression/baseline.json</text>
+</svg>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" width="960" height="330" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The fixed order in which every proposed tool call is reviewed</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+    <style>
+      .t{font-size:14px;font-weight:700;fill:#0f172a}
+      .s{font-size:12px;fill:#475569}
+      .o{font-size:12px;font-weight:700}
+      .l{stroke:#475569;stroke-width:1.6;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="330" rx="16" fill="#fff"/>
+  <text x="30" y="40" class="t">Proposed call  repo__shell {"command": "git push origin main"}</text>
+
+  <g>
+    <rect x="30" y="70" width="130" height="80" rx="10" fill="#f1f5f9" stroke="#94a3b8"/>
+    <text x="45" y="96" class="t">1 Hooks</text><text x="45" y="116" class="s">tool.before</text><text x="45" y="132" class="s">programs you run</text>
+    <rect x="185" y="70" width="130" height="80" rx="10" fill="#fef2f2" stroke="#f87171"/>
+    <text x="200" y="96" class="t">2 Deny</text><text x="200" y="116" class="s">git push*</text><text x="200" y="132" class="s">*.env</text>
+    <rect x="340" y="70" width="130" height="80" rx="10" fill="#fff7ed" stroke="#fb923c"/>
+    <text x="355" y="96" class="t">3 Ask</text><text x="355" y="116" class="s">*migrations/*</text><text x="355" y="132" class="s">a person decides</text>
+    <rect x="495" y="70" width="130" height="80" rx="10" fill="#eff6ff" stroke="#60a5fa"/>
+    <text x="510" y="96" class="t">4 Mode</text><text x="510" y="116" class="s">manual · accept-edits</text><text x="510" y="132" class="s">plan · auto</text>
+    <rect x="650" y="70" width="130" height="80" rx="10" fill="#f0fdf4" stroke="#4ade80"/>
+    <text x="665" y="96" class="t">5 Allow</text><text x="665" y="116" class="s">uv run pytest*</text><text x="665" y="132" class="s">local turns only</text>
+    <rect x="805" y="70" width="125" height="80" rx="10" fill="#fefce8" stroke="#facc15"/>
+    <text x="820" y="96" class="t">6 Person</text><text x="820" y="116" class="s">the approval</text><text x="820" y="132" class="s">card</text>
+  </g>
+  <path d="M160 110H185" class="l"/><path d="M315 110H340" class="l"/><path d="M470 110H495" class="l"/><path d="M625 110H650" class="l"/><path d="M780 110H805" class="l"/>
+
+  <path d="M95 150V200" class="l"/><text x="60" y="218" class="o" fill="#b91c1c">deny → stop</text>
+  <path d="M250 150V200" class="l"/><text x="205" y="218" class="o" fill="#b91c1c">refused, model told why</text>
+  <path d="M405 150V200" class="l"/><text x="370" y="218" class="o" fill="#c2410c">always asks</text>
+  <path d="M560 150V200" class="l"/><text x="505" y="218" class="o" fill="#1d4ed8">may run without asking</text>
+  <path d="M715 150V200" class="l"/><text x="680" y="218" class="o" fill="#15803d">runs</text>
+  <path d="M867 150V200" class="l"/><text x="820" y="218" class="o" fill="#a16207">yes · skip · no</text>
+
+  <rect x="30" y="250" width="900" height="56" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="46" y="273" class="s">The first stage that decides wins. Allow rules never act on remote turns, in plan mode or on files under .novex.</text>
+  <text x="46" y="292" class="s">A granted call is checked again just before it runs, so a rule removed now stops a call that has not started.</text>
+</svg>

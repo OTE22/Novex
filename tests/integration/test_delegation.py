@@ -885,3 +885,63 @@ def test_changed_checkout_blocks_the_reviewed_helper_edit_and_its_batch(tmp_path
         assert target.read_text() == changed and not (root / "web/notes.md").exists()
     finally:
         h.store.close()
+
+
+def test_helpers_follow_the_projects_instructions_and_every_long_answer_reaches_the_model(tmp_path):
+    """Two fixes, end to end: helpers get AGENTS.md like the main agent, and long answers share the result
+    limit instead of the last helpers' answers being cut off."""
+    from voice_agent.domain.value_objects.tool_result import RESULT_LIMIT
+    config = tmp_path / "profile.json"
+    config.write_text('{"chat_file_browsing":true}')
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("Always cite the test command `uv run --frozen pytest -q`.\n")
+    h = build_harness(tmp_path / "data", config)
+    helper_prompts = []
+
+    class Model:
+        def respond(self, messages, tools, on_text=None):
+            if messages[0]["content"].startswith("Research this objective"):
+                helper_prompts.append(messages[0]["content"])
+                return {"content": f"{messages[1]['content']}: " + "x" * 7000 + " END"}
+            if not any(m["role"] == "tool" for m in messages[-2:]):
+                return call("delegate_research", {"objectives": ["first", "second", "third"]})
+            return {"content": "Summarized."}
+
+    h.model = Model()
+    h.registry = DelegatingRegistry(h.registry, h.model, reads=1)
+    sid = h.start("local", "UTC", "s")["id"]
+    h.share_repository("local", sid, str(project), 0, "share")
+    h.turn("local", sid, "research three things", h.get("local", sid)["revision"], uuid4().hex)
+    assert h.dispatch_one() and h.dispatch_one()
+    assert len(helper_prompts) == 3 and all("uv run --frozen pytest -q" in p and "AGENTS.md" in p
+                                            for p in helper_prompts)
+    content = h.get("local", sid)["history"][-1]["content"]
+    assert len(content) <= RESULT_LIMIT and "[output truncated]" not in content
+    rows = json.loads(content)  # still valid JSON: nothing was cut off mid-way
+    assert [row["answer"].split(":")[0] for row in rows] == ["first", "second", "third"]
+    assert all("shortened to fit" in row["answer"] for row in rows)
+    shares = [len(row["answer"]) for row in rows]
+    assert max(shares) - min(shares) < 50, "each long answer gets a fair share"
+
+
+def test_short_answers_stay_whole_and_leave_their_share_to_long_ones():
+    from voice_agent.application.harness.subagent_manager import fit_results
+    rows = [{"objective": "a", "answer": "short"}, {"objective": "b", "answer": "y" * 20000},
+            {"objective": "c", "answer": "z" * 20000, "error": None}]
+    fitted = fit_results(rows, 12000)
+    assert fitted[0]["answer"] == "short" and len(json.dumps(fitted, ensure_ascii=False)) <= 12000
+    assert len(fitted[1]["answer"]) > 5000 and len(fitted[2]["answer"]) > 5000, "the short one's share is reused"
+    assert rows[1]["answer"] == "y" * 20000, "the input is not changed"
+    assert fit_results(rows[:1], 12000) == rows[:1], "a result that fits is left alone"
+    escaped = fit_results([{"answer": '"\\' * 9000}, {"answer": "\n" * 9000}], 12000)
+    assert len(json.dumps(escaped, ensure_ascii=False)) <= 12000, "JSON escaping is accounted for"
+
+
+def test_the_briefing_is_bounded_and_says_where_the_rest_is():
+    from voice_agent.application.harness.subagent_manager import BRIEFING_CHARS, briefing
+    text = briefing([("AGENTS.md", "rule " * 2000), ("NOVEX.md", "more")])
+    assert "AGENTS.md" in text and "read AGENTS.md for the rest" in text
+    assert "More project instructions are in NOVEX.md" in text
+    assert len(text) < BRIEFING_CHARS + 400
+    assert briefing([]) == ""

@@ -11,7 +11,7 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PROTOCOL_VERSION = "1.0"
+PROTOCOL_VERSION = "1.1"
 SUPPORTED_MAJOR = 1
 Key = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -49,8 +49,15 @@ class ThreadSubscribeParams(ThreadRef):
     after: int = Field(default=0, ge=0)
 
 
+class Image(Params):
+    mediaType: Literal["image/png", "image/jpeg", "image/webp"]
+    data: str = Field(min_length=4, max_length=2 * 1024 * 1024 * 4 // 3 + 4)
+
+
 class TurnStartParams(ThreadRef):
     text: str = Field(min_length=1, max_length=100000)
+    # Since 1.1: up to four pictures sent with the message (base64).
+    images: list[Image] | None = Field(default=None, max_length=4)
     # The revision the client last saw; omitted means "the current one".
     revision: int | None = Field(default=None, ge=0)
     requestKey: Key | None = None
@@ -92,17 +99,52 @@ class ToolCall(BaseModel):
     id: str
     tool: str
     arguments: dict = Field(default_factory=dict)
-    # awaitingApproval and approved wait; running is executing; the rest are final.
-    status: Literal["awaitingApproval", "approved", "running", "completed", "failed", "denied", "uncertain"]
+    # awaitingApproval and approved wait; running is executing; the rest are final (skipped since 1.1).
+    status: Literal["awaitingApproval", "approved", "running", "completed", "failed", "denied", "uncertain",
+                    "skipped"]
     # How it was approved: a mode name, "rule", "hook", "read" or "person"; None while undecided.
     approval: str | None = None
     # Why a rule or hook asked for review, or why it was denied.
     reason: str | None = None
     # The tool's output as the model saw it, at most 4000 characters.
     result: str | None = None
+    # Since 1.1, while waiting: the mode that would approve this kind of call from now on, where it runs
+    # (checkout, docker, sandbox, network...) and who proposed it (e.g. "helper 2").
+    upgrade: str | None = None
+    boundary: str | None = None
+    proposedBy: str | None = None
 
 
 Item = Annotated[Union[UserMessage, AgentMessage, ContextSummary, ToolCall], Field(discriminator="type")]
+
+
+class Folder(BaseModel):
+    kind: str
+    path: str
+
+
+class Usage(BaseModel):
+    costUsd: float | None = None
+    contextTokens: int | None = None
+    contextWindowTokens: int | None = None
+
+
+class Helper(BaseModel):
+    """One delegated helper of the latest delegation."""
+    index: int
+    role: str | None = None
+    objective: str = ""
+    status: str
+    doingTool: str | None = None
+    doingTarget: str | None = None
+    error: str | None = None
+
+
+class CommandResult(BaseModel):
+    """What a typed command the service runs itself (/learn, /case, /rate...) reported."""
+    command: str | None = None
+    summary: str = ""
+    lines: list[str] = Field(default_factory=list)
 
 
 class Thread(BaseModel):
@@ -115,6 +157,12 @@ class Thread(BaseModel):
     mode: str
     message: str | None = None
     items: list[Item] = Field(default_factory=list)
+    # Since 1.1.
+    folder: Folder | None = None
+    usage: Usage | None = None
+    helpers: list[Helper] = Field(default_factory=list)
+    result: CommandResult | None = None
+    budgetPaused: bool = False
 
 
 class ThreadSummary(BaseModel):
@@ -136,6 +184,14 @@ class ThreadStatus(BaseModel):
     revision: int
     sequence: int
     message: str | None = None
+    # Since 1.1: the rest of the thread's state, so a client never needs to re-read it.
+    mode: str | None = None
+    title: str | None = None
+    folder: "Folder | None" = None
+    usage: "Usage | None" = None
+    helpers: "list[Helper]" = Field(default_factory=list)
+    result: "CommandResult | None" = None
+    budgetPaused: bool = False
 
 
 class ItemEvent(BaseModel):
@@ -151,11 +207,22 @@ class ApprovalRequested(BaseModel):
     upgrade: str | None = None
 
 
+class ItemDelta(BaseModel):
+    """Since 1.1: new text of the model call in flight. kind "text" is the answer, "reasoning" the thinking
+    (never sent to read-only connections). The finished text arrives later as an agentMessage item."""
+    threadId: str
+    itemId: str
+    kind: Literal["text", "reasoning"]
+    delta: str
+
+
 class TurnCompleted(BaseModel):
     threadId: str
     status: str
     revision: int
 
+
+ThreadStatus.model_rebuild()
 
 # Method name -> (params model, result model or a description).
 METHODS = {
@@ -176,6 +243,7 @@ NOTIFICATIONS = {
     "item/started": ItemEvent,
     "item/completed": ItemEvent,
     "approval/requested": ApprovalRequested,
+    "item/delta": ItemDelta,
     "turn/completed": TurnCompleted,
 }
 

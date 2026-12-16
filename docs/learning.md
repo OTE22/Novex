@@ -36,7 +36,7 @@ Open `/improvements` again after a revision change or a switch to another client
 | `/learning` | Inspect recent history and counts across the latest 50 ratings in this scope. |
 | `/improvements` | Inspect pending, tested and active versions and the next available actions. |
 | `/regressions` | Group fine and bad ratings by reason. Two occurrences in the latest 50 ratings flag a recurring issue. |
-| `/case save [--uses TOOL] [--avoids TOOL] [--contains TEXT] [--excludes TEXT]` | Save the latest request as a test case with these checks, plus a copy of the files it touched. `/case` lists cases and `/case remove ID` deletes one. `novex cases run` replays them. See the [README](../README.md#turn-bad-answers-into-tests-case). |
+| `/case save [--uses TOOL] [--avoids TOOL] [--contains TEXT] [--excludes TEXT]` | Save the latest request as a test case with these checks, plus a copy of the files it touched. `/case` lists cases and `/case remove ID` deletes one. `novex cases run` replays them. See the [reference](reference.md#turn-bad-answers-into-tests-case). |
 
 Available lesson categories are `accuracy`, `tools`, `execution`, `instructions`, `speed`, `tokens`, `permissions` and `verify`. An unclassified rating may remain `other`. Novex can suggest verification after unverified edits or an execution check after a failed tool. This is a suggestion from observed signals. The user decides whether it diagnoses the issue correctly.
 

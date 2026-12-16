@@ -304,8 +304,9 @@ class SessionStore:
             if current["sequence"] != expected_sequence:
                 return False
             if continuation is not None:
-                db.execute("INSERT INTO model_continuations VALUES(?,?,?)",
-                           (state["id"], state["pending"]["id"], json.dumps(continuation)))
+                # (tool call id, the provider's continuation for that call)
+                call_id, value = continuation
+                db.execute("INSERT INTO model_continuations VALUES(?,?,?)", (state["id"], call_id, json.dumps(value)))
             for key, name, encoded in artifacts:
                 db.execute("INSERT INTO artifacts VALUES(?,?,?,?)", (state["id"], key, name, encoded))
             self._save(db, owner, state, kind)
